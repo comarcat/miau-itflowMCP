@@ -10,3 +10,4 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - Lista de tareas, plan de gestión, changelog y registro de errores (0.0).
 - `vault/` para credenciales locales, excluido de git (0.0).
 - ADR-001 y contrato de la API de ITFlow 26.12.9, verificados contra el código fuente (0.1).
+- Contratos de código, arquitectura, modelo de seguridad y reglas para agentes (0.2).

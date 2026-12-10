@@ -6,7 +6,7 @@ Estructura inspirada en PMI/PMBOK. Línea base de alcance: [definición v0.1](Mi
 |---|---|
 | Owner / sponsor | Cristobal Arboleda |
 | Project Manager y arquitecto | Claude (Opus) |
-| Estado | Planificación; G0 aprobado el 2026-12-10 |
+| Estado | Planificación; G0 y G1 aprobados el 2026-12-10; fase 1 en marcha |
 | Actualizado | 2026-12-10 |
 
 ## 1. Acta de constitución
@@ -95,7 +95,7 @@ No hay fechas comprometidas; se fijarán con el owner tras G1. La secuencia es:
 | Gate | Condición | Decide |
 |---|---|---|
 | G0 | Plan y alcance revisados (**aprobado 2026-12-10**) | Owner |
-| G1 | ADR aprobado y contratos congelados | Owner |
+| G1 | ADR aprobado y contratos congelados (**aprobado 2026-12-10**) | Owner |
 | G2 | Fundaciones integradas y tests en verde | Arquitecto |
 | G3 | Herramientas completas con tests negativos | Arquitecto |
 | G4 | Revisión de seguridad sin hallazgos críticos o altos | Arquitecto |

@@ -13,11 +13,11 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 |---|---|---|---|---|
 | 0.0 | Estructura de gestión del proyecto | Arquitecto | — | done |
 | 0.1 | Auditoría upstream, versión ITFlow, endpoints, ADR | Arquitecto | — | done |
-| 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | in_progress |
-| 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | planned |
-| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | planned |
-| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | planned |
-| 1.4 | Fixtures API, plan UAT, instalación y rollback | Codex D | 0.2 | planned |
+| 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | done |
+| 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | in_progress |
+| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | in_progress |
+| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress |
+| 1.4 | Fixtures API, plan UAT, instalación y rollback | Codex D | 0.2 | in_progress |
 | 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | planned |
 | 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | planned |
 | 2.3 | Tareas, gates, validación de cierre | Codex C | 1.1, 1.2 | planned |
@@ -50,15 +50,15 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 **Aceptación:** ADR firmado por el owner y matriz con fuente por cada endpoint.
 
 ### 0.2 Contratos
-- [ ] Modelos Pydantic de entrada y salida para las 26 herramientas
-- [ ] Formato común de respuesta y catálogo de códigos de error
-- [ ] Matriz rol × herramienta (reader, orchestrator, executor, owner)
-- [ ] Interfaces entre módulos: cliente HTTP, policy, idempotencia, auditoría, registro de herramientas
-- [ ] Mapeo de estados semánticos a estados de ticket existentes
-- [ ] Estructura de carpetas y propiedad de archivos por agente
-- [ ] `docs/SECURITY.md` con modelo de amenazas
-- [ ] `AGENTS.md` con reglas para los agentes Codex
-- [ ] Commit base para crear los worktrees
+- [x] Modelos Pydantic de entrada y salida para las 26 herramientas
+- [x] Formato común de respuesta y catálogo de códigos de error
+- [x] Matriz rol × herramienta (reader, orchestrator, executor, owner)
+- [x] Interfaces entre módulos: cliente HTTP, policy, idempotencia, auditoría, registro de herramientas
+- [x] Mapeo de estados semánticos a estados de ticket existentes
+- [x] Estructura de carpetas y propiedad de archivos por agente
+- [x] `docs/SECURITY.md` con modelo de amenazas
+- [x] `AGENTS.md` con reglas para los agentes Codex
+- [x] Commit base para crear los worktrees
 
 **Aceptación:** contratos congelados (gate G1). Lo no verificado en vivo queda marcado como provisional.
 
