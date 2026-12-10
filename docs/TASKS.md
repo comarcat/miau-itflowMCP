@@ -37,15 +37,15 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 - [x] Owner aprueba el plan (gate G0, 2026-12-10)
 
 ### 0.1 Auditoría y ADR
-- [ ] Auditar `asrrin29/itflow-mcp-server`: licencia, acoplamiento, herramientas sensibles, versión de API
+- [x] Auditar `asrrin29/itflow-mcp-server`: licencia, acoplamiento, herramientas sensibles, versión de API
 - [x] Confirmar la versión de ITFlow instalada: 26.09.3, commit `dbf143d`, base de datos 2.7.8
 - [x] Comparar su API con la versión actual (26.12.9, commit `3086ada`): ver B-02
-- [ ] Contrastar los endpoints de la sección 5 con la documentación oficial y el código de ITFlow de esa versión
-- [ ] Confirmar soporte de `client_id=0` en proyectos, tickets y documentos
-- [ ] Confirmar permisos mínimos de la cuenta de servicio
-- [ ] Documentar efectos secundarios: notificaciones, menciones, plantillas
-- [ ] `docs/ADR-001.md`: fork o adaptador propio
-- [ ] Matriz de endpoints reales en `docs/API-CONTRACT.md`, marcando cada fila como verificada en vivo, en código o solo en documentación
+- [x] Contrastar los endpoints de la sección 5 con la documentación oficial y el código de ITFlow de esa versión
+- [ ] Confirmar soporte de `client_id=0` en vivo (en código: soportado en 26.12.9)
+- [x] Confirmar permisos mínimos: Support Modify y Client Read
+- [x] Documentar efectos secundarios: correos, SMS, plantillas y enlaces sin login
+- [ ] `docs/ADR-001.md`: escrito; falta la aprobación del owner
+- [x] Matriz de endpoints reales en `docs/API-CONTRACT.md`, marcando cada fila como verificada en vivo, en código o solo en documentación
 
 **Aceptación:** ADR firmado por el owner y matriz con fuente por cada endpoint.
 
@@ -151,7 +151,8 @@ No hay sandbox de ITFlow: se aplica D-08.
 
 | ID | Bloqueo | Afecta a | Necesita |
 |---|---|---|---|
-| B-01 | Faltan URL y API key de ITFlow (producción, única instancia) | Verificación en vivo de 0.1; 3.2; 3.3 | Owner |
+| B-01 | **Resuelto 2026-12-10.** URL y key recibidas; lectura comprobada | — | — |
+| B-03 | La key pertenece al usuario del owner; el MCP necesita una cuenta propia (D-13) | Escrituras y gates; 3.2; 3.3 | Owner, tras actualizar ITFlow |
 | B-02 | ITFlow 26.09.3 no incluye `projects/`, `tasks/`, `task_approvals/` ni `ticket_replies/update.php` en la API. Llegaron en 26.12 | Verificación en vivo; 3.2; 3.3 | Owner: actualizar ITFlow a 26.12.9 o posterior |
 
 El resto de 0.1 avanza con documentación y código público. Los mocks no cuentan como aceptación.

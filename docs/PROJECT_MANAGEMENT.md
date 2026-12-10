@@ -135,6 +135,7 @@ Probabilidad (P) e impacto (I): B baja, M media, A alta.
 | R-09 | Conflictos entre agentes en paralelo | M | M | Worktrees, propiedad de archivos y contratos congelados | Arquitecto | Abierto |
 | R-10 | OneDrive bloquea o corrompe `.git`, entornos virtuales o SQLite | M | M | Trabajo activo en `D:\Projects\miau-itflowMCP\`; copia en GitHub privado | Arquitecto | Mitigado |
 | R-11 | La actualización de ITFlow falla a medias: aplica migraciones de la base 2.7.8 a la 4.6.7 | M | A | Snapshot del servidor y backup de ITFlow antes; comprobar PHP 8.2 o posterior | Owner | Abierto |
+| R-12 | La API contacta a clientes por SMS o correo, o devuelve enlaces sin login | M | A | Reglas C-05, C-09, C-11 y C-14 de [API-CONTRACT.md](API-CONTRACT.md) | Arquitecto | Abierto |
 
 ## 8. Comunicaciones
 
@@ -168,7 +169,10 @@ Toda ampliación de alcance necesita aprobación del owner. Una solicitud indica
 | D-08 | 2026-12-10 | Sin sandbox, la prueba real va por etapas: mocks → lectura en producción → backup de ITFlow → escritura solo en el proyecto piloto, con autorización del owner | Solo existe producción; sustituye el "sandbox" de la definición | Por confirmar |
 | D-09 | 2026-12-10 | Repo en OneDrive, trabajo activo en `D:\Projects\miau-itflowMCP\` y remoto privado en GitHub | El owner quiere protegerse de pérdidas de trabajo | Aprobada |
 | D-10 | 2026-12-10 | Commit a `main` y push por cada grupo de cambios validado | Instrucción del owner | Aprobada |
-| D-11 | 2026-12-10 | Los contratos se fijan contra ITFlow 26.12.9 (`3086ada`); mínimo soportado: 26.12 | Es la primera serie con los endpoints necesarios | Propuesta |
+| D-11 | 2026-12-10 | Los contratos se fijan contra ITFlow 26.12.9 (`3086ada`); mínimo soportado: 26.12 | Es la primera serie con los endpoints necesarios | Aprobada |
+| D-12 | 2026-12-10 | Adaptador propio, sin fork ([ADR-001](ADR-001.md)) | El proyecto existente reintenta POST y no tiene identidad ni roles | Propuesta |
+| D-13 | 2026-12-10 | El MCP usa un usuario de ITFlow propio, distinto del owner | Con la cuenta del owner, el MCP podría aprobar sus propios gates y sus acciones quedarían a nombre del owner | Propuesta |
+| D-14 | 2026-12-10 | En v0.1 solo se crean documentos internos (`client_id=0`) | Los de clientes quedarían visibles en su portal | Propuesta |
 
 ## 11. Cierre
 
