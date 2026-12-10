@@ -141,10 +141,140 @@ def test_url_with_credentials_is_rejected_without_echo(env: dict[str, str]) -> N
     assert "ITFLOW_BASE_URL" in text and "HUNTER2" not in text
 
 
-@pytest.mark.parametrize("bind", ["0.0.0.0", "192.168.1.10", "itflow.example.com", "::"])  # noqa: S104
-def test_bind_must_be_loopback(env: dict[str, str], bind: str) -> None:
+@pytest.mark.parametrize(
+    "bind",
+    [
+        "0.0.0.0",  # noqa: S104
+        "itflow.example.com",
+        "::",
+        "8.8.8.8",
+        "169.254.1.1",
+        "172.32.0.1",
+        "172.15.255.1",
+        "192.0.2.10",
+        "100.64.0.1",
+        "fe80::1",
+        "fe80::1%eth0",
+        "2001:db8::1",
+        "::ffff:10.0.0.5",
+        "::ffff:8.8.8.8",
+        "10.0.0.5/8",
+    ],
+)
+def test_bind_must_be_loopback_or_private(env: dict[str, str], bind: str) -> None:
     env["MCP_BIND"] = bind
-    assert "MCP_BIND" in problems_of(env)
+    text = problems_of(env)
+    assert "MCP_BIND" in text
+    assert bind == "::" or bind not in text  # "::" also occurs in the fixed rule text
+
+
+def lan_env(env: dict[str, str], tmp_path: Path, bind: str) -> dict[str, str]:
+    env.update(
+        MCP_TRANSPORT="http",
+        MCP_BIND=bind,
+        MCP_TLS_CERT_FILE=str(write(tmp_path / "cert.pem", "FAKE-CERT")),
+        MCP_TLS_KEY_FILE=str(write(tmp_path / "key.pem", "FAKE-KEY")),
+        MCP_ALLOWED_HOSTS="10.0.0.5:8765,mcp.lan.example:*",
+    )
+    return env
+
+
+@pytest.mark.parametrize(
+    "bind", ["10.0.0.5", "172.16.0.1", "172.31.255.254", "192.168.7.9", "fd12:3456::5", "[fd00::1]"]
+)
+def test_private_bind_with_tls_and_hosts_is_accepted(
+    env: dict[str, str], tmp_path: Path, bind: str
+) -> None:
+    loaded = load_settings(lan_env(env, tmp_path, bind))
+    assert loaded.bind == bind
+    assert loaded.tls_cert_file == tmp_path / "cert.pem"
+    assert loaded.tls_key_file == tmp_path / "key.pem"
+    assert loaded.allowed_hosts == ("10.0.0.5:8765", "mcp.lan.example:*")
+
+
+def test_loopback_defaults_have_no_tls(env: dict[str, str]) -> None:
+    settings = load_settings(env)
+    assert settings.tls_cert_file is None and settings.tls_key_file is None
+
+
+def test_loopback_bind_may_carry_tls(env: dict[str, str], tmp_path: Path) -> None:
+    env["MCP_TLS_CERT_FILE"] = str(write(tmp_path / "cert.pem", "FAKE-CERT"))
+    env["MCP_TLS_KEY_FILE"] = str(write(tmp_path / "key.pem", "FAKE-KEY"))
+    assert load_settings(env).tls_key_file == tmp_path / "key.pem"
+
+
+@pytest.mark.parametrize("drop", ["MCP_TLS_CERT_FILE", "MCP_TLS_KEY_FILE"])
+def test_tls_files_come_in_pairs(env: dict[str, str], tmp_path: Path, drop: str) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    del lan[drop]
+    text = problems_of(lan)
+    assert "both or neither" in text and "10.0.0.5" not in text
+
+
+def test_private_bind_without_tls_is_rejected(env: dict[str, str], tmp_path: Path) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    del lan["MCP_TLS_CERT_FILE"], lan["MCP_TLS_KEY_FILE"]
+    text = problems_of(lan)
+    assert "requires MCP_TLS_CERT_FILE" in text and "10.0.0.5" not in text
+
+
+def test_private_bind_requires_explicit_hosts(env: dict[str, str], tmp_path: Path) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    del lan["MCP_ALLOWED_HOSTS"]
+    assert "MCP_ALLOWED_HOSTS: required" in problems_of(lan)
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "*",
+        "*:8765",
+        "*.lan.example:*",
+        "10.0.0.*:8765",
+        "mcp*",
+        "[fd00::*]:8765",
+        "10.0.0.5:8765,*",
+    ],
+)
+def test_private_bind_rejects_wildcard_hosts(
+    env: dict[str, str], tmp_path: Path, hosts: str
+) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    lan["MCP_ALLOWED_HOSTS"] = hosts
+    text = problems_of(lan)
+    assert "wildcard" in text and hosts not in text
+
+
+def test_private_bind_allows_port_wildcard(env: dict[str, str], tmp_path: Path) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    lan["MCP_ALLOWED_HOSTS"] = "10.0.0.5:*,[fd00::5]:*"
+    assert load_settings(lan).allowed_hosts == ("10.0.0.5:*", "[fd00::5]:*")
+
+
+def test_private_bind_is_validated_under_stdio_too(env: dict[str, str], tmp_path: Path) -> None:
+    env["MCP_BIND"] = "10.0.0.5"
+    text = problems_of(env)
+    assert "requires MCP_TLS_CERT_FILE" in text and "MCP_ALLOWED_HOSTS: required" in text
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    lan["MCP_TRANSPORT"] = "stdio"
+    assert load_settings(lan).bind == "10.0.0.5"
+
+
+def test_tls_problems_never_echo_values(env: dict[str, str], tmp_path: Path) -> None:
+    env["MCP_TLS_CERT_FILE"] = str(tmp_path / "missing-cert.pem")
+    env["MCP_TLS_KEY_FILE"] = str(tmp_path / "missing-key.pem")
+    text = problems_of(env)
+    assert "MCP_TLS_CERT_FILE: the file does not exist" in text
+    assert "MCP_TLS_KEY_FILE: the file does not exist" in text
+    assert "missing-cert" not in text and "missing-key" not in text and str(tmp_path) not in text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_tls_key_must_not_be_group_or_world_accessible(env: dict[str, str], tmp_path: Path) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    Path(lan["MCP_TLS_KEY_FILE"]).chmod(0o640)
+    text = problems_of(lan)
+    assert "MCP_TLS_KEY_FILE: permissions" in text and str(tmp_path) not in text
 
 
 @pytest.mark.parametrize("port", ["0", "70000", "abc", "-1"])
