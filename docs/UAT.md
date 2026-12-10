@@ -1,26 +1,75 @@
 # Pruebas de aceptación UAT
 
-Este plan no registra casos como aprobados. La validación real seguirá D-08: **simulación**, **solo lectura en producción**, **backup** y, únicamente con autorización expresa del owner, **escrituras limitadas al proyecto piloto**. A11 (timeout) y los casos de 5xx de A13 solo se demuestran en el fake; no se inducirán fallos en producción.
+Este plan no registra casos como aprobados. El orden sigue D-08: **simulación → solo lectura en producción → backup de ITFlow → escrituras limitadas al proyecto piloto → lectura de progreso y cierre**. La etapa de backup tiene su propia lista obligatoria antes de habilitar escrituras. G5 requiere instalación de prueba, rollback probado y autorización de escritura piloto; G6 requiere UAT aceptado y autorización de producción por el owner. No se pasa un gate por inferencia. A11 y los escenarios 5xx de A13 se ejecutan solo en el fake; nunca se inducen en producción.
 
-Evidencia sugerida por caso: salida de prueba, logs redactados, versión ITFlow, identificadores, capturas de la UI y commit. No adjuntar keys, tokens, datos de otros clientes ni respuestas completas con información sensible.
+La evidencia se redacta antes de adjuntarla. No incluir keys, tokens, información de otros clientes ni cuerpos completos de ITFlow. Cada resultado queda en blanco hasta que exista evidencia adecuada.
 
-| ID | Fase | Precondiciones | Pasos | Resultado esperado | Evidencia a adjuntar | Resultado |
-|---|---|---|---|---|---|---|
-| A01 | Solo lectura | MCP configurado con key y token de prueba del owner | Consultar health y listar herramientas; ejecutar lectura autorizada | Descubrimiento y lectura funcionan; ningún secreto en salida | Salida redactada, versión y log | |
-| A02 | Escritura piloto | A01 aprobado; proyecto piloto interno aprobado por owner | Crear proyecto interno y revisar en UI | Cliente 0 y fechas correctas; referencia conservada | ID, captura UI, auditoría | |
-| A03 | Escritura piloto | Proyecto piloto disponible | Crear dos tickets vinculados y tareas | Relación y orden visibles en UI | IDs y capturas | |
-| A04 | Escritura piloto | Entidad del piloto y marca actual conocida | Actualizar campo permitido y releer | Cambio coincide con ITFlow; conflicto concurrente informado | Valores antes/después | |
-| A05 | Escritura piloto | Ticket interno sin contacto | Añadir nota interna y registrar duración | Nota Internal y tiempo correcto; sin correo público | Captura y auditoría redactada | |
-| A06 | Escritura piloto | Ticket piloto sin contacto; mapeo revisado | Reportar bloqueo | Causa y siguiente acción quedan registradas; estado solo cambia si está configurado | ID y captura | |
-| A07 | Escritura piloto + UI humana | Tarea con gate y aprobador owner | Solicitar gate; intentar completar; owner aprueba en UI y volver a comprobar | Gate pendiente impide completar; aprobación humana permite completar | Estados UI y salida | |
-| A08 | Escritura piloto | Proyecto interno y documento de prueba | Crear y actualizar documento | No visible al cliente; versión previa preservada; referencia interna | Captura UI e historial | |
-| A09 | Solo lectura | Tickets y tareas del piloto existentes | Consultar estado de proyecto | Estadísticas distinguen tareas y tickets y coinciden con UI | Salida y captura | |
-| A10 | Simulación | Fake y almacenamiento local de prueba | Repetir mismo operation_id; luego cambiar payload | No duplica; payload distinto devuelve mismatch | Salida de pruebas | |
-| A11 | Simulación (solo fake) | Fake con timeout antes/después del POST | Ejecutar una operación y simular ambos tiempos | POST no se repite; posible aplicación queda unknown y se concilia | Prueba y auditoría fake | |
-| A12 | Simulación y solo lectura | Dos identidades con scopes separados | Intentar acceso cruzado y revisar rutas permitidas | Acceso fuera de alcance equivale a not_found; rutas prohibidas no existen | Pruebas y lista de endpoints | |
-| A13 | Simulación; 5xx solo fake | Fake configurado con respuestas adversas | Probar success False HTTP 200, 403, 429, timeout, 5xx, JSON inválido y datos inválidos | Errores clasificados sin filtrar cuerpo upstream ni secretos | Resultados de fake | |
-| A14 | Simulación y lectura piloto | Proyecto con trabajo pendiente | Preparar cierre; luego confirmar cierre humano en UI si autorizado | Impedimentos detectados; MCP no cierra proyecto | Lista de bloqueos y captura | |
-| A15 | Simulación y despliegue | SQLite de prueba respaldado | Reiniciar servicio y recuperar estado | Auditoría persiste y operaciones pendientes requieren conciliación | Logs y estado SQLite | |
-| A16 | Simulación y lectura piloto | Clientes MCP instalados; permisos por rol definidos | Conectar Claude, Codex y Hermes; Windmill solo si hay cliente compatible | Cada cliente opera con su identidad y rol; escritura solo tras autorización | Config redactada y salidas | |
-| A17 | Simulación | Fake, dos llamadas concurrentes con mismo ID | Lanzar las dos llamadas | Una reserva evita POST duplicado; otra llamada queda en progreso o reutiliza resultado | Prueba de concurrencia | |
-| A18 | Simulación y escritura piloto | Sin contactos en entidades piloto | Verificar notas, documentos, alcance y eventos de notificación | Sin divulgación pública ni cruce de datos; eventos potenciales conocidos | Eventos del fake, capturas y auditoría | |
+## Etapa 1 — Simulación
+
+Use el fake ITFlow, almacenamiento temporal y credenciales evidentemente ficticias. La simulación no cuenta como aprobación de lecturas ni escrituras reales.
+
+| ID | Precondiciones | Pasos | Criterio de aceptación (sección 9) | Evidencia a adjuntar | Resultado |
+|---|---|---|---|---|---|
+| A10 | Fake y SQLite temporal disponibles | Repetir mismo `operation_id`; después cambiar payload conservando el ID | misma operación no duplica; payload distinto rechazado | Salida de pruebas y estado fake | |
+| A11 | Fake con timeout antes y después de aplicar POST | Simular ambos escenarios y consultar estado | estado unknown y sin repetición automática | Prueba y auditoría fake | |
+| A12 | Dos identidades con scopes separados | Intentar acceso cruzado y recorrer endpoints permitidos | acceso cruzado y endpoints prohibidos rechazados | Pruebas y lista de endpoints | |
+| A13 | Fake con fallos configurables | Probar success False HTTP 200, 403, 429, timeout, 5xx, JSON inválido y datos inválidos | 200 con success False, 403, 429, timeout y datos inválidos tratados | Resultados del fake; 5xx/timeout marcados fake-only | |
+| A15 | SQLite de prueba respaldado | Reiniciar proceso simulado y recuperar estado | servicio recupera auditoría y operaciones pendientes requieren conciliación | Logs y estado SQLite temporal | |
+| A17 | Fake, dos llamadas simultáneas con el mismo ID | Lanzar ambas llamadas al mismo tiempo | dos llamadas con mismo operation_id no generan duplicados | Prueba de concurrencia y conteo de escrituras fake | |
+
+## Etapa 2 — Solo lectura en producción
+
+Gates de entrada: build y revisión aprobados; `MCP_READ_ONLY=true`; allowlists revisadas; key válida; ITFlow 26.12.9 confirmado. No ejecutar operaciones mutantes.
+
+Para la variante LAN con TLS, registre por separado estas comprobaciones antes de declarar A01 listo. `curl` sin autorización debe recibir 401 del endpoint MCP; la comprobación de firewall se hace desde una estación fuera del CIDR permitido. No abra el listener en interfaces comodín para probarlo.
+
+| Comprobación LAN | Pasos | Evidencia | Resultado |
+|---|---|---|---|
+| Equipo autorizado conecta por TLS | Desde una estación permitida, ejecute `curl.exe --cacert private-ca.crt https://IP_PRIVADA:8765/healthz` y conecte al endpoint `/mcp` | Resultado de TLS y herramienta health, sin token en evidencia | |
+| Solicitud sin bearer token es rechazada | `curl.exe --cacert private-ca.crt -i https://IP_PRIVADA:8765/mcp` | Código HTTP 401 | |
+| Origen fuera del CIDR no conecta al puerto | Desde una estación no permitida, intente `Test-NetConnection IP_PRIVADA -Port 8765` | Conexión rechazada o expira; estación y resultado | |
+| No existe listener wildcard | En LXC, ejecute `sudo ss -lntp` y revise puerto 8765 | Listener solo en loopback o IP privada explícita; sin `0.0.0.0:8765` ni `[::]:8765` | |
+
+| ID | Precondiciones | Pasos | Criterio de aceptación (sección 9) | Evidencia a adjuntar | Resultado |
+|---|---|---|---|---|---|
+| A01 | MCP instalado con key y token owner; solo lectura activa | Consultar health, descubrir herramientas y hacer lecturas autorizadas | tools/list y lectura real funcionan; secretos ausentes | Salida redactada, versión y log | |
+| A12 | Dos identidades de producción con scopes mínimos; solo lectura | Probar lectura autorizada y acceso cruzado; comprobar que endpoints prohibidos no existen | acceso cruzado y endpoints prohibidos rechazados | Resultado de lecturas y lista de herramientas | |
+
+## Etapa 3 — Backup de ITFlow (checklist propio; requisito de G5)
+
+El owner sigue el procedimiento de backup del propio servidor ITFlow, distinto del respaldo SQLite del MCP. Adjunte evidencia de backup completo y verificación de restaurabilidad. No habilite escrituras hasta que el owner marque la lista.
+
+| Comprobación | Evidencia requerida | Resultado |
+|---|---|---|
+| Backup de ITFlow completado mediante el procedimiento del owner | Registro de fecha, alcance y destino redactados | |
+| Backup verificado y restauración posible según el checklist de ITFlow | Resultado de verificación o ensayo aprobado por el owner | |
+| Backup separado y distinguible del backup de SQLite del MCP | Identificador de ambos respaldos y ubicación protegida | |
+| Rollback del MCP probado en instalación de prueba y datos de auditoría preservados/conservados | Evidencia del ensayo y revisión del owner | |
+| Gate G5: instalación de prueba, rollback probado y autorización explícita de escrituras en piloto | Decisión/fecha del owner | |
+
+## Etapa 4 — Escrituras acotadas al proyecto piloto
+
+Solo después del checklist de backup y de G5. El owner limita scopes al piloto interno sin contactos; configura `MCP_READ_ONLY=false` y autoriza la ventana. No tocar otros proyectos o clientes.
+
+| ID | Precondiciones | Pasos | Criterio de aceptación (sección 9) | Evidencia a adjuntar | Resultado |
+|---|---|---|---|---|---|
+| A02 | A01 aprobada; piloto interno autorizado; backup checklist y G5 completos | Crear proyecto interno y revisar en UI | proyecto visible en UI, scope y fechas correctos | ID, captura UI y auditoría redactada | |
+| A03 | Proyecto piloto A02 visible y aprobado | Crear dos tickets vinculados y tareas; revisar orden | dos tickets vinculados y tareas ordenadas visibles | IDs y capturas UI | |
+| A04 | Entidad de piloto y `updated_at` conocido | Actualizar campo permitido, releer y probar conflicto concurrente controlado | cambios permitidos verificados por lectura | Valores antes/después y resultado de conflicto | |
+| A05 | Ticket piloto interno, sin contacto | Añadir nota interna y registrar duración | nota interna, duración correcta, sin correo público | Captura, auditoría redactada y verificación de correo | |
+| A06 | Ticket piloto sin contacto; mapeo de estado revisado | Reportar bloqueo y comprobar estado/nota | causa y acción registrada, estado según mapeo | ID y captura UI | |
+| A07 | Tarea piloto con gate y aprobador owner | Solicitar gate; comprobar que no se completa pendiente; aprobar en UI y volver a comprobar | pendiente impide completar; aprobación humana habilita | Estados UI y salida MCP | |
+| A08 | Proyecto interno y documento piloto | Crear y actualizar documento | documento interno y referencia al ticket; versión previa conservada | Captura UI e historial | |
+| A16 | Roles y clientes aprobados individualmente; clientes soportados disponibles | Desde Claude Code, Codex y Hermes, probar lectura y escritura permitidas para cada rol y rechazo de una escritura fuera del rol; Windmill solo si hay cliente compatible | Claude, Codex y Hermes prueban lectura/escritura según rol; Windmill solo si cliente disponible | Cliente, rol, resultados de lectura/escritura y auditoría redactada | |
+
+## Etapa 5 — Lectura del progreso y cierre humano
+
+Ejecute estas comprobaciones solo después de que A02 y A03 hayan creado los registros necesarios; el cierre efectivo permanece manual en ITFlow.
+
+| ID | Precondiciones | Pasos | Criterio de aceptación (sección 9) | Evidencia a adjuntar | Resultado |
+|---|---|---|---|---|---|
+| A09 | A02 y A03 completadas; tickets y tareas del piloto existen | Consultar progreso y comparar con UI | coincide con UI, distingue tareas y tickets | Salida y captura UI | |
+| A14 | Prueba equivalente en fake completada en simulación; piloto con trabajo pendiente y autorización humana | Comprobar impedimentos en el piloto; el cierre solo lo hace una persona en UI si autorizado | trabajo pendiente bloquea preparación; cierre humano visible | Lista de impedimentos y captura UI | |
+| A18 | A05 y A08 completadas; no hay contactos en entidades piloto | Revisar notas, documentos, alcance y eventos potenciales | sin divulgación pública ni cruce de datos; efectos potenciales conocidos | Eventos, capturas y auditoría redactada | |
+
+Al terminar los casos requeridos, el owner decide G6: UAT aceptado y producción autorizada. Una aceptación UAT no amplía scopes ni cambia el gate humano de aprobaciones/cierre.

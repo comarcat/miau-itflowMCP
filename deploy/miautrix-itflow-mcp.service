@@ -1,6 +1,9 @@
 [Unit]
 Description=Miautrix ITFlow MCP
-After=network.target
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -17,13 +20,24 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/miautrix-itflow-mcp
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-IPAddressDeny=any
-IPAddressAllow=127.0.0.1
 MemoryMax=512M
 CPUQuota=100%
 TasksMax=64
 LimitNOFILE=1024
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target
