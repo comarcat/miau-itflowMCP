@@ -26,6 +26,8 @@ class DefaultPolicy:
         ):
             return False
         project_id, ticket_id = scope.project_id, scope.ticket_id
+        if project_id is None and ticket_id is None:
+            return True
         created = project_id is not None and self._projects.is_created_by_mcp(project_id)
         if self._settings.allowed_project_ids is not None:
             if project_id is not None:
@@ -39,9 +41,7 @@ class DefaultPolicy:
                 return True
             if project_id is not None and project_id in (identity.project_ids or frozenset()):
                 return True
-            if created and identity.role in {Role.ORCHESTRATOR, Role.OWNER}:
-                return True
-            return False
+            return bool(created and identity.role in {Role.ORCHESTRATOR, Role.OWNER})
         return True
 
     def authorize_scope(self, identity: Identity, tool: ToolName, scope: Scope) -> None:
