@@ -12,7 +12,16 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 
 | ID | Fecha | Tarea | Severidad | Resumen | Estado |
 |---|---|---|---|---|---|
-| — | — | — | — | Sin errores registrados | — |
+| ERR-001 | 2026-12-10 | 1.1 | Alta | Una respuesta ambigua a una escritura se daba por rechazada, lo que invitaba a repetirla | Resuelto (`8117f81`) |
+| ERR-002 | 2026-12-10 | 1.1 | Media | El límite de tiempo era por intento: una lectura podía tardar 16 veces lo configurado | Resuelto (`b2b9e36`) |
+| ERR-003 | 2026-12-10 | 1.1 | Baja | Un error interno conservaba en memoria la petición con la API key | Resuelto (`b2b9e36`) |
+| ERR-004 | 2026-12-10 | 1.2 | Alta | Una operación `unknown` podía volver a enviarse y duplicar datos | En corrección |
+| ERR-005 | 2026-12-10 | 1.3 | Alta | Al detener el servicio se cortaba sin cerrar la base de datos ni las operaciones en curso | En corrección |
+| ERR-006 | 2026-12-10 | 1.3 | Media | Un token puesto en la URL quedaba en el registro de accesos | En corrección |
+| ERR-007 | 2026-12-10 | 1.4 | Alta | El simulador aceptaba peticiones que ITFlow rechaza, y ocultaba errores del MCP | En corrección |
+| ERR-008 | 2026-12-10 | 1.4b | Alta | El servicio instalado no podía leer su clave y el rollback automático no funcionaba | En corrección |
+
+Todos se detectaron en revisión, antes de integrar en `main`. Ninguno llegó a producción.
 
 ## Plantilla
 

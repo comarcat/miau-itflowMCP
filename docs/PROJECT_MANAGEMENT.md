@@ -176,6 +176,7 @@ Toda ampliación de alcance necesita aprobación del owner. Una solicitud indica
 | D-13 | 2026-12-10 | El MCP usa el usuario de ITFlow del owner | Decisión del owner. Se había propuesto una cuenta separada; el riesgo residual es R-13 | Aprobada |
 | D-14 | 2026-12-10 | En v0.1 solo se crean documentos internos (`client_id=0`) | Los de clientes quedarían visibles en su portal | Aprobada |
 | D-15 | 2026-12-10 | El MCP se instala en el mismo LXC que ITFlow | Instrucción del owner; se aísla con usuario de sistema propio y sin acceso a los archivos de ITFlow | Aprobada |
+| D-16 | 2026-12-10 | El MCP se usará en la dirección local (LAN) del LXC; fuera de loopback exige TLS y hosts explícitos. No se publica en internet | El uso en la LAN lo decide el owner; el diseño de TLS (uvicorn, `MCP_TLS_*`, `MCP_ALLOWED_HOSTS` explícito) es del arquitecto | Aprobada |
 
 ## 11. Cierre
 

@@ -5,6 +5,13 @@ mapping (default ``os.environ``) and the TOML identities file, and returns immut
 objects. Every problem found is reported at once in a single ``ConfigError``. Messages
 name variables and rules, never values, so a secret cannot leak through an error.
 Secrets and token hashes are excluded from ``repr``.
+
+Binding policy: ``MCP_BIND`` is loopback (default) or one specific private address
+(RFC 1918 IPv4, or IPv6 ULA ``fc00::/7``). A non-loopback bind additionally requires
+``MCP_TLS_CERT_FILE`` and ``MCP_TLS_KEY_FILE`` and an explicit ``MCP_ALLOWED_HOSTS`` whose
+host parts contain no wildcard, so a bearer token never crosses the network in clear text.
+The check is the same for every transport (fail closed): a non-loopback bind is rejected
+without TLS and explicit hosts even under stdio, where it is otherwise unused.
 """
 
 from __future__ import annotations
@@ -52,6 +59,8 @@ KNOWN_VARIABLES = frozenset(
         "MCP_PORT",
         "MCP_ALLOWED_HOSTS",
         "MCP_ALLOWED_ORIGINS",
+        "MCP_TLS_CERT_FILE",
+        "MCP_TLS_KEY_FILE",
     }
 )
 
@@ -140,14 +149,20 @@ class Settings:
     db_path: Path
     transport: Literal["stdio", "http"]
     bind: str
-    """Loopback address."""
+    """Loopback address, or one specific private address (RFC 1918 IPv4 or IPv6 ULA); the
+    latter only with TLS and explicit ``allowed_hosts``."""
     port: int
     allowed_hosts: tuple[str, ...]
+    """Host patterns. Explicit, without a wildcard host part, when ``bind`` is not loopback."""
     allowed_origins: tuple[str, ...]
     identities: tuple[Identity, ...]
     """Never empty; names are unique."""
     credentials: tuple[TokenCredential, ...] = field(repr=False)
     """One per identity, in the same order; hashes are unique."""
+    tls_cert_file: Path | None = None
+    """TLS certificate chain (PEM). Set together with ``tls_key_file``, or both None."""
+    tls_key_file: Path | None = None
+    """TLS private key (PEM); on POSIX it has no permissions for group or others."""
 
     def identity_named(self, name: str) -> Identity | None:
         """Return the identity called ``name``, if any."""
@@ -161,6 +176,33 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_private_bind(host: str) -> bool:
+    """True for one specific RFC 1918 IPv4 or IPv6 ULA address (not ``is_private``)."""
+    if "%" in host:
+        return False
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return False
+    return any(address in net for net in _PRIVATE_NETWORKS if net.version == address.version)
+
+
+def _host_part(pattern: str) -> str:
+    if pattern.startswith("["):
+        return pattern[: pattern.find("]") + 1] or pattern
+    return pattern.rsplit(":", 1)[0] if pattern.count(":") == 1 else pattern
 
 
 class _Problems:
@@ -463,9 +505,40 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         problems.add("MCP_DB_PATH: the parent directory does not exist.")
 
     bind = get("MCP_BIND") or DEFAULT_BIND
-    if not _is_loopback(bind):
-        problems.add("MCP_BIND: must be a loopback address (127.0.0.1, ::1 or localhost).")
+    exposed = False
+    if _is_loopback(bind):
+        pass
+    elif _is_private_bind(bind):
+        exposed = True
+    else:
+        problems.add(
+            "MCP_BIND: must be a loopback address (127.0.0.1, ::1 or localhost) or one "
+            "specific private address (10/8, 172.16/12, 192.168/16 or fc00::/7)."
+        )
         bind = DEFAULT_BIND
+
+    tls_cert: Path | None = None
+    tls_key: Path | None = None
+    raw_cert, raw_key = get("MCP_TLS_CERT_FILE"), get("MCP_TLS_KEY_FILE")
+    if (raw_cert is None) != (raw_key is None):
+        problems.add("MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE: define both or neither.")
+    elif raw_cert is not None and raw_key is not None:
+        tls_cert, tls_key = Path(raw_cert), Path(raw_key)
+        try:
+            tls_cert.read_bytes()
+        except OSError:
+            problems.add("MCP_TLS_CERT_FILE: the file does not exist or cannot be read.")
+        try:
+            if os.name == "posix" and tls_key.stat().st_mode & 0o077:
+                problems.add("MCP_TLS_KEY_FILE: permissions must be 0600 or stricter.")
+            else:
+                tls_key.read_bytes()
+        except OSError:
+            problems.add("MCP_TLS_KEY_FILE: the file does not exist or cannot be read.")
+    if exposed and tls_cert is None:
+        problems.add(
+            "MCP_BIND: a non-loopback address requires MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE."
+        )
 
     def _port(raw: str) -> int | None:
         return int(raw) if raw.isascii() and raw.isdecimal() and 1 <= int(raw) <= 65535 else None
@@ -475,6 +548,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     hosts = tuple(_csv(get("MCP_ALLOWED_HOSTS") or "")) or DEFAULT_ALLOWED_HOSTS
     if any(not _HOST_RE.match(h) for h in hosts):
         problems.add("MCP_ALLOWED_HOSTS: entries must be host or host:port patterns.")
+    if exposed:
+        if get("MCP_ALLOWED_HOSTS") is None:
+            problems.add("MCP_ALLOWED_HOSTS: required when MCP_BIND is not loopback.")
+        elif any("*" in _host_part(h) for h in hosts):
+            problems.add("MCP_ALLOWED_HOSTS: the host part must not contain a wildcard.")
     origins = tuple(_csv(get("MCP_ALLOWED_ORIGINS") or ""))
     if any(not _ORIGIN_RE.match(o) for o in origins):
         problems.add("MCP_ALLOWED_ORIGINS: entries must look like https://host[:port].")
@@ -517,4 +595,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         allowed_origins=origins,
         identities=identities,
         credentials=credentials,
+        tls_cert_file=tls_cert,
+        tls_key_file=tls_key,
     )
