@@ -9,7 +9,7 @@ Objetivo: ITFlow **26.12.9**, commit `3086ada`. Extraído del código fuente el 
 | Tema | Comportamiento |
 |---|---|
 | Base | `{ITFLOW_BASE_URL}/api/v1/` |
-| Autenticación | Cabecera `X-API-Key` (única forma que usa el MCP). También acepta `api_key` en el cuerpo JSON. En la URL da 401 desde la base 4.5.0 |
+| Autenticación | Cabecera `X-API-Key` (única forma que usa el MCP). También acepta `api_key` en el cuerpo JSON. En la URL da 401 desde la base 4.5.0, aunque la cabecera sea válida |
 | Métodos | GET para leer, con parámetros en la URL. POST para escribir, solo con cuerpo JSON; un formulario llega vacío |
 | `success` | String `"True"` o `"False"` |
 | Lectura correcta | `{success, count: int, data: [...]}` |
@@ -17,7 +17,7 @@ Objetivo: ITFlow **26.12.9**, commit `3086ada`. Extraído del código fuente el 
 | Actualización correcta | `{success, count: int}`, sin `data` |
 | Fallo | `{success: "False", message}`, **a menudo con HTTP 200** |
 | Códigos | 400 validación · 401 key ausente, inválida o caducada · 403 permiso, módulo apagado o cliente no permitido · 405 método |
-| Paginación | `limit` (50 por defecto, sin máximo) y `offset`. No hay total |
+| Paginación | `limit` (50 por defecto, sin máximo; menor que 1 se toma como 1) y `offset`. No hay total |
 | Límite de uso | No existe en ITFlow. Diez fallos de key por IP en 10 minutos generan una alerta |
 | Caducidad | La key deja de servir al **comenzar** el día de caducidad |
 
@@ -82,6 +82,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 
 **`projects/create.php`** — `project_name`* (255), `client_id`, `project_description`, `project_start`, `project_due` (`AAAA-MM-DD`), `project_budget_hours`, `project_manager`, `project_contact_id`, `project_template_id`, `assign_to_manager`
 - Añade `project_reference` y `tickets_raised` a la respuesta.
+- Devuelve 400 si una fecha no es válida, el cierre es anterior al inicio, el manager no es un agente activo o el contacto no es del cliente. `projects/update.php` valida lo mismo.
 - Notifica dentro de ITFlow al manager, sin correo.
 - Con plantilla, cada ticket creado **puede enviar un SMS al contacto del proyecto** (ver `apply_template`).
 
@@ -103,6 +104,8 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - En tickets de cliente asigna el contacto principal si no se indica uno.
 - `ticket_details` se guarda como HTML sin sanear: el MCP debe escapar el texto.
 - Una prioridad inválida se convierte en `Medium` sin avisar: el MCP valida antes.
+- Un `ticket_assigned_to` desconocido o inactivo se guarda como 0 (sin asignar) sin avisar, también en `update`: el MCP lo comprueba releyendo.
+- Devuelve 400 con `ticket_status` 4, 5, inactivo o desconocido.
 
 **`tickets/update.php`** — `ticket_id`*, `client_id`*, y `ticket_subject`, `ticket_details`, `ticket_priority`, `ticket_assigned_to`, `ticket_project_id`. Conserva.
 - No cambia el estado. No modifica tickets cerrados.
@@ -119,9 +122,9 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 
 **`tasks/read.php`** — `ticket_id` o `task_id`*. Sin paginación. Incluye `approvals` con `approval_status`: `pending`, `approved` o `declined`.
 
-**`tasks/create.php`** — `ticket_id`*, `task_name`* (255), `task_completion_estimate` (minutos). El ticket no puede estar resuelto ni cerrado.
+**`tasks/create.php`** — `ticket_id`*, `task_name`* (255), `task_completion_estimate` (minutos). El ticket no puede estar resuelto ni cerrado. Asigna el último lugar en el orden.
 
-**`tasks/update.php`** — `task_id`* y al menos uno de `task_name`, `task_order`, `task_completion_estimate`. Conserva.
+**`tasks/update.php`** — `task_id`* y al menos uno de `task_name`, `task_order`, `task_completion_estimate`. Conserva. Se rechaza si el ticket está resuelto o cerrado.
 
 **`tasks/complete.php`** — `task_id`*, `completed`
 - ITFlow rechaza con 400 si hay aprobaciones pendientes o rechazadas.
@@ -132,6 +135,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 ### Aprobaciones
 
 **`task_approvals/create.php`** — `task_id`*, `approval_scope`* (`internal`, `client`), `approval_type`, `approval_required_user_id`
+- Se rechaza si la tarea ya está completada, o si el ticket está resuelto o cerrado.
 - Con `client` **envía un correo al cliente** con un enlace de aprobación.
 - Con `internal` + `specific` avisa al agente indicado dentro de ITFlow y por correo, con un enlace que **aprueba sin iniciar sesión**. Quien tenga ese correo puede aprobar.
 - Si el agente indicado es el usuario de la propia key, no avisa a nadie.
@@ -144,7 +148,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - Solo es pública si el tipo dice `Public`. El MCP envía siempre `Internal` fijo.
 - Un tiempo mal escrito se guarda como `00:00:00` sin avisar: el MCP valida antes.
 - No existe marca de facturable por nota; depende del ticket.
-- Un ticket cerrado devuelve 400.
+- Un ticket cerrado devuelve 400. También un `ticket_status` Nuevo, Cerrado o inactivo, y el 4 si quedan tareas abiertas.
 - Sin `ticket_status`, una nota interna no envía correos ni SMS.
 - **Con `ticket_status`, una nota interna puede escribir al cliente:** por correo, si el estado avisa en la primera respuesta, el ticket aún no la tiene y los avisos a clientes están activos; o por SMS, si el estado es 4 (Resuelto). El MCP nunca envía 4 por esta vía.
 
