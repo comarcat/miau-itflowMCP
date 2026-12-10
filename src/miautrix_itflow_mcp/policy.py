@@ -1,0 +1,50 @@
+"""Role and entity-scope authorization."""
+
+from __future__ import annotations
+
+from .config import Settings
+from .errors import AppError, ErrorCode
+from .models import MUTATIONS, Identity, Role, Scope, ToolName, role_allows
+from .ports import ProjectRegistry
+
+
+class DefaultPolicy:
+    """Apply ARCHITECTURE.md section 6 using ITFlow-read scope."""
+
+    def __init__(self, settings: Settings, projects: ProjectRegistry) -> None:
+        self._settings = settings
+        self._projects = projects
+
+    def authorize_tool(self, identity: Identity, tool: ToolName) -> None:
+        if not role_allows(identity.role, tool) or (tool in MUTATIONS and self._settings.read_only):
+            raise AppError(ErrorCode.FORBIDDEN, "This operation is not permitted.")
+
+    def allows(self, identity: Identity, scope: Scope) -> bool:
+        if (
+            scope.client_id not in self._settings.allowed_client_ids
+            or scope.client_id not in identity.client_ids
+        ):
+            return False
+        project_id, ticket_id = scope.project_id, scope.ticket_id
+        created = project_id is not None and self._projects.is_created_by_mcp(project_id)
+        if self._settings.allowed_project_ids is not None:
+            if project_id is not None:
+                if project_id not in self._settings.allowed_project_ids and not created:
+                    return False
+            elif ticket_id is None or ticket_id not in (identity.ticket_ids or frozenset()):
+                return False
+        restricted = identity.project_ids is not None or identity.ticket_ids is not None
+        if restricted:
+            if ticket_id is not None and ticket_id in (identity.ticket_ids or frozenset()):
+                return True
+            if project_id is not None and project_id in (identity.project_ids or frozenset()):
+                return True
+            if created and identity.role in {Role.ORCHESTRATOR, Role.OWNER}:
+                return True
+            return False
+        return True
+
+    def authorize_scope(self, identity: Identity, tool: ToolName, scope: Scope) -> None:
+        del tool
+        if not self.allows(identity, scope):
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
