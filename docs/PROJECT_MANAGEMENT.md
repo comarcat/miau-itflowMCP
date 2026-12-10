@@ -1,0 +1,177 @@
+# Plan de gestión del proyecto — Miautrix ITFlow MCP v0.1
+
+Estructura inspirada en PMI/PMBOK. Línea base de alcance: [definición v0.1](Miautrix-ITFlow-MCP-Project-v0.1.md) (2026-12-08).
+
+| | |
+|---|---|
+| Owner / sponsor | Cristobal Arboleda |
+| Project Manager y arquitecto | Claude (Opus) |
+| Estado | Planificación; G0 aprobado el 2026-12-10 |
+| Actualizado | 2026-12-10 |
+
+## 1. Acta de constitución
+
+**Propósito.** Dar a Claude, Codex y Hermes un acceso seguro a ITFlow, que será el registro oficial de proyectos, paquetes de trabajo, actividades, horas y aprobaciones.
+
+**Objetivo de v0.1.** Gestionar un proyecto real desde un agente y verificarlo en la interfaz nativa de ITFlow.
+
+**Criterios de éxito**
+- Casos A01–A18 superados con evidencia real.
+- Ninguna escritura duplicada ni acceso cruzado entre clientes o proyectos.
+- Aprobaciones y cierres hechos siempre por una persona en la UI.
+- Aceptación explícita del owner.
+
+**Restricciones**
+- No modificar ITFlow, sus tablas ni proyectos existentes. Sin acceso directo a la base de datos.
+- No tocar Club164+, Miau-TTS, Miau-Video ni Windmill durante el desarrollo.
+- Python 3.12+, SDK oficial MCP, HTTPX, Pydantic, pytest y SQLite.
+
+**Supuestos por validar**
+- La instalación del owner expone los endpoints de la sección 5.
+- ITFlow admite proyectos, tickets y documentos internos con `client_id=0`.
+- _Descartado el 2026-12-10:_ no hay entorno de pruebas. Solo existe la instancia de producción, con poca información (ver D-08).
+
+## 2. Alcance
+
+**Incluido:** las 26 herramientas de la sección 5, identidad y policy, auditoría, idempotencia, stdio y Streamable HTTP, instalador, documentación y piloto.
+
+**Excluido de v0.1:** aprobar gates, borrar, archivar, finanzas, credenciales, usuarios, correo público, DAG de dependencias, importación de planes, reportes de portafolio y orquestación de agentes.
+
+**Desglose del trabajo (WBS):** en [TASKS.md](TASKS.md), que es la única fuente del estado.
+
+## 3. Organización
+
+| Rol | Quién | Función |
+|---|---|---|
+| Owner | Cristobal Arboleda | Aprueba alcance, gates, UAT y producción |
+| Arquitecto / PM | Claude Opus | Decide, planifica, define contratos, integra |
+| Verificación y cambios puntuales | Claude Sonnet | Edita y verifica código en el repo principal |
+| Lectura | Claude Haiku | Lee archivos e informa |
+| Programación | Codex `gpt-6-luna`, esfuerzo medium, vía Orca Orchestration | Implementa tareas 1.x y 2.x en worktrees separados |
+| Cliente de prueba | Hermes | Prueba el MCP; no aprueba |
+
+### Matriz RACI
+
+R = ejecuta · A = responde por el resultado · C = consultado · I = informado
+
+| Entregable | Owner | Opus | Sonnet | Codex |
+|---|---|---|---|---|
+| ADR y contratos (0.x) | A | R | C | I |
+| Código (1.x, 2.x) | I | A | C | R |
+| Revisión y tests | I | A | R | C |
+| Integración (3.1) | I | A/R | R | R |
+| Sandbox (3.2) | C | A | C | R |
+| UAT y producción (3.3) | A/R | C | I | I |
+
+### Trabajo con agentes Codex
+
+1. El arquitecto escribe un spec autocontenido: objetivo, archivos permitidos, contrato, tests y evidencia exigida.
+2. Cada tarea se lanza con `worker-start --agent codex --model gpt-6-luna --effort medium` en un worktree propio, máximo 4 a la vez.
+3. El agente no cambia contratos ni archivos ajenos; si lo necesita, pregunta al arquitecto.
+4. Sonnet verifica diff y tests. El arquitecto decide si se integra.
+5. Ningún spec contiene secretos. Los worktrees no reciben `vault/`.
+
+**Ubicación.** El repo principal sigue en OneDrive y solo recibe cambios confirmados. Los worktrees, entornos virtuales, SQLite y repos de referencia viven en `D:\Projects\miau-itflowMCP\`.
+
+**Respaldo.** Cada grupo de cambios validado se confirma en `main` y se sube al repo privado de GitHub. Los agentes hacen commit en su rama durante el trabajo, para no perder avances.
+
+Los worktrees parten de un commit: los contratos de 0.2 deben estar confirmados en git antes de lanzar la fase 1.
+
+## 4. Cronograma
+
+No hay fechas comprometidas; se fijarán con el owner tras G1. La secuencia es:
+
+| Ola | Tareas | Gate de salida |
+|---|---|---|
+| 0 | 0.1 → 0.2 | G1 |
+| 1 | 1.1, 1.2, 1.3, 1.4 en paralelo | G2 |
+| 2 | 2.1, 2.2, 2.3, 2.4 en paralelo | G3 |
+| 3 | 3.1 → 3.2 → 3.3 | G4, G5, G6 |
+
+**Ruta crítica por dependencias:** 0.1 → 0.2 → 1.1 o 1.2 → 2.x → 3.1 → 3.2 → 3.3.
+
+### Gates
+
+| Gate | Condición | Decide |
+|---|---|---|
+| G0 | Plan y alcance revisados (**aprobado 2026-12-10**) | Owner |
+| G1 | ADR aprobado y contratos congelados | Owner |
+| G2 | Fundaciones integradas y tests en verde | Arquitecto |
+| G3 | Herramientas completas con tests negativos | Arquitecto |
+| G4 | Revisión de seguridad sin hallazgos críticos o altos | Arquitecto |
+| G5 | Instalación de pruebas hecha, rollback probado y escritura piloto autorizada (D-08) | Owner |
+| G6 | UAT aceptado y producción autorizada | Owner |
+
+## 5. Costes
+
+Sin presupuesto definido. Pendiente del owner: límite de horas y de consumo de modelos. La duración de los modelos no se registra como horas humanas facturables.
+
+## 6. Calidad
+
+**Definición de terminado**
+- Cumple el contrato y la aceptación de su tarea.
+- Tests en verde, con casos negativos, y salida adjunta.
+- Sin secretos en código, logs ni fixtures.
+- Diff revisado y changelog actualizado.
+
+**Regla de evidencia:** no se marca PASS sin prueba real. Un test con mock demuestra el código, no la compatibilidad con ITFlow.
+
+**Bloqueo de producción:** cualquier fallo en A01–A15, A17 o A18. A16 se exige para cada cliente declarado como soportado.
+
+## 7. Riesgos
+
+Probabilidad (P) e impacto (I): B baja, M media, A alta.
+
+| ID | Riesgo | P | I | Respuesta | Responsable | Estado |
+|---|---|---|---|---|---|---|
+| R-01 | `vault/` está dentro de OneDrive y se sincroniza en texto plano | A | A | El owner decide mantenerlo: el OneDrive es personal. Claves con permisos mínimos y rotación | Owner | Aceptado |
+| R-02 | La versión instalada de ITFlow no coincide con la documentada (26.12.4) | M | A | Confirmar la versión antes de congelar contratos; fixtures de esa versión | Arquitecto | Abierto |
+| R-03 | No hay entorno de pruebas; la validación real será en producción | A | A | D-08: mocks, luego solo lectura, backup, y escritura limitada al proyecto piloto | Owner | Abierto |
+| R-04 | Faltan endpoints para alguna herramienta | M | M | Registrar el bloqueo y retirar esa capacidad; no tocar core ni base de datos | Arquitecto | Abierto |
+| R-05 | Los proyectos internos exigen una cuenta con acceso a todos los clientes | M | A | Allowlist en el MCP y aceptación explícita del owner | Owner | Abierto |
+| R-06 | Un POST con timeout duplica datos | M | A | Estado `unknown`, conciliación y sin reintento | Codex B | Abierto |
+| R-07 | Una escritura envía notificaciones a clientes | M | A | Revisar el código de ITFlow de esa versión; probar primero en el piloto interno, sin contactos | Arquitecto | Abierto |
+| R-08 | Instrucciones maliciosas en tickets o documentos | M | A | Tratar el contenido como datos; policy fuera del modelo | Codex B | Abierto |
+| R-09 | Conflictos entre agentes en paralelo | M | M | Worktrees, propiedad de archivos y contratos congelados | Arquitecto | Abierto |
+| R-10 | OneDrive bloquea o corrompe `.git`, entornos virtuales o SQLite | M | M | Trabajo activo en `D:\Projects\miau-itflowMCP\`; copia en GitHub privado | Arquitecto | Mitigado |
+
+## 8. Comunicaciones
+
+| Qué | Cuándo | Dónde |
+|---|---|---|
+| Avance por WBS, bloqueos y decisiones | Al cerrar cada ola | Chat con el owner |
+| Estado de tareas | En cada cambio | `docs/TASKS.md` |
+| Errores | Al detectarlos | `docs/ERROR_LOG.md` |
+| Cambios integrados | En cada integración | `docs/CHANGELOG.md` |
+| Solicitud de gate | Al cumplirse la condición | Chat con el owner |
+
+## 9. Control de cambios
+
+Toda ampliación de alcance necesita aprobación del owner. Una solicitud indica motivo, impacto en alcance, riesgo y tareas, y alternativa. Cambiar un contrato congelado requiere decisión del arquitecto y aviso a los agentes afectados.
+
+| ID | Fecha | Cambio | Impacto | Estado |
+|---|---|---|---|---|
+| — | — | Sin solicitudes | — | — |
+
+## 10. Decisiones
+
+| ID | Fecha | Decisión | Motivo | Estado |
+|---|---|---|---|---|
+| D-01 | 2026-12-10 | Opus decide, Sonnet cambia y verifica, Haiku lee, Codex Luna medium programa vía Orca | Instrucción del owner | Aprobada |
+| D-02 | 2026-12-10 | "Luna" es `gpt-6-luna`, la versión más reciente disponible en Codex local | También existe `gpt-5.6-luna` | Aprobada |
+| D-03 | 2026-12-10 | El changelog vive en `docs/CHANGELOG.md`, no en la raíz como dice la sección 10 | Instrucción del owner; evita duplicarlo | Aprobada |
+| D-04 | 2026-12-10 | La tarea 2.1 también depende de 1.2 | Incluye mutaciones que necesitan policy e idempotencia | Aprobada |
+| D-05 | 2026-12-10 | A01 también bloquea producción | La sección 9 lo omite, pero sin conexión nada más es verificable | Aprobada |
+| D-06 | 2026-12-10 | `request_approval` solo crea la solicitud; ninguna herramienta aprueba | Aclara la sección 5 | Aprobada |
+| D-07 | 2026-12-10 | "Estadísticas" en 2.1 equivale a `get_project_status` | No hay otra herramienta de estadísticas en el contrato | Aprobada |
+| D-08 | 2026-12-10 | Sin sandbox, la prueba real va por etapas: mocks → lectura en producción → backup de ITFlow → escritura solo en el proyecto piloto, con autorización del owner | Solo existe producción; sustituye el "sandbox" de la definición | Por confirmar |
+| D-09 | 2026-12-10 | Repo en OneDrive, trabajo activo en `D:\Projects\miau-itflowMCP\` y remoto privado en GitHub | El owner quiere protegerse de pérdidas de trabajo | Aprobada |
+| D-10 | 2026-12-10 | Commit a `main` y push por cada grupo de cambios validado | Instrucción del owner | Aprobada |
+
+## 11. Cierre
+
+Requiere UAT aceptado, entregables de la sección 10 completos, errores críticos y altos resueltos, credenciales temporales revocadas y lecciones aprendidas registradas aquí. El owner cierra el proyecto en la UI de ITFlow.
+
+### Lecciones aprendidas
+
+_Sin entradas._

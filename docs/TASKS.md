@@ -1,0 +1,155 @@
+# Lista de tareas — Miautrix ITFlow MCP v0.1
+
+Fuente: [definición del proyecto](Miautrix-ITFlow-MCP-Project-v0.1.md), sección 8. Gestión: [PROJECT_MANAGEMENT.md](PROJECT_MANAGEMENT.md).
+
+Actualizado: 2026-12-10
+
+**Estados:** `planned` · `ready` · `in_progress` · `blocked` · `review` · `done`.
+Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. Solo el arquitecto edita este archivo; los agentes informan en su reporte.
+
+## Resumen
+
+| ID | Trabajo | Responsable | Depende de | Estado |
+|---|---|---|---|---|
+| 0.0 | Estructura de gestión del proyecto | Arquitecto | — | done |
+| 0.1 | Auditoría upstream, versión ITFlow, endpoints, ADR | Arquitecto | — | in_progress |
+| 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | planned |
+| 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | planned |
+| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | planned |
+| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | planned |
+| 1.4 | Fixtures API, plan UAT, instalación y rollback | Codex D | 0.2 | planned |
+| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | planned |
+| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | planned |
+| 2.3 | Tareas, gates, validación de cierre | Codex C | 1.1, 1.2 | planned |
+| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | planned |
+| 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | planned |
+| 3.2 | Instalación LXC y smoke tests | Codex | 3.1 | planned |
+| 3.3 | UAT en proyecto piloto y autorización de producción | Owner | 3.2 | planned |
+
+¹ La definición solo lista 1.1. Se añade 1.2 porque `create_project`, `update_project` y `apply_project_template` son mutaciones y necesitan policy, auditoría e idempotencia (decisión D-04).
+
+## Fase 0 — Definición
+
+### 0.0 Estructura de gestión
+- [x] Leer la definición v0.1
+- [x] Lista de tareas, changelog, registro de errores, plan de gestión
+- [x] `vault/` creado e ignorado en git
+- [x] Owner aprueba el plan (gate G0, 2026-12-10)
+
+### 0.1 Auditoría y ADR
+- [ ] Auditar `asrrin29/itflow-mcp-server`: licencia, acoplamiento, herramientas sensibles, versión de API
+- [ ] Confirmar la versión de ITFlow instalada (**requiere al owner**, B-01)
+- [ ] Contrastar los endpoints de la sección 5 con la documentación oficial y el código de ITFlow de esa versión
+- [ ] Confirmar soporte de `client_id=0` en proyectos, tickets y documentos
+- [ ] Confirmar permisos mínimos de la cuenta de servicio
+- [ ] Documentar efectos secundarios: notificaciones, menciones, plantillas
+- [ ] `docs/ADR-001.md`: fork o adaptador propio
+- [ ] Matriz de endpoints reales en `docs/API-CONTRACT.md`, marcando cada fila como verificada en vivo, en código o solo en documentación
+
+**Aceptación:** ADR firmado por el owner y matriz con fuente por cada endpoint.
+
+### 0.2 Contratos
+- [ ] Modelos Pydantic de entrada y salida para las 26 herramientas
+- [ ] Formato común de respuesta y catálogo de códigos de error
+- [ ] Matriz rol × herramienta (reader, orchestrator, executor, owner)
+- [ ] Interfaces entre módulos: cliente HTTP, policy, idempotencia, auditoría, registro de herramientas
+- [ ] Mapeo de estados semánticos a estados de ticket existentes
+- [ ] Estructura de carpetas y propiedad de archivos por agente
+- [ ] `docs/SECURITY.md` con modelo de amenazas
+- [ ] `AGENTS.md` con reglas para los agentes Codex
+- [ ] Commit base para crear los worktrees
+
+**Aceptación:** contratos congelados (gate G1). Lo no verificado en vivo queda marcado como provisional.
+
+## Fase 1 — Fundaciones (en paralelo)
+
+### 1.1 Cliente HTTP — Codex A
+- [ ] HTTPX con `X-API-Key`, TLS validado y timeouts
+- [ ] Interpretar HTTP y el campo `success`, incluido el string `True`/`False`
+- [ ] Errores: 400, 401/403, 404, 429, 5xx, timeout, JSON inválido
+- [ ] Reintento con backoff solo en GET; nunca en POST
+- [ ] Paginación y normalización de IDs y `count`
+
+**Aceptación:** tests de contrato simulados en verde. Cubre A11 y A13.
+
+### 1.2 Identidad, policy, auditoría, idempotencia — Codex B
+- [ ] Identidad autenticada; nunca tomada de los argumentos
+- [ ] Allowlist de clientes y proyectos, y permisos por rol
+- [ ] SQLite con migraciones: `pending`, `succeeded`, `failed`, `unknown`
+- [ ] Reserva transaccional antes del POST y rechazo si cambia el hash
+- [ ] Auditoría con redacción de texto sensible
+- [ ] Recuperación de operaciones pendientes tras reinicio
+
+**Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17.
+
+### 1.3 Estructura MCP — Codex C
+- [ ] Servidor con SDK oficial, stdio y Streamable HTTP
+- [ ] Autenticación y validación de origen en HTTP; bind a localhost por defecto
+- [ ] `itflow_health`
+- [ ] `pyproject.toml`, lockfile, `.env.example` y wheel
+
+**Aceptación:** `tools/list` y `tools/call` responden con mock. Cubre A01 en simulación.
+
+### 1.4 Fixtures, UAT y operación — Codex D
+- [ ] Fixtures por endpoint según la matriz 0.1
+- [ ] Servidor ITFlow simulado para los tests
+- [ ] `docs/UAT.md` con los casos A01–A18
+- [ ] Instalador idempotente, unit systemd, runbook de upgrade y rollback
+
+**Aceptación:** harness ejecutable y runbook revisado.
+
+## Fase 2 — Herramientas (en paralelo)
+
+### 2.1 Proyectos y clientes — Codex A
+- [ ] `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`
+- [ ] `create_project`, `update_project`, `apply_project_template`
+
+Cubre A02, A04 y A09.
+
+### 2.2 Tickets — Codex B
+- [ ] `get_ticket`, `create_work_package`, `update_work_package`, `resolve_work_package`
+- [ ] `add_internal_note`, `log_work`, `report_blocker` (siempre Internal)
+
+Cubre A03, A05 y A06.
+
+### 2.3 Tareas y gates — Codex C
+- [ ] `list_tasks`, `create_task`, `update_task`, `complete_task`
+- [ ] `request_approval`, `get_approval_status`
+- [ ] `prepare_project_closure` (sin mutar)
+
+Cubre A03, A07 y A14.
+
+### 2.4 Documentos — Codex D
+- [ ] `list_documents`, `create_document`, `update_document`
+- [ ] Filtro por cliente y proyecto, y verificación de visibilidad
+
+Cubre A08 y A18.
+
+**Aceptación de fase 2:** tests por herramienta en verde, incluidos rol no autorizado y acceso cruzado.
+
+## Fase 3 — Integración y entrega
+
+### 3.1 Integración
+- [ ] Integrar ramas y resolver conflictos
+- [ ] Revisión de seguridad y de dependencias
+- [ ] Suite completa en verde y build único
+- [ ] Entregables de la sección 10: wheel, ZIP, checksums, release notes, licencias
+
+### 3.2 Instalación de pruebas
+No hay sandbox de ITFlow: se aplica D-08.
+- [ ] Instalar el MCP en LXC, en modo solo lectura
+- [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
+- [ ] Smoke tests con Claude, Codex y Hermes; Windmill solo si hay cliente disponible
+- [ ] Probar rollback
+
+### 3.3 UAT (owner)
+- [ ] Ejecutar A01–A18 sobre el proyecto piloto con evidencia
+- [ ] Aceptación explícita y autorización de producción
+
+## Bloqueos
+
+| ID | Bloqueo | Afecta a | Necesita |
+|---|---|---|---|
+| B-01 | Faltan URL, versión y API key de ITFlow (producción, única instancia) | Verificación en vivo de 0.1; 3.2; 3.3 | Owner |
+
+El resto de 0.1 avanza con documentación y código público. Los mocks no cuentan como aceptación.
