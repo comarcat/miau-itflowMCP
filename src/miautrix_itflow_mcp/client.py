@@ -24,6 +24,8 @@ _MAX_RETRY_AFTER = 10.0
 # One attempt is bounded to four times the configured per-phase timeout. This
 # allows normal DNS/connect/TLS/read phases while bounding slow-drip responses.
 _TOTAL_TIMEOUT_FACTOR = 4.0
+_READ_ALL_TIMEOUT_FACTOR = 12.0
+_MAX_INTEGER = 2**63 - 1
 _LOG = logging.getLogger("httpx")
 _LOG.setLevel(logging.WARNING)
 _CREATIONS = frozenset(
@@ -55,6 +57,7 @@ class HttpxITFlowApi:
         self._sleep = sleep
         self._jitter = jitter
         self._total_timeout = settings.itflow_timeout_seconds * _TOTAL_TIMEOUT_FACTOR
+        self._read_all_timeout = settings.itflow_timeout_seconds * _READ_ALL_TIMEOUT_FACTOR
         verify: ssl.SSLContext | bool = True
         if settings.itflow_ca_file is not None:
             verify = ssl.create_default_context()
@@ -85,30 +88,23 @@ class HttpxITFlowApi:
     async def read(
         self, endpoint: ReadEndpoint, params: Mapping[str, int | str] | None = None
     ) -> list[dict[str, Any]]:
+        timed_out = False
+        failed = False
         try:
-            response = await self._get(endpoint, params or {})
-            payload = self._decode(response)
-            success = self._success(payload)
-            data = payload.get("data")
-            if not success:
-                message = payload.get("message")
-                if (
-                    message
-                    == "No resource (for this client and company) with the specified parameter(s)."
-                ):
-                    return []
-                raise self._read_failure(response)
-            if data is None and endpoint is ReadEndpoint.TASKS:
-                data = []
-            if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
-                raise AppError(
-                    ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
-                )
-            return data
+            deadline = asyncio.get_running_loop().time() + self._total_timeout
+            async with asyncio.timeout_at(deadline):
+                return await self._read_page(endpoint, params or {}, deadline)
+        except TimeoutError:
+            timed_out = True
         except AppError:
             raise
         except Exception:
-            raise AppError(ErrorCode.INTERNAL, "The read could not be completed.") from None
+            failed = True
+        if timed_out:
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+        if failed:
+            raise AppError(ErrorCode.INTERNAL, "The read could not be completed.")
+        raise AssertionError("unreachable")
 
     async def read_all(
         self,
@@ -117,70 +113,95 @@ class HttpxITFlowApi:
         *,
         max_items: int = 1000,
     ) -> list[dict[str, Any]]:
+        timed_out = False
+        failed = False
         try:
             if max_items < 0:
                 raise AppError(ErrorCode.INVALID_INPUT, "max_items must not be negative.")
             base = dict(params or {})
-            if endpoint is ReadEndpoint.TASKS:
-                page = await self.read(endpoint, base)
-                if len(page) > max_items:
-                    raise AppError(
-                        ErrorCode.PRECONDITION_FAILED, "The result exceeds the allowed limit."
+            deadline = asyncio.get_running_loop().time() + self._read_all_timeout
+            async with asyncio.timeout_at(deadline):
+                if endpoint is ReadEndpoint.TASKS:
+                    page = await self._read_page(endpoint, base, deadline)
+                    if len(page) > max_items:
+                        raise AppError(
+                            ErrorCode.PRECONDITION_FAILED,
+                            "The result exceeds the allowed limit.",
+                        )
+                    return page
+                offset = int(base.get("offset", 0))
+                result: list[dict[str, Any]] = []
+                seen_ids: set[int] = set()
+                seen_pages: set[tuple[str, ...]] = set()
+                id_field = _PRIMARY_KEYS[endpoint]
+                while True:
+                    page = await self._read_page(
+                        endpoint, {**base, "limit": 100, "offset": offset}, deadline
                     )
-                return page
-            offset = int(base.get("offset", 0))
-            result: list[dict[str, Any]] = []
-            seen_ids: set[int] = set()
-            seen_pages: set[tuple[str, ...]] = set()
-            id_field = _PRIMARY_KEYS[endpoint]
-            while True:
-                page = await self.read(endpoint, {**base, "limit": 100, "offset": offset})
-                if len(result) + len(page) > max_items:
-                    raise AppError(
-                        ErrorCode.PRECONDITION_FAILED, "The result exceeds the allowed limit."
+                    if len(result) + len(page) > max_items:
+                        raise AppError(
+                            ErrorCode.PRECONDITION_FAILED,
+                            "The result exceeds the allowed limit.",
+                        )
+                    if not page:
+                        return result
+                    fingerprint = tuple(
+                        json.dumps(row, sort_keys=True, default=str) for row in page
                     )
-                if not page:
-                    return result
-                fingerprint = tuple(json.dumps(row, sort_keys=True, default=str) for row in page)
-                if fingerprint in seen_pages:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "ITFlow ignored the pagination offset.",
-                        False,
-                    )
-                seen_pages.add(fingerprint)
-                ids = [self._integer(row.get(id_field)) for row in page]
-                if all(item is not None for item in ids):
-                    if any(item in seen_ids for item in ids):
+                    if fingerprint in seen_pages:
                         raise AppError(
                             ErrorCode.CONFLICT,
-                            "The listing changed during pagination; retry the read.",
-                            True,
+                            "ITFlow ignored the pagination offset.",
+                            False,
                         )
-                    seen_ids.update(item for item in ids if item is not None)
-                result.extend(page)
-                if len(page) < 100:
-                    return result
-                offset += len(page)
+                    seen_pages.add(fingerprint)
+                    ids = [self._integer(row.get(id_field)) for row in page]
+                    if all(item is not None for item in ids):
+                        if any(item in seen_ids for item in ids):
+                            raise AppError(
+                                ErrorCode.CONFLICT,
+                                "The listing changed during pagination; retry the read.",
+                                True,
+                            )
+                        seen_ids.update(item for item in ids if item is not None)
+                    result.extend(page)
+                    if len(page) < 100:
+                        return result
+                    offset += len(page)
+        except TimeoutError:
+            timed_out = True
         except AppError:
             raise
         except Exception:
-            raise AppError(ErrorCode.INTERNAL, "The read could not be completed.") from None
+            failed = True
+        if timed_out:
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+        if failed:
+            raise AppError(ErrorCode.INTERNAL, "The read could not be completed.")
+        raise AssertionError("unreachable")
 
     async def write(self, endpoint: WriteEndpoint, body: Mapping[str, Any]) -> WriteResult:
+        invalid = False
         try:
             safe_body = {key: value for key, value in body.items() if key.lower() != "api_key"}
             request = self._client.build_request("POST", endpoint.value, json=safe_body)
         except Exception:
-            raise AppError(ErrorCode.INTERNAL, "The write request is invalid.") from None
+            invalid = True
+        if invalid:
+            raise AppError(ErrorCode.INTERNAL, "The write request is invalid.")
+        failure: str | None = None
         try:
             response = await self._send_bounded(request)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-            raise UpstreamRejected(retryable=True) from None
+            failure = "connect"
         except AppError:
-            raise UpstreamUncertain() from None
+            failure = "uncertain"
         except Exception:
-            raise UpstreamUncertain() from None
+            failure = "uncertain"
+        if failure == "connect":
+            raise UpstreamRejected(retryable=True)
+        if failure is not None:
+            raise UpstreamUncertain()
         if response.status_code in _DEFINITIVE_STATUS:
             if response.status_code == 401 or response.status_code == 403:
                 raise UpstreamRejected(ErrorCode.UPSTREAM_DENIED, "ITFlow denied the request.")
@@ -193,10 +214,14 @@ class HttpxITFlowApi:
             raise UpstreamRejected(ErrorCode.RATE_LIMITED, "ITFlow rate limited the request.", True)
         if response.status_code < 200 or response.status_code >= 300:
             raise UpstreamUncertain()
+        decode_failed = False
+        payload: dict[str, Any] = {}
         try:
             payload = self._json(response)
         except Exception:
-            raise UpstreamUncertain() from None
+            decode_failed = True
+        if decode_failed:
+            raise UpstreamUncertain()
         success_value = payload.get("success")
         if self._is_false(success_value):
             raise UpstreamRejected()
@@ -217,8 +242,15 @@ class HttpxITFlowApi:
                 raise UpstreamUncertain()
         return WriteResult(insert_id=insert_id, count=count, extra=payload)
 
-    async def _get(self, endpoint: ReadEndpoint, params: Mapping[str, int | str]) -> httpx.Response:
+    async def _get_until(
+        self,
+        endpoint: ReadEndpoint,
+        params: Mapping[str, int | str],
+        deadline: float,
+    ) -> httpx.Response:
         for attempt in range(_MAX_RETRIES + 1):
+            failure = False
+            certificate_error = False
             try:
                 safe_params = {
                     key: value for key, value in params.items() if key.lower() != "api_key"
@@ -227,12 +259,16 @@ class HttpxITFlowApi:
                 response = await self._send_bounded(request)
             except AppError:
                 raise
-            except Exception:
+            except Exception as exc:
+                failure = True
+                certificate_error = self._has_certificate_error(exc)
+            if certificate_error:
+                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow TLS verification failed.")
+            if failure:
                 if attempt >= _MAX_RETRIES:
-                    raise AppError(
-                        ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True
-                    ) from None
-                await self._sleep(self._jitter(0, min(0.25 * (2**attempt), 2.0)))
+                    raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+                delay = self._jitter(0, min(0.25 * (2**attempt), 2.0))
+                await self._sleep_for_retry(delay, deadline)
                 continue
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt >= _MAX_RETRIES:
@@ -247,10 +283,66 @@ class HttpxITFlowApi:
                     if retry_after is not None
                     else self._jitter(0, min(0.25 * 2**attempt, 2.0))
                 )
-                await self._sleep(delay)
+                await self._sleep_for_retry(delay, deadline)
                 continue
             return response
         raise AssertionError("unreachable")
+
+    async def _read_page(
+        self,
+        endpoint: ReadEndpoint,
+        params: Mapping[str, int | str],
+        deadline: float,
+    ) -> list[dict[str, Any]]:
+        response = await self._get_until(endpoint, params, deadline)
+        payload = self._decode(response)
+        success = payload.get("success")
+        if self._is_false(success):
+            message = payload.get("message")
+            if (
+                message
+                == "No resource (for this client and company) with the specified parameter(s)."
+            ):
+                return []
+            raise self._read_failure(response)
+        if not self._is_true(success):
+            raise AppError(
+                ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
+            )
+        data = payload.get("data")
+        if data is None and endpoint is ReadEndpoint.TASKS:
+            data = []
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            raise AppError(
+                ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
+            )
+        return data
+
+    def _sleep_if_fits(self, delay: float, deadline: float) -> None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if not math.isfinite(delay) or delay < 0 or delay >= remaining:
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+
+    async def _sleep_for_retry(self, delay: float, deadline: float) -> None:
+        self._sleep_if_fits(delay, deadline)
+        await self._sleep(delay)
+
+    @staticmethod
+    def _has_certificate_error(error: BaseException) -> bool:
+        pending = [error]
+        visited: set[int] = set()
+        while pending:
+            current = pending.pop()
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            if isinstance(current, ssl.SSLCertVerificationError):
+                return True
+            if current.__cause__ is not None:
+                pending.append(current.__cause__)
+            if current.__context__ is not None:
+                pending.append(current.__context__)
+        return False
 
     @staticmethod
     def _retry_after(response: httpx.Response) -> float | None:
@@ -315,16 +407,20 @@ class HttpxITFlowApi:
             raise AppError(ErrorCode.RATE_LIMITED, "ITFlow rate limited the request.", True)
         if response.status_code < 200 or response.status_code >= 300:
             raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+        invalid = False
+        payload: dict[str, Any] = {}
         try:
-            return self._json(response)
-        except (ValueError, json.JSONDecodeError):
+            payload = self._json(response)
+        except Exception:
+            invalid = True
+        if invalid:
             raise AppError(
                 ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
-            ) from None
+            )
+        return payload
 
     @staticmethod
-    def _success(payload: Mapping[str, Any]) -> bool:
-        value = payload.get("success")
+    def _is_true(value: Any) -> bool:
         return value is True or (isinstance(value, str) and value.lower() == "true")
 
     @staticmethod
@@ -333,12 +429,22 @@ class HttpxITFlowApi:
 
     @staticmethod
     def _integer(value: Any) -> int | None:
-        if isinstance(value, (bool, float)):
+        if isinstance(value, bool):
             return None
-        try:
-            return int(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
+        if isinstance(value, int):
+            return value if 0 <= value <= _MAX_INTEGER else None
+        if (
+            isinstance(value, str)
+            and 0 < len(value) <= 19
+            and value.isascii()
+            and value.isdecimal()
+        ):
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed <= _MAX_INTEGER else None
+        return None
 
     @staticmethod
     def _read_failure(response: httpx.Response) -> AppError:
