@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+import gzip
 import json
+import logging
+import ssl
+import traceback
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from miautrix_itflow_mcp import client as client_module
 from miautrix_itflow_mcp.client import HttpxITFlowApi
 from miautrix_itflow_mcp.config import Secret, Settings
 from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
@@ -36,6 +43,10 @@ def settings() -> Settings:
         identities=(),
         credentials=(),
     )
+
+
+def configured_settings(**changes: Any) -> Settings:
+    return replace(settings(), **changes)
 
 
 def transport_for(
@@ -84,22 +95,30 @@ async def test_other_false_read_is_rejected_without_upstream_message() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("status", "payload", "error"),
+    ("status", "payload", "error", "code"),
     [
-        (400, {"success": "False"}, UpstreamRejected),
-        (401, {"success": "False"}, UpstreamRejected),
-        (403, {"success": "False"}, UpstreamRejected),
-        (404, {"success": "False"}, UpstreamRejected),
-        (405, {"success": "False"}, UpstreamRejected),
-        (429, {"success": "False"}, UpstreamRejected),
-        (500, {"success": "True", "count": 1}, UpstreamUncertain),
-        (302, {"success": "True", "count": 1}, UpstreamUncertain),
-        (200, {"success": "False", "message": "upstream secret"}, UpstreamRejected),
-        (200, {"success": "True", "count": 1}, UpstreamUncertain),
+        (400, {"success": "False"}, UpstreamRejected, ErrorCode.UPSTREAM_REJECTED),
+        (401, {"success": "False"}, UpstreamRejected, ErrorCode.UPSTREAM_DENIED),
+        (403, {"success": "False"}, UpstreamRejected, ErrorCode.UPSTREAM_DENIED),
+        (404, {"success": "False"}, UpstreamRejected, ErrorCode.UNSUPPORTED),
+        (405, {"success": "False"}, UpstreamRejected, ErrorCode.UPSTREAM_REJECTED),
+        (429, {"success": "False"}, UpstreamRejected, ErrorCode.RATE_LIMITED),
+        (500, {"success": "True", "count": 1}, UpstreamUncertain, ErrorCode.OUTCOME_UNKNOWN),
+        (302, {"success": "True", "count": 1}, UpstreamUncertain, ErrorCode.OUTCOME_UNKNOWN),
+        (
+            200,
+            {"success": "False", "message": "upstream secret"},
+            UpstreamRejected,
+            ErrorCode.UPSTREAM_REJECTED,
+        ),
+        (200, {"success": "True", "count": 1}, UpstreamUncertain, ErrorCode.OUTCOME_UNKNOWN),
     ],
 )
 async def test_post_classification_and_single_attempt(
-    status: int, payload: dict[str, Any], error: type[Exception]
+    status: int,
+    payload: dict[str, Any],
+    error: type[Exception],
+    code: ErrorCode,
 ) -> None:
     calls = 0
 
@@ -109,9 +128,11 @@ async def test_post_classification_and_single_attempt(
         return httpx.Response(status, json=payload)
 
     async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
-        with pytest.raises(error):
+        with pytest.raises(error) as caught:
             await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "test"})
     assert calls == 1
+    assert isinstance(caught.value, AppError)
+    assert caught.value.code is code
 
 
 @pytest.mark.anyio
@@ -139,6 +160,74 @@ async def test_post_transport_failures_are_classified_once(
         with pytest.raises(error):
             await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "test"})
     assert calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.RemoteProtocolError("fake"),
+        httpx.WriteError("fake"),
+        httpx.WriteTimeout("fake"),
+        httpx.LocalProtocolError("fake"),
+        RecursionError("fake"),
+    ],
+)
+async def test_unexpected_post_failures_are_unknown_once(failure: Exception) -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(UpstreamUncertain):
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "once"})
+    assert calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.RemoteProtocolError("fake"),
+        httpx.WriteError("fake"),
+        httpx.WriteTimeout("fake"),
+        httpx.LocalProtocolError("fake"),
+    ],
+)
+async def test_unexpected_get_failures_are_retried_and_sanitized(failure: Exception) -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read(ReadEndpoint.CLIENTS)
+    assert calls == 4
+    assert caught.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+
+
+@pytest.mark.anyio
+async def test_unserialisable_post_body_is_internal_and_never_sent() -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"success": True, "count": 1})
+
+    recursive: list[Any] = []
+    recursive.append(recursive)
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"field": recursive})
+    assert caught.value.code is ErrorCode.INTERNAL
+    assert calls == 0
 
 
 @pytest.mark.anyio
@@ -185,18 +274,45 @@ async def test_get_retries_and_read_all_halts_when_offset_is_ignored() -> None:
     calls = 0
     sleeps: list[float] = []
 
-    async def handler(_: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(200, json={"success": True, "data": [{"id": i} for i in range(100)]})
+        return httpx.Response(
+            200,
+            json={"success": True, "data": [{"client_id": i} for i in range(100)]},
+        )
 
     async def sleep(delay: float) -> None:
         sleeps.append(delay)
 
     async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=sleep) as api:
-        with pytest.raises(AppError, match="pagination"):
+        with pytest.raises(AppError) as caught:
             await api.read_all(ReadEndpoint.CLIENTS, max_items=1000)
     assert calls == 2
+    assert caught.value.code is ErrorCode.CONFLICT
+    assert not caught.value.retryable
+
+
+@pytest.mark.anyio
+async def test_get_retry_backoff_grows_and_is_bounded() -> None:
+    calls = 0
+    delays: list[float] = []
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, json={})
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(handler), sleep=sleep, jitter=lambda _low, high: high
+    ) as api:
+        with pytest.raises(AppError):
+            await api.read(ReadEndpoint.CLIENTS)
+    assert calls == 4
+    assert delays == [0.25, 0.5, 1]
 
 
 @pytest.mark.anyio
@@ -218,3 +334,276 @@ async def test_retry_after_is_capped_and_get_retried() -> None:
         assert await api.read(ReadEndpoint.CLIENTS) == []
     assert calls == 2
     assert delays == [10]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("success", [{}, {"success": None}, {"success": 1}])
+async def test_post_unknown_success_values_are_uncertain(success: dict[str, Any]) -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={**success, "count": 1})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(UpstreamUncertain):
+            await api.write(WriteEndpoint.PROJECTS_UPDATE, {"project_id": 1})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [403, 429, 503, *range(520, 527)])
+async def test_cloudflare_statuses_never_echo_body_or_retry_post(status: int) -> None:
+    calls = 0
+    body = "private upstream challenge text"
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status, text=body, headers={"content-type": "text/html"})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises((UpstreamRejected, UpstreamUncertain)) as caught:
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "safe"})
+    assert calls == 1
+    assert body not in repr(caught.value)
+
+
+@pytest.mark.anyio
+async def test_nonfinite_retry_after_uses_finite_jitter() -> None:
+    delays: list[float] = []
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "nan"}, json={})
+        return httpx.Response(200, json={"success": True, "data": []})
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(handler), sleep=sleep, jitter=lambda low, high: high
+    ) as api:
+        assert await api.read(ReadEndpoint.CLIENTS) == []
+    assert calls == 2
+    assert delays == [0.25]
+
+
+@pytest.mark.anyio
+async def test_task_read_all_uses_one_request_and_max_items_and_short_pages_apply() -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if request.url.path.endswith("tasks/read.php"):
+            return httpx.Response(200, json={"success": True, "data": [{"task_id": 8}]})
+        return httpx.Response(200, json={"success": True, "data": [{"client_id": calls}]})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        assert await api.read_all(ReadEndpoint.TASKS, {"ticket_id": 1}) == [{"task_id": 8}]
+        assert await api.read_all(ReadEndpoint.CLIENTS, max_items=1) == [{"client_id": 2}]
+    assert calls == 2
+
+    async def too_many(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"success": True, "data": [{"client_id": 1}, {"client_id": 2}]},
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(too_many), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read_all(ReadEndpoint.CLIENTS, max_items=1)
+    assert caught.value.code is ErrorCode.PRECONDITION_FAILED
+
+
+@pytest.mark.anyio
+async def test_shifted_pages_with_duplicate_primary_key_are_retryable_conflict() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        offset = request.url.params.get("offset")
+        if offset == "0":
+            rows = [{"client_id": i} for i in range(100)]
+        else:
+            rows = [{"client_id": 99}, *[{"client_id": i} for i in range(100, 199)]]
+        return httpx.Response(200, json={"success": True, "data": rows})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read_all(ReadEndpoint.CLIENTS)
+    assert caught.value.code is ErrorCode.CONFLICT
+    assert caught.value.retryable
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("insert_id", [8.7, True])
+async def test_non_integer_insert_id_is_not_coerced_to_int(insert_id: Any) -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"success": True, "count": "1", "data": [{"insert_id": insert_id}]},
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(UpstreamUncertain):
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "test"})
+
+
+@pytest.mark.anyio
+async def test_transport_security_options_and_ca_are_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded: list[str] = []
+    context = ssl.create_default_context()
+    monkeypatch.setattr(client_module.ssl, "create_default_context", lambda: context)
+    monkeypatch.setattr(context, "load_verify_locations", lambda *, cafile: loaded.append(cafile))
+    api = HttpxITFlowApi(configured_settings(itflow_ca_file=Path("extra-ca.pem")))
+    try:
+        assert api._client.follow_redirects is False
+        assert api._client._trust_env is False
+        assert api._client.timeout.read == 1
+        assert api._client._transport._pool._ssl_context.verify_mode == ssl.CERT_REQUIRED
+        assert loaded == ["extra-ca.pem"]
+    finally:
+        await api.aclose()
+
+
+@pytest.mark.anyio
+async def test_identity_encoding_response_cap_and_sanitized_traceback(caplog: Any) -> None:
+    secret = "fake-test-key"
+    query_secret = "upstream-private-text"
+    caplog.set_level(logging.DEBUG)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        assert "api_key" not in request.url.params
+        return httpx.Response(
+            200,
+            json={"success": "False", "message": query_secret},
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read(ReadEndpoint.CLIENTS, {"search": secret, "api_key": secret})
+    rendered = "".join(traceback.format_exception(caught.value))
+    records = "\n".join(record.getMessage() for record in caplog.records)
+    for forbidden in (secret, query_secret):
+        assert forbidden not in rendered
+        assert forbidden not in records
+
+    async def large_handler(_: httpx.Request) -> httpx.Response:
+        expanded = b"x" * (2 * 1024 * 1024 + 1)
+        return httpx.Response(
+            200,
+            content=gzip.compress(expanded),
+            headers={"content-encoding": "gzip"},
+        )
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(large_handler), sleep=no_sleep
+    ) as api:
+        with pytest.raises(AppError, match="oversized"):
+            await api.read(ReadEndpoint.CLIENTS)
+
+
+@pytest.mark.anyio
+async def test_deep_json_context_and_full_traceback_do_not_leak(caplog: Any) -> None:
+    secret = "UPSTREAM-BODY-SECRET"
+    caplog.set_level(logging.DEBUG)
+    content = (
+        b'{"success":"True","count":1,"data":'
+        + b"[" * 100000
+        + f'"{secret}"'.encode()
+        + b"]" * 100000
+        + b"}"
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-API-Key"] == "fake-test-key"
+        return httpx.Response(200, content=content, headers={"content-type": "application/json"})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(UpstreamUncertain) as caught:
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "test"})
+    context = caught.value.__context__
+    rendered = "".join(traceback.format_exception(caught.value, chain=True))
+    records = "\n".join(record.getMessage() for record in caplog.records)
+    assert isinstance(context, RecursionError)
+    assert secret not in rendered
+    assert secret not in repr(context)
+    assert secret not in records
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stall", [False, True])
+async def test_loopback_post_drop_or_stall_is_uncertain_once(stall: bool) -> None:
+    requests = 0
+    received = asyncio.Event()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal requests
+        requests += 1
+        headers = await reader.readuntil(b"\r\n\r\n")
+        length = 0
+        for line in headers.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1].strip())
+        if length:
+            await reader.readexactly(length)
+        received.set()
+        if stall:
+            await asyncio.sleep(1)
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    fast_settings = configured_settings(
+        itflow_base_url=f"http://127.0.0.1:{port}", itflow_timeout_seconds=0.05
+    )
+    try:
+        async with HttpxITFlowApi(fast_settings) as api:
+            with pytest.raises(UpstreamUncertain):
+                await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "once"})
+        assert received.is_set()
+        assert requests == 1
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.anyio
+async def test_loopback_dropped_get_connection_retries() -> None:
+    requests = 0
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal requests
+        requests += 1
+        await reader.readuntil(b"\r\n\r\n")
+        if requests == 1:
+            writer.close()
+            await writer.wait_closed()
+            return
+        body = b'{"success":"True","data":[]}'
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with HttpxITFlowApi(
+            configured_settings(
+                itflow_base_url=f"http://127.0.0.1:{port}", itflow_timeout_seconds=1
+            ),
+            jitter=lambda _low, _high: 0,
+            sleep=no_sleep,
+        ) as api:
+            assert await api.read(ReadEndpoint.CLIENTS) == []
+        assert requests == 2
+    finally:
+        server.close()
+        await server.wait_closed()
