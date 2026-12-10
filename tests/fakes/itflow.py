@@ -1,19 +1,23 @@
 """Stateful fake for the ITFlow 26.12.9 MCP endpoint allowlist.
 
-Behavior comments cite the read-only ITFlow source tree.
+Known approximations: CCs, invoice, fill-ins, category and phase; reply status
+corner cases; mail recipients; 405/401 order; key in the body; truncation; flat
+403. Behavior comments cite the read-only ITFlow source tree.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import defaultdict
 from copy import deepcopy
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
@@ -28,6 +32,7 @@ TABLES = {
 }
 KEYS = {
     "clients": "client_id",
+    "contacts": "contact_id",
     "projects": "project_id",
     "tickets": "ticket_id",
     "tasks": "task_id",
@@ -58,6 +63,7 @@ UPDATE_FAILURE = (
 )
 FAULTS = {
     "connect_timeout",
+    "drop",
     "read_timeout",
     "429",
     "401",
@@ -81,6 +87,8 @@ class FakeITFlow:
         sms_enabled: bool = True,
         client_notifications_enabled: bool = True,
         first_response_status_mode: int = 2,
+        clock: Any = None,
+        loopback_mode: bool = False,
     ) -> None:
         self.rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.requests: list[dict[str, Any]] = []
@@ -90,12 +98,24 @@ class FakeITFlow:
         self.sms_enabled = sms_enabled
         self.client_notifications_enabled = client_notifications_enabled
         self.first_response_status_mode = first_response_status_mode
-        self.today = "2026-12-10"
+        self.loopback_mode = loopback_mode
+        self.clock = clock or (lambda: datetime(2026, 12, 10, tzinfo=UTC))
+        self.today = self.clock().date().isoformat()
         self.ids: dict[str, int] = defaultdict(int)
         self.calls: dict[str, int] = defaultdict(int)
-        self.faults: list[tuple[str, int, str]] = []
-        self.project_templates = {1: 1}
-        self.ticket_templates = {1}
+        self.faults: list[dict[str, Any]] = []
+        self.project_templates: dict[int, list[dict[str, Any]]] = {
+            101: [
+                {
+                    "subject": "Template ticket",
+                    "details": "Template details",
+                    "priority": "Medium",
+                    "agent": 1,
+                    "tasks": [{"name": "Template task", "order": 1}],
+                }
+            ]
+        }
+        self.ticket_templates: set[int] = {201}
         self.active_users = {1, 2}
         self.active_statuses = {1, 2, 3, 4, 5}
         self.app = Starlette(
@@ -119,6 +139,26 @@ class FakeITFlow:
             iid = self.ids[table]
         self.ids[table] = max(iid, self.ids[table])
         row[key] = iid
+        now = self._now()
+        if table == "tickets":
+            row.setdefault("ticket_prefix", "TKT-")
+            row.setdefault("ticket_number", iid)
+            row.setdefault("ticket_url_key", f"fixture-url-{iid}")
+            row.setdefault("ticket_resolved_at", None)
+            row.setdefault("ticket_closed_at", None)
+            row.setdefault("ticket_created_at", now)
+            row.setdefault("ticket_updated_at", None)
+        elif table == "projects":
+            row.setdefault("project_prefix", "PRJ-")
+            row.setdefault("project_number", iid)
+            row.setdefault("project_created_at", now)
+            row.setdefault("project_updated_at", None)
+        elif table in {"tasks", "documents", "ticket_replies"}:
+            prefix = {"tasks": "task", "documents": "document", "ticket_replies": "ticket_reply"}[
+                table
+            ]
+            row.setdefault(f"{prefix}_created_at", now)
+            row.setdefault(f"{prefix}_updated_at", None)
         self.rows[table].append(row)
         return row
 
@@ -143,10 +183,26 @@ class FakeITFlow:
         return self.seed("tasks", **{"task_name": "Fixture task", **v})
 
     def seed_project_template(self, template_id: int, *, ticket_count: int = 1) -> None:
-        self.project_templates[template_id] = ticket_count
+        self.project_templates[template_id] = [
+            {
+                "subject": f"Template ticket {i + 1}",
+                "details": "Template details",
+                "priority": "Medium",
+                "agent": 1,
+                "tasks": [],
+            }
+            for i in range(ticket_count)
+        ]
 
     def inject_fault(
-        self, endpoint: str | ReadEndpoint | WriteEndpoint, fault: str, *, nth: int = 1
+        self,
+        endpoint: str | ReadEndpoint | WriteEndpoint,
+        fault: str,
+        *,
+        nth: int = 1,
+        after: bool = False,
+        times: int | None = 1,
+        persistent: bool = False,
     ) -> None:
         path = str(endpoint)
         if path not in ENDPOINTS:
@@ -155,7 +211,19 @@ class FakeITFlow:
             raise ValueError(f"Unknown fault: {fault}")
         if nth < 1:
             raise ValueError("nth must be positive")
-        self.faults.append((path, self.calls[path] + nth, fault))
+        if times is not None and times < 1:
+            raise ValueError("times must be positive or None")
+        if persistent:
+            times = None
+        self.faults.append(
+            {
+                "path": path,
+                "at": self.calls[path] + nth,
+                "fault": fault,
+                "after": after,
+                "remaining": times,
+            }
+        )
 
     def _need(self, table: str, key: str, value: Any) -> dict[str, Any]:
         row = self._find(table, key, _intval(value))
@@ -173,14 +241,39 @@ class FakeITFlow:
     def human_change_ticket(self, ticket_id: Any, **changes: Any) -> None:
         row = self._need("tickets", "ticket_id", ticket_id)
         row.update(changes)
-        row["ticket_updated_at"] = "2026-01-02 12:00:00"
+        row["ticket_updated_at"] = self._now()
 
     def human_close_ticket(self, ticket_id: Any) -> None:
-        self._need("tickets", "ticket_id", ticket_id).update(
+        row = self._need("tickets", "ticket_id", ticket_id)
+        row.update(
             ticket_status=5,
-            ticket_closed_at="2026-01-02 12:00:00",
-            ticket_updated_at="2026-01-02 12:00:00",
+            ticket_resolved_at=row.get("ticket_resolved_at") or self._now(),
+            ticket_closed_at=self._now(),
+            ticket_closed_by=1,
+            ticket_updated_at=self._now(),
         )
+        self._insert(
+            "ticket_replies",
+            {
+                "ticket_reply": "Ticket closed.",
+                "ticket_reply_type": "Internal",
+                "ticket_reply_time_worked": "00:00:00",
+                "ticket_reply_by": 1,
+                "ticket_reply_ticket_id": row["ticket_id"],
+            },
+        )
+
+    def human_close_ticket_unresolved(self, ticket_id: Any) -> None:
+        row = self._need("tickets", "ticket_id", ticket_id)
+        row.update(
+            ticket_status=5,
+            ticket_closed_at=self._now(),
+            ticket_closed_by=1,
+            ticket_updated_at=self._now(),
+        )
+
+    def _now(self) -> str:
+        return self.clock().strftime("%Y-%m-%d %H:%M:%S")
 
     async def handle(self, request: Request) -> Response:
         path = request.path_params["path"]
@@ -198,11 +291,14 @@ class FakeITFlow:
             except Exception:
                 body = {}
         params = dict(request.query_params)
+        logged_params = dict(params)
+        if "api_key" in logged_params:
+            logged_params["api_key"] = "[REDACTED]"
         self.requests.append(
             {
                 "method": request.method,
                 "path": path,
-                "params": params,
+                "params": logged_params,
                 "body": deepcopy(body) if isinstance(body, dict) else {},
                 "headers": headers,
             }
@@ -213,14 +309,21 @@ class FakeITFlow:
             return JSONResponse(
                 {"success": "False", "message": "Method not allowed"}, status_code=405
             )
-        if request.headers.get("x-api-key") != self.api_key:
+        if "api_key" in params or request.headers.get("x-api-key") != self.api_key:
             return JSONResponse({"success": "False", "message": "Unauthorized"}, status_code=401)
         if self.permission_mode:
             return JSONResponse({"success": "False", "message": "Forbidden"}, status_code=403)
         self.calls[path] += 1
-        fault = next((f for ep, n, f in self.faults if ep == path and n == self.calls[path]), None)
-        if fault:
-            self.faults.remove((path, self.calls[path], fault))
+        rule = next(
+            (f for f in self.faults if f["path"] == path and f["at"] <= self.calls[path]), None
+        )
+        fault = rule["fault"] if rule else None
+        if rule and not rule["after"]:
+            self._consume_fault(rule)
+            if self.loopback_mode and fault in {"read_timeout", "drop"}:
+                return self._fault_stream(fault)
+            if fault == "read_timeout":
+                raise httpx.ReadTimeout("fake read timeout", request=request)
             response = self._fault(fault, request)
             if response:
                 return response
@@ -230,13 +333,42 @@ class FakeITFlow:
             result, status = self._write(
                 WriteEndpoint(path), body if isinstance(body, dict) else {}
             )
+        if rule and rule["after"]:
+            self._consume_fault(rule)
+            if fault == "drop" and not self.loopback_mode:
+                raise httpx.ReadError(
+                    "fake connection dropped after applying the write", request=request
+                )
+            if self.loopback_mode and fault in {"read_timeout", "drop"}:
+                return self._fault_stream(fault)
+            response = self._fault(fault, request)
+            if response:
+                return response
         if fault == "read_timeout":
             raise httpx.ReadTimeout("fake read timeout", request=request)
         return JSONResponse(result, status_code=status)
 
+    @staticmethod
+    def _fault_stream(fault: str) -> StreamingResponse:
+        async def broken_stream():
+            if fault == "read_timeout":
+                await asyncio.Event().wait()
+            raise OSError("simulated upstream disconnect")
+            yield b""
+
+        return StreamingResponse(broken_stream())
+
+    def _consume_fault(self, rule: dict[str, Any]) -> None:
+        if rule["remaining"] is not None:
+            rule["remaining"] -= 1
+            if rule["remaining"] <= 0:
+                self.faults.remove(rule)
+
     def _fault(self, fault: str, request: Request) -> Response | None:
         if fault == "connect_timeout":
             raise httpx.ConnectTimeout("fake connect timeout", request=request)
+        if fault == "drop":
+            raise httpx.ConnectError("fake connection dropped", request=request)
         if fault == "read_timeout":
             return None
         if fault == "429":
@@ -274,11 +406,7 @@ class FakeITFlow:
                 rows = [r for r in rows if _intval(r.get("task_id")) == iid]
             else:
                 iid = _intval(p["ticket_id"])
-                rows = [
-                    r
-                    for r in rows
-                    if _intval(r.get("task_ticket_id")) == iid or _intval(r.get("task_id")) == iid
-                ]
+                rows = [r for r in rows if _intval(r.get("task_ticket_id")) == iid]
             # tasks/read.php:42-47 joins approvals at read time; never stores a snapshot in a task.
             rows = [
                 {
@@ -287,7 +415,20 @@ class FakeITFlow:
                         self._find("tickets", "ticket_id", _intval(r.get("task_ticket_id"))) or {}
                     ).get("ticket_client_id", 0),
                     "approvals": [
-                        deepcopy(a)
+                        {
+                            key: deepcopy(a[key])
+                            for key in (
+                                "approval_id",
+                                "approval_scope",
+                                "approval_type",
+                                "approval_required_user_id",
+                                "approval_status",
+                                "approval_created_by",
+                                "approval_approved_by",
+                                "approval_task_id",
+                            )
+                            if key in a
+                        }
                         for a in self.rows["task_approvals"]
                         if _intval(a.get("approval_task_id")) == _intval(r.get("task_id"))
                     ],
@@ -325,26 +466,35 @@ class FakeITFlow:
                     if _intval(r.get("ticket_reply_ticket_id")) == _intval(p["ticket_id"])
                 ]
             if "type" in p:
-                rows = [r for r in rows if r.get("ticket_reply_type") == p["type"]]
+                reply_type = str(p["type"]).lower().capitalize()
+                if reply_type in {"Internal", "Public", "Client"}:
+                    rows = [r for r in rows if r.get("ticket_reply_type") == reply_type]
             if not _intval(p.get("include_archived", 0)):
                 rows = [r for r in rows if not r.get("ticket_reply_archived_at")]
         if table == "documents":
             rows = [r for r in rows if not r.get("document_archived_at")]
+            for row in rows:
+                row.pop("document_versions", None)
         if table == "projects" and "project_id" in p and rows:
             rows = [self._project_detail(rows[0])]
         if table == "projects":
             for row in rows:
-                row.setdefault("project_reference", f"PRJ-{row.get('project_id')}")
+                row.setdefault("project_reference", self._project_ref(row))
         if table == "tickets":
             for row in rows:
                 row.setdefault("ticket_url_key", f"fixture-url-{row.get('ticket_id')}")
+                row.pop("ticket_url", None)
+                if "ticket_id" not in p:
+                    row.pop("ticket_status_name", None)
         if table == "tickets" and "ticket_id" in p:
             for row in rows:
                 row["ticket_status_name"] = row.get("ticket_status_name") or self._status(
                     _intval(row.get("ticket_status"))
                 )
+        if table == "tasks":
+            rows.sort(key=lambda r: (_intval(r.get("task_order", 0)), _intval(r.get("task_id", 0))))
         if table != "tasks":
-            limit = max(0, _intval(p.get("limit", 50)))
+            limit = max(1, _intval(p.get("limit", 50)))
             offset = max(0, _intval(p.get("offset", 0)))
             rows = rows[offset : offset + limit]
         output = deepcopy(rows)
@@ -508,6 +658,31 @@ class FakeITFlow:
 
     def _write(self, e: WriteEndpoint, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # Kept one handler per PHP file so contract changes remain visible.
+        unsupported = {
+            WriteEndpoint.TICKETS_CREATE: {
+                "ticket_asset_id",
+                "ticket_vendor_id",
+                "ticket_vendor_ticket_number",
+                "ticket_vendor_ticket_id",
+                "ticket_project_phase_id",
+                "ticket_category",
+                "ticket_ccs",
+                "ticket_template_fill_ins",
+            },
+            WriteEndpoint.TICKETS_UPDATE: {
+                "ticket_asset_id",
+                "ticket_vendor_id",
+                "ticket_vendor_ticket_number",
+                "ticket_vendor_ticket_id",
+                "ticket_project_phase_id",
+                "ticket_category",
+            },
+            WriteEndpoint.DOCUMENTS_CREATE: {"document_folder_id"},
+            WriteEndpoint.DOCUMENTS_UPDATE: {"document_folder_id"},
+        }
+        for field in unsupported.get(e, set()):
+            if field in b:
+                raise RuntimeError(f"{e.value} field {field} is not modelled")
         handlers = {
             WriteEndpoint.PROJECTS_CREATE: self._projects_create,
             WriteEndpoint.PROJECTS_UPDATE: self._projects_update,
@@ -528,66 +703,54 @@ class FakeITFlow:
     def _projects_create(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # projects/create.php:33-70 validates the client/template and stores project_client_id;
         # lines 83-85 return project_reference and tickets_raised.
-        name = str(b.get("project_name", ""))
+        name = _escape_sql(b.get("project_name", ""))
         cid = _intval(b.get("client_id", 0))
         template = _intval(b.get("project_template_id", 0))
         if cid and not self._find("clients", "client_id", cid):
             return self._fail(
                 f"There is no client {cid} - it may be archived. "
-                "Leave client_id out for internal work."
+                "Leave client_id out for internal work.",
+                400,
             )
         if not name.strip():
-            return self._fail("A project needs a name - project_name.")
+            return self._fail("A project needs a name - project_name.", 400)
         if template and template not in self.project_templates:
             return self._fail(
                 f"There is no project template {template} - it may be archived. "
-                "See Admin > Templates > Projects."
+                "See Admin > Templates > Projects.",
+                400,
             )
+        values, error = self._project_model(b, cid)
+        if error:
+            return self._fail(error, 400)
         row = self._insert(
             "projects",
             {
-                "project_name": name[:255],
+                **values,
                 "project_client_id": cid,
-                **_pick(
-                    b,
-                    "project_description",
-                    "project_start",
-                    "project_due",
-                    "project_budget_hours",
-                    "project_manager",
-                    "project_contact_id",
-                ),
             },
         )
-        raised = self.project_templates.get(template, 0) if template else 0
-        for _ in range(raised):
-            self._tickets_create(
-                {
-                    "ticket_subject": "Template ticket",
-                    "client_id": cid,
-                    "ticket_project_id": row["project_id"],
-                }
+        raised = (
+            self._apply_project_template(
+                row,
+                template,
+                _intval(b.get("assign_to_manager", 0)),
+                source="project_create_template",
             )
-        if raised and row.get("project_contact_id") and self.sms_enabled:
-            self.customer_events.extend(
-                {
-                    "kind": "sms",
-                    "source": "project_create_template",
-                    "project_id": row["project_id"],
-                }
-                for _ in range(raised)
-            )
+            if template
+            else 0
+        )
         r = self._created(row["project_id"])
-        r.update(project_reference=f"PRJ-{row['project_id']}", tickets_raised=raised)
+        r.update(project_reference=self._project_ref(row), tickets_raised=raised)
         return r, 200
 
     def _projects_update(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         row = self._scoped("projects", "project_id", b, exact=False)
         if not row:
             return self._fail(UPDATE_FAILURE)
-        ref = f"PRJ-{row['project_id']}"
+        ref = self._project_ref(row)
         if row.get("project_archived_at"):
-            return self._fail(f"Project {ref} is archived - unarchive it to change it.")
+            return self._fail(f"Project {ref} is archived - unarchive it to change it.", 400)
         fields = _pick(
             b,
             "project_name",
@@ -602,53 +765,174 @@ class FakeITFlow:
             return self._fail(
                 "Send at least one of project_name, project_description, "
                 "project_start, project_due, "
-                "project_budget_hours, project_manager or project_contact_id."
+                "project_budget_hours, project_manager or project_contact_id.",
+                400,
             )
-        row.update(fields)
+        values, error = self._project_model(fields, _intval(row.get("project_client_id", 0)), row)
+        if error:
+            return self._fail(error, 400)
+        row.update(values)
+        row["project_updated_at"] = self._now()
         return self._updated(), 200
 
     def _projects_apply_template(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         row = self._scoped("projects", "project_id", b, exact=False)
         if not row:
             return self._fail(UPDATE_FAILURE)
-        ref = f"PRJ-{row['project_id']}"
+        ref = self._project_ref(row)
         if row.get("project_archived_at") or row.get("project_completed_at"):
             state = (
                 "it is archived."
                 if row.get("project_archived_at")
                 else "it is completed, reopen it first."
             )
-            return self._fail(f"Project {ref} isn't open - {state}")
+            return self._fail(f"Project {ref} isn't open - {state}", 400)
         template = _intval(b.get("project_template_id", 0))
         if not template or template not in self.project_templates:
             return self._fail(
                 "project_template_id is one of your project templates - "
-                "see Admin > Templates > Projects."
+                "see Admin > Templates > Projects.",
+                400,
             )
-        count = max(0, self.project_templates[template])
-        for _ in range(count):
-            self._tickets_create(
+        count = self._apply_project_template(
+            row, template, _intval(b.get("assign_to_manager", 0)), source="apply_template"
+        )
+        return {"success": "True", "count": 1, "tickets_raised": count}, 200
+
+    def _project_model(
+        self, body: dict[str, Any], client_id: int, current: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any], str]:
+        """projects/project_model.php:18-79 validates only sent fields."""
+        values: dict[str, Any] = {}
+        if "project_name" in body:
+            value = _escape_sql(body["project_name"])
+            if not value:
+                return {}, "A project needs a name - project_name."
+            values["project_name"] = value[:255]
+        for field in ("project_description",):
+            if field in body:
+                values[field] = _escape_sql(body[field])
+        for field in ("project_start", "project_due"):
+            if field in body:
+                value = _escape_sql(body[field])
+                if value:
+                    try:
+                        datetime.strptime(value, "%Y-%m-%d")
+                    except ValueError:
+                        return {}, f"{field} is a date - 2026-11-05 - or empty for none."
+                values[field] = value or None
+        start = values.get("project_start", (current or {}).get("project_start"))
+        due = values.get("project_due", (current or {}).get("project_due"))
+        if start and due and due < start:
+            return {}, "The due date is before the start date."
+        if "project_budget_hours" in body:
+            raw = _escape_sql(body["project_budget_hours"])
+            try:
+                budget = float(raw) if raw and raw != "0" else None
+            except ValueError:
+                return (
+                    {},
+                    "project_budget_hours is the hours sold for it, such as 40 - "
+                    "or empty for no budget.",
+                )
+            if budget is not None and budget < 0:
+                return (
+                    {},
+                    "project_budget_hours is the hours sold for it, such as 40 - "
+                    "or empty for no budget.",
+                )
+            values["project_budget_hours"] = budget
+        if "project_manager" in body:
+            manager = _intval(body["project_manager"])
+            if manager and manager not in self.active_users:
+                return (
+                    {},
+                    "project_manager is an active agent - see technicians/read.php - "
+                    "or 0 for none.",
+                )
+            values["project_manager"] = manager
+        if "project_contact_id" in body:
+            contact = _intval(body["project_contact_id"])
+            if contact:
+                match = self._find("contacts", "contact_id", contact)
+                if not match or _intval(match.get("contact_client_id", 0)) != client_id:
+                    return (
+                        {},
+                        "project_contact_id isn't one of the client's contacts."
+                        if client_id
+                        else "An internal project has no client contact.",
+                    )
+            values["project_contact_id"] = contact
+        return values, ""
+
+    def _apply_project_template(
+        self, project: dict[str, Any], template_id: int, assign_manager: int, *, source: str
+    ) -> int:
+        templates = self.project_templates[template_id]
+        for item in templates:
+            for field in ("phase_id", "project_template_phase_id"):
+                if field in item:
+                    raise RuntimeError(f"project template field {field} is not modelled")
+            for task in item.get("tasks", []):
+                for field in ("when_fill_in", "when_value"):
+                    if field in task:
+                        raise RuntimeError(f"task template field {field} is not modelled")
+            agent = (
+                _intval(project.get("project_manager", 0))
+                if assign_manager
+                else _intval(item.get("agent", 0))
+            )
+            subject = _escape_sql(item.get("subject") or item.get("name") or "")
+            if not subject:
+                subject = _escape_sql(item.get("name", ""))
+            created, _ = self._tickets_create(
                 {
-                    "ticket_subject": "Template ticket",
-                    "client_id": row.get("project_client_id", 0),
-                    "ticket_project_id": row["project_id"],
-                    "ticket_contact_id": row.get("project_contact_id", 0),
+                    "ticket_subject": subject,
+                    "ticket_details": item.get("details", ""),
+                    "ticket_priority": item.get("priority", "Medium"),
+                    "ticket_assigned_to": agent,
+                    "client_id": project.get("project_client_id", 0),
+                    "ticket_project_id": project["project_id"],
+                    "ticket_contact_id": project.get("project_contact_id", 0),
                 }
             )
-        if count and row.get("project_contact_id") and self.sms_enabled:
-            self.customer_events.extend(
-                {"kind": "sms", "source": "apply_template", "project_id": row["project_id"]}
-                for _ in range(count)
-            )
-        return {"success": "True", "count": 1, "tickets_raised": count}, 200
+            if created.get("success") == "True":
+                ticket_id = created["data"][0]["insert_id"]
+                for task in sorted(item.get("tasks", []), key=lambda t: _intval(t.get("order", 0))):
+                    self._tasks_create(
+                        {
+                            "ticket_id": ticket_id,
+                            "task_name": task.get("name", ""),
+                            "task_order": task.get("order", 0),
+                        }
+                    )
+                if project.get("project_contact_id") and self.sms_enabled:
+                    self.customer_events.append(
+                        {
+                            "kind": "sms",
+                            "source": source,
+                            "project_id": project["project_id"],
+                        }
+                    )
+        return len(templates)
+
+    @staticmethod
+    def _project_ref(row: dict[str, Any]) -> str:
+        return str(
+            row.get("project_reference")
+            or f"{row.get('project_prefix', 'PRJ-')}"
+            f"{row.get('project_number', row.get('project_id'))}"
+        )
 
     def _tickets_create(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # tickets/create.php:115-148 stores ticket_client_id and generates ticket_url_key;
         # lines 189-190 add ticket_reference and ticket_url at the response top level.
-        subject = str(b.get("ticket_subject", ""))
+        subject = _escape_sql(b.get("ticket_subject", ""))
         cid = _intval(b.get("client_id", 0))
         project = _intval(b.get("ticket_project_id", 0))
         ticket_template = _intval(b.get("ticket_template_id", 0))
+        if ticket_template:
+            raise RuntimeError("tickets/create.php ticket_template_id is not modelled")
         if ticket_template and ticket_template not in self.ticket_templates:
             return self._fail(
                 f"There is no ticket template {ticket_template} - it may have been archived. "
@@ -675,6 +959,14 @@ class FakeITFlow:
                 400,
             )
         status = _intval(b.get("ticket_status", 0))
+        assigned = _intval(b.get("ticket_assigned_to", 0))
+        assigned = assigned if assigned in self.active_users else 0
+        if status and (status in (4, 5) or status not in self.active_statuses):
+            return self._fail(
+                f"ticket_status {status} isn't a status a new ticket can have - an active one "
+                "other than Resolved and Closed. See Admin > Settings > Tickets > Statuses.",
+                400,
+            )
         if status and (status in (4, 5) or status not in self.active_statuses):
             return self._fail(
                 f"ticket_status {status} isn't a status a new ticket can have - an active one "
@@ -705,12 +997,12 @@ class FakeITFlow:
                 "ticket_client_id": cid,
                 "ticket_project_id": project,
                 "ticket_contact_id": contact_id,
-                "ticket_status": status or (2 if _intval(b.get("ticket_assigned_to", 0)) else 1),
+                "ticket_status": 2 if assigned else 1,
                 "ticket_url_key": f"fixture-url-{n}",
                 "ticket_url": f"https://fake.invalid/ticket/{n}",
                 "ticket_resolved_at": None,
                 "ticket_closed_at": None,
-                "ticket_assigned_to": _intval(b.get("ticket_assigned_to", 0)),
+                "ticket_assigned_to": assigned,
                 "ticket_billable": _intval(b.get("ticket_billable", 0)) if cid else 0,
             },
         )
@@ -727,7 +1019,7 @@ class FakeITFlow:
         # tickets/create.php template completion does not notify the client; project
         # template SMS is emitted by projects/create.php or apply_template.php above.
         r = self._created(row["ticket_id"])
-        r.update(ticket_reference=f"TKT-{row['ticket_id']}", ticket_url=row["ticket_url"])
+        r.update(ticket_reference=self._ticket_ref(row), ticket_url=row["ticket_url"])
         return r, 200
 
     def _tickets_update(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -744,11 +1036,12 @@ class FakeITFlow:
             "ticket_assigned_to",
             "ticket_project_id",
         )
+        fields = {key: value for key, value in fields.items() if value is not None}
         # ticket_model.php appends <br>; invalid priority is silently ignored on update.
         if "ticket_details" in fields:
             fields["ticket_details"] = str(fields["ticket_details"]) + "<br>"
         if "ticket_subject" in fields:
-            fields["ticket_subject"] = str(fields["ticket_subject"])[:500]
+            fields["ticket_subject"] = _escape_sql(fields["ticket_subject"])[:500]
         if "ticket_priority" in fields and fields["ticket_priority"] not in (
             "Low",
             "Medium",
@@ -757,7 +1050,8 @@ class FakeITFlow:
         ):
             fields["ticket_priority"] = row.get("ticket_priority", "Low")
         if "ticket_assigned_to" in fields:
-            fields["ticket_assigned_to"] = _intval(fields["ticket_assigned_to"])
+            assigned = _intval(fields["ticket_assigned_to"])
+            fields["ticket_assigned_to"] = assigned if assigned in self.active_users else 0
         if "ticket_project_id" in fields:
             project_id = _intval(fields["ticket_project_id"])
             project = self._find("projects", "project_id", project_id) if project_id else None
@@ -776,6 +1070,7 @@ class FakeITFlow:
         if not fields:
             return self._fail("No rows changed")
         row.update(fields)
+        row["ticket_updated_at"] = self._now()
         return self._updated(), 200
 
     def _tickets_resolve(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -783,7 +1078,7 @@ class FakeITFlow:
         row = self._scoped("tickets", "ticket_id", b, exact=True)
         if not row or row.get("ticket_resolved_at"):
             return self._fail(UPDATE_FAILURE)
-        row.update(ticket_status=4, ticket_resolved_at="2026-01-02 12:00:00")
+        row.update(ticket_status=4, ticket_resolved_at=self._now(), ticket_updated_at=self._now())
         if row.get("ticket_contact_id") and self.sms_enabled:
             self.customer_events.append(
                 {"kind": "sms", "source": "resolve", "ticket_id": row["ticket_id"]}
@@ -802,14 +1097,26 @@ class FakeITFlow:
                 else "resolved - reopen it to add tasks."
             )
             return self._fail(f"Ticket {self._ticket_ref(ticket)} is {state}", 400)
-        name = str(b.get("task_name", ""))
+        name = _escape_sql(b.get("task_name", ""))
         if not name.strip():
             return self._fail("A task needs a name - task_name.", 400)
+        order = (
+            max(
+                (
+                    _intval(t.get("task_order", 0))
+                    for t in self.rows["tasks"]
+                    if _intval(t.get("task_ticket_id")) == ticket["ticket_id"]
+                ),
+                default=0,
+            )
+            + 1
+        )
         row = self._insert(
             "tasks",
             {
                 "task_name": name.strip()[:255],
                 "task_ticket_id": ticket["ticket_id"],
+                "task_order": order,
                 "task_completion_estimate": max(0, _intval(b.get("task_completion_estimate", 0))),
                 "task_completed_at": None,
             },
@@ -823,7 +1130,7 @@ class FakeITFlow:
         ticket = self._find("tickets", "ticket_id", _intval(row.get("task_ticket_id")))
         if not ticket:
             return self._fail(UPDATE_FAILURE)
-        locked = self._task_lock_message(ticket)
+        locked = self._task_edit_lock_message(ticket)
         if locked:
             return self._fail(locked, 400)
         fields = _pick(b, "task_name", "task_order", "task_completion_estimate")
@@ -831,14 +1138,17 @@ class FakeITFlow:
             return self._fail(
                 "Send at least one of task_name, task_order or task_completion_estimate.", 400
             )
-        if "task_name" in fields and not str(fields["task_name"]).strip():
+        if "task_name" in fields and not _escape_sql(fields["task_name"]):
             return self._fail("A task needs a name - task_name.", 400)
         for key in ("task_order", "task_completion_estimate"):
             if key in fields:
-                fields[key] = max(0, _intval(fields[key]))
+                fields[key] = (
+                    _intval(fields[key]) if key == "task_order" else max(0, _intval(fields[key]))
+                )
         if "task_name" in fields:
-            fields["task_name"] = str(fields["task_name"]).strip()[:255]
+            fields["task_name"] = _escape_sql(fields["task_name"])[:255]
         row.update(fields)
+        row["task_updated_at"] = self._now()
         return self._updated(), 200
 
     def _tasks_complete(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -849,9 +1159,9 @@ class FakeITFlow:
         ticket = self._find("tickets", "ticket_id", _intval(row.get("task_ticket_id")))
         if not ticket:
             return self._fail(UPDATE_FAILURE)
-        locked = self._task_lock_message(ticket)
-        if locked:
-            return self._fail(locked, 400)
+        # tasks/complete.php:31-33 only locks a closed ticket, not a resolved one.
+        if ticket.get("ticket_closed_at"):
+            return self._fail(f"Ticket {self._ticket_ref(ticket)} is closed.", 400)
         complete = "completed" not in b or not _php_empty(b.get("completed"))
         name = str(row.get("task_name", ""))
         if complete and row.get("task_completed_at"):
@@ -873,8 +1183,9 @@ class FakeITFlow:
                 400,
             )
         row.update(
-            task_completed_at="2026-01-02 12:00:00" if complete else None,
+            task_completed_at=self._now() if complete else None,
             task_completed_by=1 if complete else None,
+            task_updated_at=self._now(),
         )
         # tasks/complete.php:60 emits this exact internal reply and zero time.
         self._insert(
@@ -884,6 +1195,7 @@ class FakeITFlow:
                 + f" - {name}",
                 "ticket_reply_time_worked": "00:00:00",
                 "ticket_reply_type": "Internal",
+                "ticket_reply_by": 1,
                 "ticket_reply_ticket_id": ticket["ticket_id"] if ticket else 0,
             },
         )
@@ -898,7 +1210,7 @@ class FakeITFlow:
         if not ticket:
             return self._fail("Task not found.")
         name = str(task.get("task_name", ""))
-        locked = self._task_lock_message(ticket)
+        locked = self._task_edit_lock_message(ticket)
         if locked:
             return self._fail(locked, 400)
         if task.get("task_completed_at"):
@@ -933,6 +1245,7 @@ class FakeITFlow:
                 "approval_required_user_id": user or None,
                 "approval_status": "pending",
                 "approval_created_by": 1,
+                "approval_url_key": f"fake-approval-{self.ids['task_approvals'] + 1}",
             },
         )
         emailed = 1 if scope == "internal" and typ == "specific" and user != 1 else 0
@@ -984,8 +1297,9 @@ class FakeITFlow:
         text = str(b.get("ticket_reply", ""))
         if not text:
             return self._fail("A reply needs ticket_reply.")
-        duration = str(b.get("ticket_reply_time_worked", "00:00:00"))
-        if not re.fullmatch(r"\d{1,3}:[0-5]\d:[0-5]\d", duration):
+        duration = _escape_sql(b.get("ticket_reply_time_worked", "00:00:00"))
+        match = re.fullmatch(r"\d{1,3}:[0-5]\d:[0-5]\d", duration)
+        if not match:
             duration = "00:00:00"
         row = self._insert(
             "ticket_replies",
@@ -1006,7 +1320,9 @@ class FakeITFlow:
             old = _intval(ticket.get("ticket_status", 0))
             ticket["ticket_status"] = status
             if status == 4 and old != 4:
-                ticket["ticket_resolved_at"] = "2026-01-02 12:00:00"
+                ticket["ticket_resolved_at"] = self._now()
+            if status != old:
+                ticket["ticket_updated_at"] = self._now()
             if status == 4 and old != 4 and contact and self.sms_enabled:
                 self.customer_events.append(
                     {"kind": "sms", "source": "reply_status_4", "ticket_id": ticket["ticket_id"]}
@@ -1037,11 +1353,14 @@ class FakeITFlow:
         row = self._insert(
             "documents",
             {
-                "document_name": name[:200],
-                "document_description": str(b.get("document_description", "")),
+                "document_name": _escape_sql(name)[:200],
+                "document_description": _escape_sql(b.get("document_description", "")),
                 "document_client_id": cid,
-                "document_client_visible": bool(cid),
-                "document_content": content,
+                "document_client_visible": 1,
+                "document_content": (
+                    _markdown_html(content) if b.get("document_markdown") is not None else content
+                ),
+                "document_content_raw": re.sub(r"<[^>]*>", " ", content).strip(),
                 "document_markdown": b.get("document_markdown"),
                 "document_archived_at": None,
             },
@@ -1059,12 +1378,23 @@ class FakeITFlow:
         fields = _pick(
             b, "document_name", "document_description", "document_content", "document_markdown"
         )
-        if not fields:
-            return self._fail("Send at least one document field.")
+        fields = {key: value for key, value in fields.items() if value is not None}
+        for key in ("document_name", "document_description"):
+            if key in fields:
+                fields[key] = _escape_sql(fields[key])
         # documents/update.php:50-60 copies original scalar columns to each version.
         old = {k: deepcopy(v) for k, v in row.items() if k != "document_versions"}
         row.setdefault("document_versions", []).append(old)
+        if "document_content" in fields:
+            fields["document_markdown"] = None
+            fields["document_content_raw"] = re.sub(
+                r"<[^>]*>", " ", str(fields["document_content"])
+            ).strip()
+        elif "document_markdown" in fields:
+            fields["document_content"] = _markdown_html(str(fields["document_markdown"] or ""))
+            fields["document_content_raw"] = str(fields["document_markdown"] or "")
         row.update(fields)
+        row["document_updated_at"] = self._now()
         return self._updated(), 200
 
     def _ticket_for_child(
@@ -1096,7 +1426,27 @@ class FakeITFlow:
         return None if (exact or supplied) and supplied != actual else row
 
     def _insert(self, table: str, values: dict[str, Any]) -> dict[str, Any]:
-        return self.seed(table, **values)
+        record = dict(values)
+        now = self._now()
+        timestamp_names = {
+            "tickets": "ticket",
+            "projects": "project",
+            "tasks": "task",
+            "documents": "document",
+            "ticket_replies": "ticket_reply",
+        }
+        prefix = timestamp_names.get(table)
+        if prefix:
+            record.setdefault(f"{prefix}_created_at", now)
+            record.setdefault(f"{prefix}_updated_at", None)
+        if table == "tickets":
+            record.setdefault("ticket_prefix", "TKT-")
+            record.setdefault("ticket_number", self.ids[table] + 1)
+            record.setdefault("ticket_created_at", now)
+        if table == "projects":
+            record.setdefault("project_prefix", "PRJ-")
+            record.setdefault("project_number", self.ids[table] + 1)
+        return self.seed(table, **record)
 
     def _find(self, table: str, key: str, value: int) -> dict[str, Any] | None:
         return next((r for r in self.rows[table] if _intval(r.get(key, -1)) == value), None)
@@ -1115,15 +1465,28 @@ class FakeITFlow:
 
     @staticmethod
     def _ticket_ref(row: dict[str, Any]) -> str:
-        return str(row.get("ticket_reference") or f"TKT-{row.get('ticket_id')}")
+        return str(
+            row.get("ticket_reference")
+            or f"{row.get('ticket_prefix', 'TKT-')}{row.get('ticket_number', row.get('ticket_id'))}"
+        )
 
     @classmethod
-    def _task_lock_message(cls, ticket: dict[str, Any] | None) -> str:
+    def _task_edit_lock_message(cls, ticket: dict[str, Any] | None) -> str:
         if ticket and ticket.get("ticket_closed_at"):
             return f"Ticket {cls._ticket_ref(ticket)} is closed."
         if ticket and ticket.get("ticket_resolved_at"):
             return f"Ticket {cls._ticket_ref(ticket)} is resolved - reopen it to change its tasks."
         return ""
+
+
+def _escape_sql(value: Any) -> str:
+    """functions/sanitize.php:22-40 strips tags and trims scalar input."""
+    text = str(value) if isinstance(value, (str, int, float, bool)) else ""
+    return re.sub(r"<[^>]*>", "", text).strip()
+
+
+def _markdown_html(value: str) -> str:
+    return "<p>" + value.replace("\r\n", "\n").replace("\n", "<br>") + "</p>"
 
 
 def _pick(source: dict[str, Any], *keys: str) -> dict[str, Any]:

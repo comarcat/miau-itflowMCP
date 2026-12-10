@@ -151,6 +151,7 @@ async def test_write_scope_exactness_and_zero_means_no_filter_for_related_endpoi
 async def test_task_read_id_or_ticket_id_join_is_fresh_and_never_mutates_rows():
     f = FakeITFlow()
     f.seed_task(task_id=12, task_ticket_id=22, ticket_client_id=0)
+    f.seed_task(task_id=22, task_ticket_id=99, ticket_client_id=0, task_name="ID is not ticket")
     gate = f.seed("task_approvals", approval_id=1, approval_task_id=12, approval_status="pending")
     f.seed_task(task_id=13, task_ticket_id=22, ticket_client_id=0, task_name="Second")
     async with api(f) as c:
@@ -160,6 +161,9 @@ async def test_task_read_id_or_ticket_id_join_is_fresh_and_never_mutates_rows():
             )
         ).json()
         assert {item["task_id"] for item in by_ticket["data"]} == {12, 13}
+        assert (await c.get("/api/v1/tasks/read.php", params={"ticket_id": 12})).json()[
+            "message"
+        ] == "No resource (for this client and company) with the specified parameter(s)."
         row12 = next(item for item in by_ticket["data"] if item["task_id"] == 12)
         assert row12["approvals"][0]["approval_status"] == "pending"
         before = dict(f.rows["tasks"][0])
@@ -254,6 +258,15 @@ async def test_create_and_update_validation_messages_and_silent_ticket_normaliza
         created = f.rows["tickets"][-1]
         assert created["ticket_priority"] == "Medium" and created["ticket_details"] == "a<br>"
         assert bad["ticket_url"] and "ticket_url_key" not in bad
+        invalid_agent = (
+            await c.post(
+                "/api/v1/tickets/create.php",
+                json={"ticket_subject": "Unassigned", "ticket_assigned_to": 999},
+            )
+        ).json()
+        assert invalid_agent["success"] == "True"
+        assert f.rows["tickets"][-1]["ticket_assigned_to"] == 0
+        assert f.rows["tickets"][-1]["ticket_status"] == 1
         nochange = (
             await c.post(
                 "/api/v1/tickets/update.php",
@@ -424,6 +437,8 @@ async def test_human_helpers_raise_and_php_intval_and_fault_after_write_is_read_
         f.human_approve(999)
     with pytest.raises(KeyError):
         f.human_close_ticket(999)
+    with pytest.raises(KeyError):
+        f.human_change_ticket("999noise", ticket_subject="missing")
     async with api(f) as c:
         got = (await c.get("/api/v1/tickets/read.php", params={"ticket_id": "1trailing"})).json()
         assert got["data"][0]["ticket_id"] == 1
@@ -432,11 +447,23 @@ async def test_human_helpers_raise_and_php_intval_and_fault_after_write_is_read_
         f.human_close_ticket("1suffix")
         assert f.rows["tickets"][0]["ticket_status"] == 5
         assert f.rows["tickets"][0]["ticket_closed_at"]
+        assert f.rows["tickets"][0]["ticket_resolved_at"]
+        assert f.rows["tickets"][0]["ticket_closed_by"] == 1
+        assert f.rows["ticket_replies"][-1] == {
+            "ticket_reply": "Ticket closed.",
+            "ticket_reply_type": "Internal",
+            "ticket_reply_time_worked": "00:00:00",
+            "ticket_reply_by": 1,
+            "ticket_reply_ticket_id": 1,
+            "ticket_reply_id": 1,
+            "ticket_reply_created_at": "2026-12-10 00:00:00",
+            "ticket_reply_updated_at": None,
+        }
         f.inject_fault(WriteEndpoint.TICKETS_CREATE, "connect_timeout")
         with pytest.raises(httpx.ConnectTimeout):
             await c.post("/api/v1/tickets/create.php", json={"ticket_subject": "not applied"})
         assert not any(r.get("ticket_subject") == "not applied" for r in f.rows["tickets"])
-        f.inject_fault(WriteEndpoint.TICKETS_CREATE, "read_timeout")
+        f.inject_fault(WriteEndpoint.TICKETS_CREATE, "read_timeout", after=True)
         with pytest.raises(httpx.ReadTimeout):
             await c.post("/api/v1/tickets/create.php", json={"ticket_subject": "applied"})
     assert any(r.get("ticket_subject") == "applied" for r in f.rows["tickets"])
@@ -449,15 +476,16 @@ async def test_template_contact_and_reply_coercion_match_php_models():
     f.seed_project(project_id=1, project_client_id=4, project_contact_id=44)
     f.seed_ticket(ticket_id=2, ticket_client_id=4, ticket_contact_id=44)
     async with api(f) as c:
-        await c.post(
-            "/api/v1/tickets/create.php",
-            json={
-                "ticket_subject": "templated",
-                "client_id": 4,
-                "ticket_project_id": 1,
-                "ticket_template_id": 1,
-            },
-        )
+        with pytest.raises(RuntimeError, match="not modelled"):
+            await c.post(
+                "/api/v1/tickets/create.php",
+                json={
+                    "ticket_subject": "templated",
+                    "client_id": 4,
+                    "ticket_project_id": 1,
+                    "ticket_template_id": 201,
+                },
+            )
         await c.post(
             "/api/v1/ticket_replies/create.php",
             json={
@@ -594,7 +622,9 @@ async def test_faults_hit_exact_nth_call_and_return_expected_transport_signals()
 @pytest.mark.anyio
 async def test_project_detail_stats_phases_and_template_sms_only_with_contact():
     f = FakeITFlow()
-    _ = f.seed_project(project_id=1, project_client_id=0, project_contact_id=5)
+    f.seed("clients", client_id=9, client_name="Fixture")
+    f.seed("contacts", contact_id=5, contact_client_id=9)
+    _ = f.seed_project(project_id=1, project_client_id=9, project_contact_id=5)
     f.seed_project_template(2, ticket_count=2)
     f.seed(
         "project_phases",
@@ -610,6 +640,7 @@ async def test_project_detail_stats_phases_and_template_sms_only_with_contact():
                 "/api/v1/projects/create.php",
                 json={
                     "project_name": "Templated",
+                    "client_id": 9,
                     "project_template_id": 2,
                     "project_contact_id": 5,
                 },
@@ -668,3 +699,237 @@ async def test_customer_event_recorder_suppresses_all_contactless_writes():
             "/api/v1/projects/apply_template.php", json={"project_id": 1, "project_template_id": 1}
         )
     assert not f.customer_events
+
+
+@pytest.mark.anyio
+async def test_round_three_project_validation_codes_and_php_sanitization():
+    f = FakeITFlow()
+    f.seed("clients", client_id=4, client_name="Fictional")
+    f.seed("contacts", contact_id=10, contact_client_id=4)
+    async with api(f) as c:
+        bad_date = await c.post(
+            "/api/v1/projects/create.php",
+            json={"project_name": "Valid", "project_start": "not-date"},
+        )
+        assert bad_date.status_code == 400
+        assert (
+            bad_date.json()["message"]
+            == "project_start is a date - 2026-11-05 - or empty for none."
+        )
+        before_start = await c.post(
+            "/api/v1/projects/create.php",
+            json={
+                "project_name": "Valid",
+                "project_start": "2026-12-05",
+                "project_due": "2026-12-01",
+            },
+        )
+        assert before_start.status_code == 400
+        assert before_start.json()["message"] == "The due date is before the start date."
+        manager = await c.post(
+            "/api/v1/projects/create.php",
+            json={"project_name": "Valid", "project_manager": 999},
+        )
+        assert manager.status_code == 400 and "active agent" in manager.json()["message"]
+        contact = await c.post(
+            "/api/v1/projects/create.php",
+            json={"project_name": "Valid", "client_id": 4, "project_contact_id": 999},
+        )
+        assert (
+            contact.status_code == 400
+            and "one of the client's contacts" in contact.json()["message"]
+        )
+        blank = await c.post("/api/v1/projects/create.php", json={"project_name": "  <b> </b>"})
+        assert blank.status_code == 400
+        good = await c.post(
+            "/api/v1/projects/create.php",
+            json={"project_name": " <b> Invented </b> ", "project_description": " <i>desc</i> "},
+        )
+        assert good.status_code == 200
+        assert f.rows["projects"][-1]["project_name"] == "Invented"
+        assert f.rows["projects"][-1]["project_description"] == "desc"
+        project_id = f.rows["projects"][-1]["project_id"]
+        update = await c.post(
+            "/api/v1/projects/update.php",
+            json={"project_id": project_id, "project_due": "invalid"},
+        )
+        assert update.status_code == 400
+        assert update.json()["message"] == "project_due is a date - 2026-11-05 - or empty for none."
+        f.rows["projects"][-1]["project_archived_at"] = "2026-12-01 00:00:00"
+        archived = await c.post(
+            "/api/v1/projects/update.php",
+            json={"project_id": project_id, "project_name": "New name"},
+        )
+        assert archived.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_round_three_complete_resolved_allowed_but_update_and_approval_locked():
+    f = FakeITFlow()
+    f.seed_ticket(ticket_id=1, ticket_client_id=0, ticket_resolved_at="2026-12-09 12:00:00")
+    f.seed_task(task_id=4, task_ticket_id=1, task_name="Resolved task")
+    f.seed_ticket(ticket_id=2, ticket_client_id=0, ticket_closed_at="2026-12-09 12:00:00")
+    f.seed_task(task_id=5, task_ticket_id=2, task_name="Closed task")
+    async with api(f) as c:
+        assert (
+            await c.post("/api/v1/tasks/update.php", json={"task_id": 4, "task_name": "x"})
+        ).status_code == 400
+        assert (
+            await c.post(
+                "/api/v1/task_approvals/create.php",
+                json={"task_id": 4, "approval_scope": "internal"},
+            )
+        ).status_code == 400
+        complete = await c.post("/api/v1/tasks/complete.php", json={"task_id": 4})
+        assert complete.json()["success"] == "True"
+        closed = await c.post("/api/v1/tasks/complete.php", json={"task_id": 5})
+        assert closed.status_code == 400 and closed.json()["message"] == "Ticket TKT-2 is closed."
+    unresolved = FakeITFlow()
+    row = unresolved.seed_ticket(ticket_id=1, ticket_client_id=0)
+    unresolved.human_close_ticket_unresolved(1)
+    assert row["ticket_closed_at"] and row["ticket_closed_by"] == 1
+    assert row["ticket_resolved_at"] is None
+
+
+@pytest.mark.anyio
+async def test_round_three_task_order_ids_fault_multiplicity_and_query_key_refusal():
+    f = FakeITFlow()
+    f.seed_ticket(ticket_id=3, ticket_client_id=0)
+    f.seed_task(task_id=7, task_ticket_id=3, task_name="B", task_order=2)
+    f.seed_task(task_id=8, task_ticket_id=3, task_name="A", task_order=1)
+    async with api(f) as c:
+        created = await c.post(
+            "/api/v1/tasks/create.php", json={"ticket_id": 3, "task_name": "Last"}
+        )
+        assert created.json()["success"] == "True"
+        assert f.rows["tasks"][-1]["task_order"] == 3
+        await c.post("/api/v1/tasks/update.php", json={"task_id": 8, "task_order": -1})
+        rows = (await c.get("/api/v1/tasks/read.php", params={"ticket_id": 3, "limit": 0})).json()[
+            "data"
+        ]
+        assert rows[0]["task_order"] == -1
+        assert len(rows) == 3
+        assert (
+            await c.get("/api/v1/clients/read.php", params={"api_key": f.api_key})
+        ).status_code == 401
+        assert f.requests[-1]["params"]["api_key"] == "[REDACTED]"
+        f.inject_fault(ReadEndpoint.CLIENTS, "5xx", nth=2, times=2)
+        assert (await c.get("/api/v1/clients/read.php")).status_code == 200
+        assert (await c.get("/api/v1/clients/read.php")).status_code == 503
+        assert (await c.get("/api/v1/clients/read.php")).status_code == 503
+        assert (await c.get("/api/v1/clients/read.php")).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_round_three_read_limit_is_at_least_one():
+    f = FakeITFlow()
+    for client_id in range(1, 4):
+        f.seed("clients", client_id=client_id, client_name=f"Fixture {client_id}")
+    async with api(f) as c:
+        page = await c.get("/api/v1/clients/read.php", params={"limit": 0})
+        assert len(page.json()["data"]) == 1
+
+
+@pytest.mark.anyio
+async def test_round_three_templates_use_real_project_template_ids_and_create_tasks():
+    f = FakeITFlow()
+    f.seed("clients", client_id=4, client_name="Fictional")
+    f.seed("contacts", contact_id=5, contact_client_id=4)
+    f.seed_project_template(30)
+    f.project_templates[30] = [
+        {
+            "name": "Fallback subject",
+            "details": "<b>Work</b>",
+            "priority": "High",
+            "agent": 2,
+            "tasks": [{"name": "Subtask", "order": 2}, {"name": "First", "order": 1}],
+        }
+    ]
+    async with api(f) as c:
+        result = await c.post(
+            "/api/v1/projects/create.php",
+            json={
+                "project_name": "Templated",
+                "client_id": 4,
+                "project_contact_id": 5,
+                "project_manager": 1,
+                "project_template_id": 30,
+                "assign_to_manager": 1,
+            },
+        )
+        assert result.status_code == 200 and result.json()["tickets_raised"] == 1
+        assert f.rows["tickets"][-1]["ticket_subject"] == "Fallback subject"
+        assert f.rows["tickets"][-1]["ticket_assigned_to"] == 1
+        assert [t["task_order"] for t in f.rows["tasks"]] == [1, 2]
+        assert f.rows["tickets"][-1]["ticket_contact_id"] == 5
+        assert f.project_templates.keys().isdisjoint(f.ticket_templates)
+
+
+@pytest.mark.anyio
+async def test_round_three_document_content_modes_versions_and_real_read_columns():
+    f = FakeITFlow()
+    doc = f.seed(
+        "documents",
+        document_id=4,
+        document_client_id=0,
+        document_name="Document",
+        document_content="old html",
+        document_markdown="old markdown",
+    )
+    async with api(f) as c:
+        null_content = await c.post(
+            "/api/v1/documents/update.php",
+            json={"document_id": 4, "client_id": 0, "document_content": None},
+        )
+        assert null_content.json()["success"] == "True"
+        assert doc["document_content"] == "old html"
+        markdown = await c.post(
+            "/api/v1/documents/update.php",
+            json={"document_id": 4, "client_id": 0, "document_markdown": "new\nline"},
+        )
+        assert markdown.json()["success"] == "True"
+        assert doc["document_content"] == "<p>new<br>line</p>"
+        assert doc["document_markdown"] == "new\nline"
+        plain = await c.post(
+            "/api/v1/documents/update.php", json={"document_id": 4, "client_id": 0}
+        )
+        assert plain.json()["success"] == "True"
+        assert len(doc["document_versions"]) == 3
+        row = (await c.get("/api/v1/documents/read.php", params={"document_id": 4})).json()["data"][
+            0
+        ]
+        assert "document_versions" not in row
+
+
+@pytest.mark.anyio
+async def test_round_three_injected_clock_reference_numbers_and_persistent_fault():
+    from datetime import UTC, datetime
+
+    fixed = datetime(2025, 3, 4, 5, 6, 7, tzinfo=UTC)
+    f = FakeITFlow(clock=lambda: fixed)
+    async with api(f) as c:
+        project = await c.post("/api/v1/projects/create.php", json={"project_name": "Clock"})
+        assert project.json()["project_reference"] == "PRJ-1"
+        ticket = await c.post("/api/v1/tickets/create.php", json={"ticket_subject": "Clock"})
+        assert ticket.json()["ticket_reference"] == "TKT-1"
+        assert f.rows["projects"][0]["project_created_at"] == "2025-03-04 05:06:07"
+        assert f.rows["tickets"][0]["ticket_created_at"] == "2025-03-04 05:06:07"
+        f.inject_fault(ReadEndpoint.CLIENTS, "404", persistent=True)
+        assert (await c.get("/api/v1/clients/read.php")).status_code == 404
+        assert (await c.get("/api/v1/clients/read.php")).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_round_three_known_unmodelled_fields_raise_with_their_names():
+    f = FakeITFlow()
+    async with api(f) as c:
+        with pytest.raises(RuntimeError, match="ticket_asset_id"):
+            await c.post(
+                "/api/v1/tickets/create.php",
+                json={"ticket_subject": "Asset", "ticket_asset_id": 3},
+            )
+        with pytest.raises(RuntimeError, match="document_folder_id"):
+            await c.post(
+                "/api/v1/documents/create.php",
+                json={"document_name": "Folder", "document_content": "x", "document_folder_id": 2},
+            )
