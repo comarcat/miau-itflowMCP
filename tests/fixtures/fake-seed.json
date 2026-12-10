@@ -1,0 +1,6 @@
+{
+  "clients": [{"client_id": 42, "client_name": "Fixture Client", "client_abbreviation": "FX"}],
+  "projects": [{"project_id": 101, "project_name": "Fixture Project", "project_client_id": 0}],
+  "tickets": [{"ticket_id": 201, "ticket_subject": "Fixture work item", "ticket_client_id": 0, "ticket_project_id": 101}],
+  "tasks": [{"task_id": 301, "task_name": "Fixture task", "task_ticket_id": 201, "ticket_client_id": 0}]
+}

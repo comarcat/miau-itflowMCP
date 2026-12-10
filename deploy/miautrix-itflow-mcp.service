@@ -1,0 +1,29 @@
+[Unit]
+Description=Miautrix ITFlow MCP
+After=network.target
+
+[Service]
+Type=simple
+User=miautrix-itflow-mcp
+Group=miautrix-itflow-mcp
+EnvironmentFile=/etc/miautrix-itflow-mcp/server.env
+WorkingDirectory=/opt/miautrix-itflow-mcp/current
+ExecStart=/opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/miautrix-itflow-mcp
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=64
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target
