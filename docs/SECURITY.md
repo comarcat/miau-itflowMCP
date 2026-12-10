@@ -26,9 +26,10 @@ La key de ITFlow (con permisos del owner), los datos de clientes, la integridad 
 | S-07 | Correo o SMS a un cliente | Notas `Internal`, sin `ticket_notify`, estados en allowlist y bloqueo si hay contacto |
 | S-08 | Inyección de instrucciones en tickets | Permisos fuera del modelo y contenido marcado como no confiable |
 | S-09 | HTML malicioso guardado en ITFlow | Escape de todo texto enviado |
-| S-10 | DNS rebinding o petición desde un navegador | Loopback y validación de `Host` y `Origin` |
+| S-10 | DNS rebinding o petición desde un navegador | Loopback por defecto; fuera de loopback solo una dirección privada concreta con TLS, y validación de `Host` (explícito, sin comodines en el host) y `Origin` |
 | S-11 | Un MCP comprometido ataca ITFlow en el mismo LXC | Usuario de sistema propio sin acceso a `config.php`, `uploads` ni MariaDB; aislamiento de systemd |
 | S-12 | Uso accidental en producción | `MCP_READ_ONLY=true` por defecto |
+| S-13 | Lectura del token Bearer en la LAN | Fuera de loopback el MCP no arranca sin TLS (`MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`); `0.0.0.0`, `::` y direcciones públicas se rechazan; la clave TLS exige permisos 0600 |
 
 ## Auditoría
 
