@@ -248,7 +248,10 @@ class ITFlowApi(Protocol):
         """GET one page. Returns ``[]`` when ITFlow answers "no results".
 
         Raises:
-            AppError: ``upstream_unavailable`` (retryable) or ``upstream_rejected``.
+            AppError: ``upstream_unavailable`` (retryable: connection failure, 3xx, 5xx,
+                unreadable response), ``rate_limited`` (retryable), ``upstream_rejected``
+                (400/405), ``upstream_denied`` (401/403) or ``unsupported`` (404, the
+                endpoint does not exist in that ITFlow). Each call has an overall deadline.
         """
         ...
 
@@ -268,8 +271,11 @@ class ITFlowApi(Protocol):
         """POST once. Never retried.
 
         Raises:
-            UpstreamRejected: ITFlow certainly did not write.
-            UpstreamUncertain: ITFlow may have written.
+            UpstreamRejected: ITFlow certainly did not write. Code ``upstream_rejected``
+                (400, 405, explicit ``success: "False"``), ``upstream_denied`` (401, 403),
+                ``unsupported`` (404) or ``rate_limited`` (429, retryable); a connection
+                failure is retryable.
+            UpstreamUncertain: ITFlow may have written (any other outcome).
         """
         ...
 

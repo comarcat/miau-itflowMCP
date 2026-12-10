@@ -22,6 +22,7 @@ class ErrorCode(StrEnum):
     OPERATION_IN_PROGRESS = "operation_in_progress"
     OUTCOME_UNKNOWN = "outcome_unknown"
     UPSTREAM_REJECTED = "upstream_rejected"
+    UPSTREAM_DENIED = "upstream_denied"
     UPSTREAM_UNAVAILABLE = "upstream_unavailable"
     RATE_LIMITED = "rate_limited"
     UNSUPPORTED = "unsupported"
@@ -53,9 +54,12 @@ class AppError(Exception):
 class UpstreamRejected(AppError):
     """ITFlow did **not** write anything. This is known for certain.
 
-    Typical sources: connection failure before the request was sent (retryable),
-    HTTP 429 (retryable, ``rate_limited``), HTTP 400/401/403/404/405 or
-    ``success: "False"`` (final).
+    Typical sources (all final unless noted): connection failure before the request was
+    sent (retryable), HTTP 429 (retryable, ``rate_limited``), HTTP 400/405 or a 2xx with
+    an explicit ``success: "False"`` (``upstream_rejected``), HTTP 401/403
+    (``upstream_denied``: ITFlow refused the API key) and HTTP 404 (``unsupported``: the
+    endpoint does not exist in that ITFlow). ``unauthenticated`` and ``forbidden`` always
+    concern the caller of the MCP, never ITFlow.
     """
 
     def __init__(
@@ -70,8 +74,9 @@ class UpstreamRejected(AppError):
 class UpstreamUncertain(AppError):
     """ITFlow may have written. The outcome is unknown and is never retryable.
 
-    Typical sources: timeout or connection cut after connecting, 3xx, 5xx, invalid
-    JSON in the response to a POST.
+    Typical sources: anything not classified as rejected: timeout or connection cut after
+    connecting, 3xx, 5xx, other 4xx, invalid JSON, or a 2xx without a recognisable
+    ``success`` in the response to a POST.
     """
 
     def __init__(self, message: str = "The outcome of the write is unknown.") -> None:

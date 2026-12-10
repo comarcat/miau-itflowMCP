@@ -38,7 +38,7 @@ Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.loc
 
 ### `errors.py`
 
-`ErrorCode` (StrEnum): `invalid_input`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `precondition_failed`, `operation_mismatch`, `operation_in_progress`, `outcome_unknown`, `upstream_rejected`, `upstream_unavailable`, `rate_limited`, `unsupported`, `internal`.
+`ErrorCode` (StrEnum): `invalid_input`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `precondition_failed`, `operation_mismatch`, `operation_in_progress`, `outcome_unknown`, `upstream_rejected`, `upstream_denied`, `upstream_unavailable`, `rate_limited`, `unsupported`, `internal`.
 
 - `AppError(code, message, retryable=False)`: base. `message` es un texto propio y seguro; nunca contiene respuesta de ITFlow, secretos ni trazas.
 - `UpstreamRejected(AppError)`: ITFlow **no** escribió. Se sabe con certeza.
@@ -137,8 +137,12 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 |---|---|
 | No se pudo conectar | Rechazado, reintentable |
 | 429 | Rechazado, reintentable, `rate_limited` |
-| 400, 401, 403, 404, 405, o `success: "False"` | Rechazado, definitivo |
-| Timeout o corte tras conectar, 3xx, 5xx, JSON inválido | **Incierto** |
+| 400, 405, o 2xx con `success: "False"` explícito | Rechazado, definitivo, `upstream_rejected` |
+| 401, 403 | Rechazado, definitivo, `upstream_denied` |
+| 404 | Rechazado, definitivo, `unsupported`: el endpoint no existe en ese ITFlow |
+| Cualquier otra cosa: timeout o corte tras conectar, 3xx, 5xx, otros 4xx, JSON inválido, 2xx sin un `success` reconocible | **Incierto** |
+
+En lecturas se usan los mismos códigos; los fallos de conexión, 3xx, 5xx y respuestas ilegibles son `upstream_unavailable`. `unauthenticated` y `forbidden` se refieren siempre a quien llama al MCP, nunca a ITFlow. Cada llamada tiene además un plazo total, no solo por fase.
 
 `MCP-REF` se añade a la descripción del proyecto y del documento, a los detalles del ticket y a las notas. Las tareas no tienen un campo para ella: se concilian por nombre exacto en el ticket y, si hay más de una coincidencia, pasan a revisión humana.
 
