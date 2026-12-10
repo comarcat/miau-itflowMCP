@@ -18,6 +18,9 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+
+
 class Database:
     """Thread-serialized SQLite store; all blocking calls run via ``to_thread``."""
 
@@ -72,13 +75,14 @@ class Database:
                 connection.execute("PRAGMA foreign_keys=ON")
                 connection.execute("PRAGMA busy_timeout=30000")
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                if version > 2:
+                migration_files = sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql"))
+                latest = max((int(path.name[:3]) for path in migration_files), default=0)
+                if version > latest:
                     raise RuntimeError("Database schema is newer than this application supports.")
-                migrations = Path(__file__).parent / "migrations"
-                for target in range(version + 1, 3):
-                    source = (
-                        migrations / f"{target:03d}_{'initial' if target == 1 else 'steps'}.sql"
-                    )
+                for source in migration_files:
+                    target = int(source.name[:3])
+                    if target <= version:
+                        continue
                     connection.execute("BEGIN IMMEDIATE")
                     try:
                         for statement in source.read_text(encoding="utf-8").split(";"):

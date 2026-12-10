@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 
+import miautrix_itflow_mcp.storage.database as database_module
 from miautrix_itflow_mcp.storage import Database
 
 
@@ -25,6 +27,14 @@ async def test_migrations_lock_permissions_and_reopen_unknown(tmp_path) -> None:
     path = tmp_path / "state.sqlite"
     db = Database(path)
     await db.start()
+    pragmas = await asyncio.to_thread(
+        lambda: (
+            db._connection.execute("PRAGMA journal_mode").fetchone()[0],
+            db._connection.execute("PRAGMA foreign_keys").fetchone()[0],
+        )
+    )
+    assert str(pragmas[0]).lower() == "wal"
+    assert pragmas[1] == 1
     scope = {"client_id": 0, "project_id": None, "ticket_id": None}
     acquired, _, _ = await db.reserve(
         "fake-reader", "op-crash-001", "create_project", "a" * 64, scope, _audit()
@@ -78,8 +88,52 @@ async def test_refuses_newer_schema_and_releases_lock_on_start_failure(tmp_path)
 
 
 @pytest.mark.anyio
+async def test_synthetic_second_migration_is_atomic_and_retryable(tmp_path, monkeypatch) -> None:
+    migration_dir = tmp_path / "migrations"
+    migration_dir.mkdir()
+    source = Path(database_module.__file__).parent / "migrations" / "001_initial.sql"
+    (migration_dir / "001_initial.sql").write_text(
+        source.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    second = migration_dir / "002_synthetic.sql"
+    second.write_text(
+        "CREATE TABLE synthetic_migration (value INTEGER NOT NULL);"
+        "INSERT INTO table_that_does_not_exist VALUES (1);",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", migration_dir)
+    path = tmp_path / "migration.sqlite"
+    failed = Database(path)
+    with pytest.raises(sqlite3.OperationalError):
+        await failed.start()
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='synthetic_migration'"
+            ).fetchone()
+            is None
+        )
+
+    second.write_text(
+        "CREATE TABLE synthetic_migration (value INTEGER NOT NULL);", encoding="utf-8"
+    )
+    recovered = Database(path)
+    await recovered.start()
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='synthetic_migration'"
+            ).fetchone()[0]
+            == "synthetic_migration"
+        )
+    await recovered.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("crash_at", ["reserved", "attempting", "written", "verified", "completed"])
-async def test_crash_points_reopen_to_safe_recoverable_state(tmp_path, crash_at) -> None:
+async def test_A15_crash_points_reopen_to_safe_recoverable_state(tmp_path, crash_at) -> None:
     path = tmp_path / f"{crash_at}.sqlite"
     db = Database(path)
     await db.start()

@@ -172,3 +172,13 @@ def test_scope_rules(scope, allowed_clients, allowed_projects, identity, created
         with pytest.raises(AppError) as caught:
             subject.authorize_scope(identity, ToolName.GET_TICKET, scope)
         assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+def test_scope_requires_global_client_allowlist_even_when_identity_allows_client() -> None:
+    subject = policy(clients=frozenset({0}))
+    identity = Identity("fake", Role.ORCHESTRATOR, frozenset({0, 10}))
+    scope = Scope(10)
+    assert not subject.allows(identity, scope)
+    with pytest.raises(AppError) as caught:
+        subject.authorize_scope(identity, ToolName.GET_TICKET, scope)
+    assert caught.value.code is ErrorCode.NOT_FOUND

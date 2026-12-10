@@ -4,6 +4,7 @@ CREATE TABLE operations (
  payload_hash TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT, error_code TEXT,
  error_message TEXT, retryable INTEGER NOT NULL DEFAULT 0, entity_type TEXT,
  entity_id INTEGER, verification TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+ client_id INTEGER NOT NULL, project_id INTEGER, ticket_id INTEGER,
  PRIMARY KEY(identity, operation_id)
 );
 CREATE TABLE operation_steps (
