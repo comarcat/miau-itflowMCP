@@ -6,11 +6,14 @@ import dataclasses
 
 import pytest
 
+from miautrix_itflow_mcp.endpoints import WriteEndpoint
 from miautrix_itflow_mcp.models import Scope
 from miautrix_itflow_mcp.ports import (
+    Plan,
     ReadKind,
     ReadOutcome,
     ScopedItem,
+    Step,
     VerifiedEntity,
     WriteResult,
 )
@@ -92,3 +95,49 @@ def test_inconsistent_outcomes_raise(kwargs: dict[str, object]) -> None:
 def test_entity_type_is_required() -> None:
     with pytest.raises(ValueError, match="entity_type"):
         ReadOutcome.unscoped("", {})
+
+
+async def _verify(result: WriteResult) -> VerifiedEntity:
+    return VerifiedEntity(entity_id=1, data={})
+
+
+async def _reconcile() -> VerifiedEntity | None:
+    return None
+
+
+def _step(name: str) -> Step:
+    endpoint = next(iter(WriteEndpoint))
+    return Step(name, endpoint, {}, _verify, _reconcile)
+
+
+def test_plan_with_steps() -> None:
+    plan = Plan("x", _scope(), [_step("a"), _step("b")])
+    assert plan.already_satisfied is None
+    assert plan.precheck is None
+
+
+def test_plan_already_satisfied_has_no_steps() -> None:
+    plan = Plan("x", _scope(), [], already_satisfied=VerifiedEntity(1, {}))
+    assert not plan.steps
+
+
+def test_plan_keeps_precheck() -> None:
+    async def precheck() -> None:
+        return None
+
+    assert Plan("x", _scope(), [_step("a")], precheck=precheck).precheck is precheck
+
+
+def test_plan_without_steps_needs_already_satisfied() -> None:
+    with pytest.raises(ValueError, match="already_satisfied"):
+        Plan("x", _scope(), [])
+
+
+def test_plan_with_steps_cannot_be_already_satisfied() -> None:
+    with pytest.raises(ValueError, match="already_satisfied"):
+        Plan("x", _scope(), [_step("a")], already_satisfied=VerifiedEntity(1, {}))
+
+
+def test_plan_step_names_are_unique() -> None:
+    with pytest.raises(ValueError, match="unique"):
+        Plan("x", _scope(), [_step("a"), _step("a")])
