@@ -1,0 +1,80 @@
+"""Tool catalogue, role table and result invariants."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from miautrix_itflow_mcp.errors import AppError, ErrorCode, UpstreamUncertain
+from miautrix_itflow_mcp.models import (
+    MUTATION_MIN_ROLE,
+    MUTATIONS,
+    READ_TOOLS,
+    ROLE_TOOLS,
+    ErrorInfo,
+    Role,
+    ToolName,
+    ToolResult,
+    Verification,
+    role_allows,
+)
+
+EXECUTOR_TOOLS = {
+    ToolName.ADD_INTERNAL_NOTE,
+    ToolName.LOG_WORK,
+    ToolName.REPORT_BLOCKER,
+    ToolName.REQUEST_APPROVAL,
+    ToolName.COMPLETE_TASK,
+}
+
+
+def test_there_are_exactly_26_tools() -> None:
+    assert len(ToolName) == 26
+    assert len({t.value for t in ToolName}) == 26
+
+
+def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
+    assert set(MUTATION_MIN_ROLE) == MUTATIONS
+    assert MUTATIONS.isdisjoint(READ_TOOLS)
+    assert set(ToolName) == MUTATIONS | READ_TOOLS
+    assert not any(t in MUTATION_MIN_ROLE for t in READ_TOOLS)
+    assert ToolName.PREPARE_PROJECT_CLOSURE in READ_TOOLS
+    assert len(MUTATIONS) == 15
+
+
+def test_role_table_matches_architecture_section_6() -> None:
+    assert ROLE_TOOLS[Role.READER] == READ_TOOLS
+    assert ROLE_TOOLS[Role.EXECUTOR] == READ_TOOLS | EXECUTOR_TOOLS
+    assert ROLE_TOOLS[Role.ORCHESTRATOR] == set(ToolName)
+    assert ROLE_TOOLS[Role.OWNER] == set(ToolName)
+    assert not role_allows(Role.READER, ToolName.LOG_WORK)
+    assert not role_allows(Role.EXECUTOR, ToolName.CREATE_PROJECT)
+    assert role_allows(Role.ORCHESTRATOR, ToolName.RESOLVE_WORK_PACKAGE)
+
+
+def test_every_create_update_tool_needs_orchestrator() -> None:
+    for tool in ToolName:
+        if tool.startswith(("create_", "update_")):
+            assert MUTATION_MIN_ROLE[tool] is Role.ORCHESTRATOR
+
+
+def test_tool_result_ok_and_error_are_exclusive() -> None:
+    info = ErrorInfo(code=ErrorCode.NOT_FOUND, message="x")
+    with pytest.raises(ValidationError):
+        ToolResult(ok=True, error=info)
+    with pytest.raises(ValidationError):
+        ToolResult(ok=False)
+    assert ToolResult(ok=True).verification is Verification.NOT_APPLICABLE
+
+
+def test_failure_from_app_error() -> None:
+    result = ToolResult.failure(AppError(ErrorCode.FORBIDDEN, "nope"), "op-12345678")
+    assert not result.ok and result.error is not None
+    assert result.error.code is ErrorCode.FORBIDDEN
+    assert result.operation_id == "op-12345678"
+
+
+def test_uncertain_errors_are_never_retryable() -> None:
+    error = UpstreamUncertain()
+    assert error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert error.retryable is False

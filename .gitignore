@@ -1,2 +1,13 @@
 # Credenciales locales: nunca subir a git
 vault/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+*.sqlite3
+*.sqlite3-*
+.env

@@ -1,0 +1,197 @@
+"""Core value types: roles, tools, identity, scope and the tool result (frozen contract)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
+
+from .errors import AppError, ErrorCode
+
+
+class Role(StrEnum):
+    """Role of an MCP identity, from least to most privileged."""
+
+    READER = "reader"
+    EXECUTOR = "executor"
+    ORCHESTRATOR = "orchestrator"
+    OWNER = "owner"
+
+
+ROLE_RANK: Mapping[Role, int] = MappingProxyType(
+    {Role.READER: 0, Role.EXECUTOR: 1, Role.ORCHESTRATOR: 2, Role.OWNER: 3}
+)
+"""Privilege order. ``owner`` cannot approve gates either: nobody can, through the MCP."""
+
+
+class ToolName(StrEnum):
+    """The 26 MCP tools. Values are the public tool names."""
+
+    ITFLOW_HEALTH = "itflow_health"
+    LIST_CLIENTS = "list_clients"
+    LIST_PROJECTS = "list_projects"
+    GET_PROJECT = "get_project"
+    LIST_PROJECT_TICKETS = "list_project_tickets"
+    GET_PROJECT_STATUS = "get_project_status"
+    CREATE_PROJECT = "create_project"
+    UPDATE_PROJECT = "update_project"
+    APPLY_PROJECT_TEMPLATE = "apply_project_template"
+    GET_TICKET = "get_ticket"
+    CREATE_WORK_PACKAGE = "create_work_package"
+    UPDATE_WORK_PACKAGE = "update_work_package"
+    RESOLVE_WORK_PACKAGE = "resolve_work_package"
+    LIST_TASKS = "list_tasks"
+    GET_APPROVAL_STATUS = "get_approval_status"
+    CREATE_TASK = "create_task"
+    UPDATE_TASK = "update_task"
+    COMPLETE_TASK = "complete_task"
+    ADD_INTERNAL_NOTE = "add_internal_note"
+    LOG_WORK = "log_work"
+    REPORT_BLOCKER = "report_blocker"
+    REQUEST_APPROVAL = "request_approval"
+    LIST_DOCUMENTS = "list_documents"
+    CREATE_DOCUMENT = "create_document"
+    UPDATE_DOCUMENT = "update_document"
+    PREPARE_PROJECT_CLOSURE = "prepare_project_closure"
+
+
+# Minimum role for each mutating tool (ARCHITECTURE.md section 6). This is the single
+# source of truth: the policy reads it and must not retype it. Tools absent from this
+# mapping are reads (``prepare_project_closure`` included) and every role may call them.
+MUTATION_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
+    {
+        ToolName.ADD_INTERNAL_NOTE: Role.EXECUTOR,
+        ToolName.LOG_WORK: Role.EXECUTOR,
+        ToolName.REPORT_BLOCKER: Role.EXECUTOR,
+        ToolName.REQUEST_APPROVAL: Role.EXECUTOR,
+        ToolName.COMPLETE_TASK: Role.EXECUTOR,
+        ToolName.CREATE_PROJECT: Role.ORCHESTRATOR,
+        ToolName.UPDATE_PROJECT: Role.ORCHESTRATOR,
+        ToolName.APPLY_PROJECT_TEMPLATE: Role.ORCHESTRATOR,
+        ToolName.CREATE_WORK_PACKAGE: Role.ORCHESTRATOR,
+        ToolName.UPDATE_WORK_PACKAGE: Role.ORCHESTRATOR,
+        ToolName.RESOLVE_WORK_PACKAGE: Role.ORCHESTRATOR,
+        ToolName.CREATE_TASK: Role.ORCHESTRATOR,
+        ToolName.UPDATE_TASK: Role.ORCHESTRATOR,
+        ToolName.CREATE_DOCUMENT: Role.ORCHESTRATOR,
+        ToolName.UPDATE_DOCUMENT: Role.ORCHESTRATOR,
+    }
+)
+
+MUTATIONS: frozenset[ToolName] = frozenset(MUTATION_MIN_ROLE)
+"""Tools that write to ITFlow. All of them are blocked while ``MCP_READ_ONLY`` is true."""
+
+READ_TOOLS: frozenset[ToolName] = frozenset(ToolName) - MUTATIONS
+"""Tools that never write."""
+
+
+def _tools_for(role: Role) -> frozenset[ToolName]:
+    return READ_TOOLS | frozenset(
+        tool for tool, minimum in MUTATION_MIN_ROLE.items() if ROLE_RANK[role] >= ROLE_RANK[minimum]
+    )
+
+
+ROLE_TOOLS: Mapping[Role, frozenset[ToolName]] = MappingProxyType(
+    {role: _tools_for(role) for role in Role}
+)
+"""Tools each role may call (by role alone; scope and allowlists are checked separately)."""
+
+
+def role_allows(role: Role, tool: ToolName) -> bool:
+    """Return True if ``role`` may call ``tool``, ignoring scope and read-only mode."""
+    return tool in ROLE_TOOLS[role]
+
+
+@dataclass(frozen=True, slots=True)
+class Identity:
+    """An authenticated MCP client. Immutable. Never carries a token or its hash.
+
+    Attributes:
+        name: Unique identity name.
+        role: Role of the identity.
+        client_ids: Explicit set of ITFlow client IDs it may touch. ``0`` is internal.
+        project_ids: Allowed project IDs, or None for no extra restriction.
+        ticket_ids: Allowed ticket IDs, or None for no extra restriction.
+    """
+
+    name: str
+    role: Role
+    client_ids: frozenset[int]
+    project_ids: frozenset[int] | None = None
+    ticket_ids: frozenset[int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Scope:
+    """Scope of an ITFlow entity, **read from ITFlow**, never taken from agent arguments.
+
+    Attributes:
+        client_id: Owning client; ``0`` is internal.
+        project_id: Project the entity belongs to, or None if it has none.
+        ticket_id: Ticket the entity is, or belongs to, or None (e.g. a project, a document).
+    """
+
+    client_id: int
+    project_id: int | None = None
+    ticket_id: int | None = None
+
+
+class Verification(StrEnum):
+    """Whether the result of a write was confirmed by re-reading ITFlow."""
+
+    VERIFIED = "verified"
+    PENDING = "pending"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class ErrorInfo(BaseModel):
+    """Error part of a ``ToolResult``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: ErrorCode
+    message: str
+    retryable: bool = False
+
+    @classmethod
+    def from_error(cls, error: AppError) -> ErrorInfo:
+        """Build the public error info from an ``AppError``."""
+        return cls(code=error.code, message=error.message, retryable=error.retryable)
+
+
+OperationId = Annotated[
+    str,
+    StringConstraints(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"),
+]
+"""Idempotency key chosen by the agent: 8 to 128 characters."""
+
+
+class ToolResult(BaseModel):
+    """Response of every tool. ``ok`` and ``error`` are mutually exclusive."""
+
+    model_config = ConfigDict(frozen=True)
+
+    ok: bool
+    operation_id: str | None = None
+    entity_type: str | None = None
+    entity_id: int | None = None
+    data: dict[str, Any] | None = None
+    verification: Verification = Verification.NOT_APPLICABLE
+    error: ErrorInfo | None = None
+
+    @model_validator(mode="after")
+    def _ok_xor_error(self) -> ToolResult:
+        if self.ok and self.error is not None:
+            raise ValueError("a successful result cannot carry an error")
+        if not self.ok and self.error is None:
+            raise ValueError("a failed result must carry an error")
+        return self
+
+    @classmethod
+    def failure(cls, error: AppError, operation_id: str | None = None) -> ToolResult:
+        """Build a failed result from an ``AppError``."""
+        return cls(ok=False, operation_id=operation_id, error=ErrorInfo.from_error(error))

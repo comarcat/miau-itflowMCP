@@ -1,0 +1,39 @@
+"""Closed list of ITFlow API endpoints the MCP may call (frozen contract).
+
+Values are paths relative to ``{ITFLOW_BASE_URL}/api/v1/``. There is deliberately
+no member for ``task_approvals/approve.php``, deletion, archiving, closing,
+billing, credentials or ``ticket_replies/update.php``: no code path can reach them.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class ReadEndpoint(StrEnum):
+    """Endpoints called with GET."""
+
+    CLIENTS = "clients/read.php"
+    PROJECTS = "projects/read.php"
+    TICKETS = "tickets/read.php"
+    TASKS = "tasks/read.php"
+    TICKET_REPLIES = "ticket_replies/read.php"
+    DOCUMENTS = "documents/read.php"
+
+
+class WriteEndpoint(StrEnum):
+    """Endpoints called with POST and a JSON body. A POST is never retried."""
+
+    PROJECTS_CREATE = "projects/create.php"
+    PROJECTS_UPDATE = "projects/update.php"
+    PROJECTS_APPLY_TEMPLATE = "projects/apply_template.php"
+    TICKETS_CREATE = "tickets/create.php"
+    TICKETS_UPDATE = "tickets/update.php"
+    TICKETS_RESOLVE = "tickets/resolve.php"
+    TASKS_CREATE = "tasks/create.php"
+    TASKS_UPDATE = "tasks/update.php"
+    TASKS_COMPLETE = "tasks/complete.php"
+    TICKET_REPLIES_CREATE = "ticket_replies/create.php"
+    TASK_APPROVALS_CREATE = "task_approvals/create.php"
+    DOCUMENTS_CREATE = "documents/create.php"
+    DOCUMENTS_UPDATE = "documents/update.php"

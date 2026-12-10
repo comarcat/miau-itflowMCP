@@ -1,0 +1,513 @@
+"""Configuration loading and validation (frozen contract).
+
+``load_settings`` reads the environment variables of ARCHITECTURE.md section 7 from a
+mapping (default ``os.environ``) and the TOML identities file, and returns immutable
+objects. Every problem found is reported at once in a single ``ConfigError``. Messages
+name variables and rules, never values, so a secret cannot leak through an error.
+Secrets and token hashes are excluded from ``repr``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import os
+import re
+import tomllib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from .models import Identity, Role
+
+DEFAULT_TIMEOUT_SECONDS = 20.0
+DEFAULT_BIND = "127.0.0.1"
+DEFAULT_PORT = 8765
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+FORBIDDEN_STATUS_IDS = frozenset({4, 5})
+"""ITFlow ticket status IDs 4 (Resolved) and 5 (Closed): they can notify clients by SMS."""
+KNOWN_STATUS_KEYS = frozenset({"blocked"})
+"""Semantic status names accepted in ``ITFLOW_STATUS_MAP``."""
+
+KNOWN_VARIABLES = frozenset(
+    {
+        "ITFLOW_BASE_URL",
+        "ITFLOW_API_KEY_FILE",
+        "ITFLOW_API_KEY",
+        "ITFLOW_CA_FILE",
+        "ITFLOW_TIMEOUT_SECONDS",
+        "ITFLOW_APPROVER_USER_ID",
+        "ITFLOW_STATUS_MAP",
+        "MCP_IDENTITIES_FILE",
+        "MCP_STDIO_IDENTITY",
+        "MCP_ALLOWED_CLIENT_IDS",
+        "MCP_ALLOWED_PROJECT_IDS",
+        "MCP_READ_ONLY",
+        "MCP_DB_PATH",
+        "MCP_TRANSPORT",
+        "MCP_BIND",
+        "MCP_PORT",
+        "MCP_ALLOWED_HOSTS",
+        "MCP_ALLOWED_ORIGINS",
+    }
+)
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_KEY_RE = re.compile(r"^[\x21-\x7e]+$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-\[\]:*]+$")
+_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:*]+$")
+_STATUS_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_IDENTITY_KEYS = frozenset(
+    {"name", "role", "token_sha256", "client_ids", "project_ids", "ticket_ids"}
+)
+
+
+class ConfigError(Exception):
+    """Invalid configuration. ``problems`` lists every problem; no secret value is in them."""
+
+    def __init__(self, problems: list[str] | tuple[str, ...]) -> None:
+        self.problems: tuple[str, ...] = tuple(problems)
+        lines = "\n".join(f"- {p}" for p in self.problems)
+        super().__init__(f"Invalid configuration ({len(self.problems)} problem(s)):\n{lines}")
+
+
+class Secret:
+    """Holds a secret string. ``repr`` and ``str`` are masked; use ``reveal()``."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        """Return the secret value. Call it only where it is actually sent."""
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret('***')"
+
+    __str__ = __repr__
+
+    def __bool__(self) -> bool:
+        return bool(self._value)
+
+    def __reduce__(self) -> Any:
+        raise TypeError("Secret cannot be pickled")
+
+
+def hash_token(token: str) -> str:
+    """Return the lowercase hexadecimal SHA-256 of a bearer token (what the file stores)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class TokenCredential:
+    """Authentication record: binds an identity name to the hash of its bearer token.
+
+    Kept apart from ``Identity`` so identities can travel through the code without the
+    hash. ``token_sha256`` is lowercase hex and excluded from ``repr``. Compare presented
+    tokens with ``hmac.compare_digest(hash_token(token), credential.token_sha256)``.
+    """
+
+    identity_name: str
+    token_sha256: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Validated, immutable server settings."""
+
+    itflow_base_url: str
+    """Without trailing slash; ``https`` or ``http`` on loopback only."""
+    itflow_api_key: Secret
+    itflow_ca_file: Path | None
+    itflow_timeout_seconds: float
+    itflow_approver_user_id: int | None
+    itflow_status_map: Mapping[str, int]
+    """Semantic status name to ITFlow status ID; never contains 4 or 5. May be empty."""
+    identities_file: Path
+    stdio_identity: str | None
+    allowed_client_ids: frozenset[int]
+    """Global allowlist; ``0`` is internal. Never empty."""
+    allowed_project_ids: frozenset[int] | None
+    """Global allowlist, or None for no extra restriction."""
+    read_only: bool
+    db_path: Path
+    transport: Literal["stdio", "http"]
+    bind: str
+    """Loopback address."""
+    port: int
+    allowed_hosts: tuple[str, ...]
+    allowed_origins: tuple[str, ...]
+    identities: tuple[Identity, ...]
+    """Never empty; names are unique."""
+    credentials: tuple[TokenCredential, ...] = field(repr=False)
+    """One per identity, in the same order; hashes are unique."""
+
+    def identity_named(self, name: str) -> Identity | None:
+        """Return the identity called ``name``, if any."""
+        return next((i for i in self.identities if i.name == name), None)
+
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+class _Problems:
+    def __init__(self) -> None:
+        self.items: list[str] = []
+
+    def add(self, text: str) -> None:
+        self.items.append(text)
+
+
+def _id_list(raw: str, *, minimum: int) -> list[int] | None:
+    values: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part.isascii() or not part.isdecimal() or int(part) < minimum:
+            return None
+        values.append(int(part))
+    return values
+
+
+def _parse_bool(raw: str) -> bool | None:
+    value = raw.strip().lower()
+    if value in {"true", "1", "yes"}:
+        return True
+    if value in {"false", "0", "no"}:
+        return False
+    return None
+
+
+def _csv(raw: str) -> list[str]:
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def _load_identities(
+    path: Path, problems: _Problems
+) -> tuple[tuple[Identity, ...], tuple[TokenCredential, ...]]:
+    try:
+        document = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        problems.add("MCP_IDENTITIES_FILE: the file cannot be read.")
+        return (), ()
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        problems.add("MCP_IDENTITIES_FILE: the file is not valid UTF-8 TOML.")
+        return (), ()
+
+    for key in document:
+        if key != "identity":
+            problems.add("Identities file: only [[identity]] tables are allowed.")
+            break
+    entries = document.get("identity")
+    if not isinstance(entries, list) or not entries:
+        problems.add("Identities file: at least one [[identity]] table is required.")
+        return (), ()
+
+    identities: list[Identity] = []
+    credentials: list[TokenCredential] = []
+    names: set[str] = set()
+    hashes: set[str] = set()
+    for index, entry in enumerate(entries, start=1):
+        label = f"Identity #{index}"
+        if not isinstance(entry, dict):
+            problems.add(f"{label}: must be a table.")
+            continue
+        if set(entry) - _IDENTITY_KEYS:
+            problems.add(f"{label}: contains unknown keys.")
+        ok = True
+
+        name = entry.get("name")
+        if not isinstance(name, str) or not _NAME_RE.match(name):
+            problems.add(f"{label}: 'name' is missing or invalid (letters, digits, . _ -).")
+            ok = False
+        elif name in names:
+            problems.add(f"{label}: duplicate identity name.")
+            ok = False
+        else:
+            names.add(name)
+
+        role: Role | None = None
+        try:
+            role = Role(str(entry.get("role")))
+        except ValueError:
+            problems.add(f"{label}: 'role' is missing or unknown.")
+            ok = False
+
+        token_hash = entry.get("token_sha256")
+        if not isinstance(token_hash, str) or not _SHA256_RE.match(token_hash):
+            problems.add(f"{label}: 'token_sha256' must be 64 hexadecimal characters.")
+            ok = False
+        elif token_hash.lower() in hashes:
+            problems.add(f"{label}: duplicate token hash.")
+            ok = False
+        else:
+            hashes.add(token_hash.lower())
+
+        sets: dict[str, frozenset[int] | None] = {}
+        for key, minimum, required in (
+            ("client_ids", 0, True),
+            ("project_ids", 1, False),
+            ("ticket_ids", 1, False),
+        ):
+            raw = entry.get(key)
+            if raw is None:
+                if required:
+                    problems.add(f"{label}: 'client_ids' is required.")
+                    ok = False
+                sets[key] = None
+            elif (
+                not isinstance(raw, list)
+                or any(not isinstance(v, int) or isinstance(v, bool) or v < minimum for v in raw)
+                or (required and not raw)
+            ):
+                problems.add(f"{label}: '{key}' must be a list of integers >= {minimum}.")
+                ok = False
+                sets[key] = None
+            else:
+                sets[key] = frozenset(raw)
+
+        if role is Role.EXECUTOR and not (sets.get("ticket_ids") or sets.get("project_ids")):
+            problems.add(f"{label}: an executor needs non-empty 'ticket_ids' or 'project_ids'.")
+            ok = False
+
+        if ok and role is not None and isinstance(name, str) and isinstance(token_hash, str):
+            client_ids = sets["client_ids"]
+            assert client_ids is not None  # noqa: S101  # checked above
+            identities.append(
+                Identity(
+                    name=name,
+                    role=role,
+                    client_ids=client_ids,
+                    project_ids=sets["project_ids"],
+                    ticket_ids=sets["ticket_ids"],
+                )
+            )
+            credentials.append(TokenCredential(name, token_hash.lower()))
+    return tuple(identities), tuple(credentials)
+
+
+def _read_key_file(path: Path, problems: _Problems) -> str | None:
+    try:
+        if os.name == "posix" and path.stat().st_mode & 0o077:
+            problems.add("ITFLOW_API_KEY_FILE: permissions must be 0600 or stricter.")
+            return None
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        problems.add("ITFLOW_API_KEY_FILE: the file cannot be read.")
+        return None
+
+
+def load_settings(env: Mapping[str, str] | None = None) -> Settings:
+    """Load and validate the settings.
+
+    Args:
+        env: Variables to read; defaults to ``os.environ``. Unknown ``ITFLOW_*`` and
+            ``MCP_*`` variables are errors (typos must not go unnoticed). Empty values
+            count as unset.
+
+    Returns:
+        Immutable ``Settings``, including the identities and their token credentials.
+
+    Raises:
+        ConfigError: with every problem found. Values are never echoed.
+    """
+    source = os.environ if env is None else env
+    problems = _Problems()
+    values = {k: v for k, v in source.items() if v is not None and v.strip() != ""}
+
+    for name in sorted(values):
+        if name.startswith(("ITFLOW_", "MCP_")) and name not in KNOWN_VARIABLES:
+            problems.add(f"{name}: unknown variable.")
+
+    def get(name: str) -> str | None:
+        raw = values.get(name)
+        return None if raw is None else raw.strip()
+
+    def parse[T](name: str, convert: Callable[[str], T | None], rule: str, default: T) -> T:
+        raw = get(name)
+        if raw is None:
+            return default
+        result = convert(raw)
+        if result is None:
+            problems.add(f"{name}: {rule}.")
+            return default
+        return result
+
+    def required(name: str) -> str | None:
+        raw = get(name)
+        if raw is None:
+            problems.add(f"{name}: required.")
+        return raw
+
+    # --- ITFlow connection -------------------------------------------------------
+    base_url = ""
+    raw_url = required("ITFLOW_BASE_URL")
+    if raw_url is not None:
+        parts = urlsplit(raw_url)
+        try:
+            host = parts.hostname
+            _ = parts.port
+        except ValueError:
+            host = None
+        if parts.scheme not in {"https", "http"} or not host:
+            problems.add("ITFLOW_BASE_URL: must be an http(s) URL with a host.")
+        elif parts.username or parts.password or parts.query or parts.fragment:
+            problems.add("ITFLOW_BASE_URL: must not contain credentials, query or fragment.")
+        elif parts.scheme == "http" and not _is_loopback(host):
+            problems.add("ITFLOW_BASE_URL: http is only allowed for loopback hosts; use https.")
+        else:
+            base_url = raw_url.rstrip("/")
+
+    key_value: str | None = None
+    if get("ITFLOW_API_KEY") and get("ITFLOW_API_KEY_FILE"):
+        problems.add("ITFLOW_API_KEY and ITFLOW_API_KEY_FILE: define only one of them.")
+    elif get("ITFLOW_API_KEY_FILE"):
+        key_value = _read_key_file(Path(values["ITFLOW_API_KEY_FILE"].strip()), problems)
+    elif get("ITFLOW_API_KEY"):
+        key_value = get("ITFLOW_API_KEY")
+    else:
+        problems.add("ITFLOW_API_KEY_FILE or ITFLOW_API_KEY: one of them is required.")
+    if key_value is not None and not _KEY_RE.match(key_value):
+        problems.add("The ITFlow API key is empty or contains whitespace or non-ASCII characters.")
+        key_value = None
+
+    ca_file: Path | None = None
+    if (raw_ca := get("ITFLOW_CA_FILE")) is not None:
+        ca_file = Path(raw_ca)
+        if not ca_file.is_file():
+            problems.add("ITFLOW_CA_FILE: the file does not exist.")
+
+    def _timeout(raw: str) -> float | None:
+        try:
+            value = float(raw)
+        except ValueError:
+            return None
+        return value if 0 < value <= 300 else None
+
+    timeout = parse(
+        "ITFLOW_TIMEOUT_SECONDS", _timeout, "must be a number above 0 and at most 300",
+        DEFAULT_TIMEOUT_SECONDS,
+    )  # fmt: skip
+
+    def _positive_int(raw: str) -> int | None:
+        return int(raw) if raw.isascii() and raw.isdecimal() and int(raw) >= 1 else None
+
+    approver = parse("ITFLOW_APPROVER_USER_ID", _positive_int, "must be an integer >= 1", None)
+
+    status_map: dict[str, int] = {}
+    if (raw_map := get("ITFLOW_STATUS_MAP")) is not None:
+        for item in _csv(raw_map):
+            key, sep, raw_id = item.partition("=")
+            key, raw_id = key.strip(), raw_id.strip()
+            status_id = _positive_int(raw_id) if sep else None
+            if not _STATUS_KEY_RE.match(key) or status_id is None:
+                problems.add("ITFLOW_STATUS_MAP: entries must look like name=ID with ID >= 1.")
+            elif key not in KNOWN_STATUS_KEYS:
+                problems.add("ITFLOW_STATUS_MAP: unknown status name.")
+            elif status_id in FORBIDDEN_STATUS_IDS:
+                problems.add("ITFLOW_STATUS_MAP: status IDs 4 and 5 are not allowed.")
+            elif key in status_map:
+                problems.add("ITFLOW_STATUS_MAP: duplicate status name.")
+            else:
+                status_map[key] = status_id
+
+    # --- MCP server ---------------------------------------------------------------
+    transport: Literal["stdio", "http"] = "stdio"
+    if (raw_transport := get("MCP_TRANSPORT")) is not None:
+        if raw_transport.lower() in {"stdio", "http"}:
+            transport = "http" if raw_transport.lower() == "http" else "stdio"
+        else:
+            problems.add("MCP_TRANSPORT: must be 'stdio' or 'http'.")
+
+    read_only = parse("MCP_READ_ONLY", _parse_bool, "must be true or false", True)
+
+    client_ids: frozenset[int] = frozenset()
+    if (raw_clients := required("MCP_ALLOWED_CLIENT_IDS")) is not None:
+        parsed = _id_list(raw_clients, minimum=0)
+        if parsed is None:
+            problems.add("MCP_ALLOWED_CLIENT_IDS: must be a comma-separated list of integers >= 0.")
+        else:
+            client_ids = frozenset(parsed)
+
+    project_ids: frozenset[int] | None = None
+    if (raw_projects := get("MCP_ALLOWED_PROJECT_IDS")) is not None:
+        parsed_projects = _id_list(raw_projects, minimum=1)
+        if parsed_projects is None:
+            problems.add(
+                "MCP_ALLOWED_PROJECT_IDS: must be a comma-separated list of integers >= 1."
+            )
+        else:
+            project_ids = frozenset(parsed_projects)
+
+    db_raw = required("MCP_DB_PATH")
+    db_path = Path(db_raw) if db_raw is not None else Path()
+    if db_raw is not None and not db_path.resolve().parent.is_dir():
+        problems.add("MCP_DB_PATH: the parent directory does not exist.")
+
+    bind = get("MCP_BIND") or DEFAULT_BIND
+    if not _is_loopback(bind):
+        problems.add("MCP_BIND: must be a loopback address (127.0.0.1, ::1 or localhost).")
+        bind = DEFAULT_BIND
+
+    def _port(raw: str) -> int | None:
+        return int(raw) if raw.isascii() and raw.isdecimal() and 1 <= int(raw) <= 65535 else None
+
+    port = parse("MCP_PORT", _port, "must be an integer from 1 to 65535", DEFAULT_PORT)
+
+    hosts = tuple(_csv(get("MCP_ALLOWED_HOSTS") or "")) or DEFAULT_ALLOWED_HOSTS
+    if any(not _HOST_RE.match(h) for h in hosts):
+        problems.add("MCP_ALLOWED_HOSTS: entries must be host or host:port patterns.")
+    origins = tuple(_csv(get("MCP_ALLOWED_ORIGINS") or ""))
+    if any(not _ORIGIN_RE.match(o) for o in origins):
+        problems.add("MCP_ALLOWED_ORIGINS: entries must look like https://host[:port].")
+
+    # --- Identities ---------------------------------------------------------------
+    identities: tuple[Identity, ...] = ()
+    credentials: tuple[TokenCredential, ...] = ()
+    identities_raw = required("MCP_IDENTITIES_FILE")
+    identities_file = Path(identities_raw) if identities_raw is not None else Path()
+    if identities_raw is not None:
+        identities, credentials = _load_identities(identities_file, problems)
+
+    stdio_identity = get("MCP_STDIO_IDENTITY")
+    if transport == "stdio":
+        if stdio_identity is None:
+            problems.add("MCP_STDIO_IDENTITY: required when MCP_TRANSPORT is stdio.")
+        elif identities and stdio_identity not in {i.name for i in identities}:
+            problems.add("MCP_STDIO_IDENTITY: does not name an identity of the identities file.")
+
+    if problems.items:
+        raise ConfigError(problems.items)
+
+    return Settings(
+        itflow_base_url=base_url,
+        itflow_api_key=Secret(key_value or ""),
+        itflow_ca_file=ca_file,
+        itflow_timeout_seconds=timeout,
+        itflow_approver_user_id=approver,
+        itflow_status_map=MappingProxyType(dict(status_map)),
+        identities_file=identities_file,
+        stdio_identity=stdio_identity,
+        allowed_client_ids=client_ids,
+        allowed_project_ids=project_ids,
+        read_only=read_only,
+        db_path=db_path,
+        transport=transport,
+        bind=bind,
+        port=port,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
+        identities=identities,
+        credentials=credentials,
+    )

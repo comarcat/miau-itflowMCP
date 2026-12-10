@@ -1,0 +1,404 @@
+"""Output entities: the only fields that ever leave the MCP (frozen contract).
+
+Every model is immutable, ignores undeclared input fields (``extra="ignore"``) and is
+built from a raw ITFlow row with ``from_api``. Because only declared fields exist,
+``ticket_url_key``, ``ticket_url``, client notes, fiscal data and approval link keys can
+never be returned, even when ITFlow sends them (rules C-11, S-06).
+
+Field names are ITFlow's own column names, so the mapping stays obvious. Neutral names
+are used only for derived values: ``ticket_reference``, ``has_contact`` and
+``document_text``.
+
+Normalisation applied to every row:
+
+* MySQL integers may arrive as ``int`` or ``str``; they become ``int``.
+* Empty or zero dates (``""``, ``"0000-00-00"``) become ``None``. Dates stay strings in
+  ITFlow's own format (``YYYY-MM-DD HH:MM:SS``, server local time, no zone), so they can
+  be compared byte for byte for ``expected_updated_at``.
+* For ``*_project_id`` and ``*_assigned_to`` style columns ITFlow uses ``0`` for
+  "none"; it becomes ``None``. ``client_id`` is never normalised: ``0`` means internal.
+* HTML fields become plain text (``text.from_itflow_html``).
+
+Scope sources (what ITFlow actually returns):
+
+* ``Project`` and ``Document``: own client column; a project is its own ``project_id``.
+* ``Ticket``: ``ticket_client_id`` and ``ticket_project_id``.
+* ``Task``, ``Approval`` and ``Reply``: ITFlow returns the ticket's client
+  (``ticket_client_id``) but **not** the ticket's project (``tasks/read.php`` joins only
+  ``ticket_prefix``, ``ticket_number``, ``ticket_client_id``; approvals carry only
+  ``approval_task_id``). Their ``scope()`` therefore takes the parent ``Ticket``, which the
+  caller must read from ``tickets/read.php``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, Self
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError, model_validator
+
+from .errors import AppError, ErrorCode
+from .models import Scope
+from .text import from_itflow_html
+
+
+def _date(value: Any) -> Any:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.startswith("0000-00-00"):
+        return None
+    return text
+
+
+def _zero_to_none(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    try:
+        return None if int(value) == 0 else value
+    except (TypeError, ValueError):
+        return value  # let pydantic report the invalid value
+
+
+def _flag(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value) != 0
+    except (TypeError, ValueError):
+        return value  # let pydantic report the invalid value
+
+
+def _text(value: Any) -> Any:
+    return None if value is None else from_itflow_html(str(value))
+
+
+def _nullable_str(value: Any) -> Any:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+Date = Annotated[str | None, BeforeValidator(_date)]
+"""ITFlow date or datetime string, or None when empty or zero."""
+
+OptionalId = Annotated[int | None, BeforeValidator(_zero_to_none)]
+"""ID where ITFlow uses 0 for "none"."""
+
+Flag = Annotated[bool | None, BeforeValidator(_flag)]
+"""MySQL tinyint/int used as a boolean (``0``/``1``, int or str)."""
+
+PlainText = Annotated[str | None, BeforeValidator(_text)]
+"""Text converted from ITFlow HTML."""
+
+OptionalStr = Annotated[str | None, BeforeValidator(_nullable_str)]
+"""String where an empty value means None."""
+
+
+def _reference(prefix: Any, number: Any) -> str | None:
+    if number is None or number == "":
+        return None
+    return f"{prefix or ''}{number}"
+
+
+class _Entity(BaseModel):
+    """Base for output entities."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    @classmethod
+    def from_api(cls, row: Mapping[str, Any]) -> Self:
+        """Build the entity from one raw ITFlow row.
+
+        Raises:
+            AppError: ``internal`` with a fixed message if the row does not have the
+                expected shape. The offending values are never included.
+        """
+        try:
+            return cls.model_validate(dict(row))
+        except ValidationError:
+            raise AppError(
+                ErrorCode.INTERNAL, f"ITFlow returned an unexpected {cls.__name__} record."
+            ) from None
+
+    def to_data(self) -> dict[str, Any]:
+        """Return the JSON-compatible dictionary that is safe to hand to an agent."""
+        return self.model_dump(mode="json")
+
+
+class Client(_Entity):
+    """A client (``clients/read.php``). ``client_id`` 0 (internal) is not a row."""
+
+    client_id: int
+    client_name: str
+    client_abbreviation: OptionalStr = None
+    client_type: OptionalStr = None
+    client_lead: Flag = None
+    client_created_at: Date = None
+    client_updated_at: Date = None
+    client_archived_at: Date = None
+
+
+class ProjectStats(_Entity):
+    """Numbers ITFlow computes for one project (``stats`` in ``projects/read.php?project_id``)."""
+
+    tickets: int = 0
+    open: int = 0
+    done: int = 0
+    overdue: int = 0
+    tasks: int = 0
+    tasks_done: int = 0
+    seconds: int = 0
+    billable_seconds: int = 0
+    unbilled_seconds: int = 0
+    last_activity: Date = None
+
+
+class Ticket(_Entity):
+    """A ticket (``tickets/read.php``) or a ticket embedded in a project.
+
+    ``ticket_project_id`` is required in the input row (``None`` after normalisation means
+    "no project"); ``tickets/read.php`` always sends it and ``Project.from_api`` injects it
+    into the tickets embedded in a project, so ``scope()`` is always exact.
+    Fields that ITFlow omits in the embedded form (details, internal flag, contact...)
+    are ``None``.
+    """
+
+    ticket_id: int
+    ticket_reference: str | None = None
+    ticket_subject: str
+    ticket_details: PlainText = None
+    ticket_priority: OptionalStr = None
+    ticket_status: int | None = None
+    ticket_status_name: OptionalStr = None
+    ticket_client_id: int
+    ticket_project_id: OptionalId
+    ticket_project_phase_id: OptionalId = None
+    ticket_assigned_to: OptionalId = None
+    ticket_internal: Flag = None
+    has_contact: bool | None = None
+    ticket_billable: Flag = None
+    ticket_created_at: Date = None
+    ticket_updated_at: Date = None
+    ticket_due_at: Date = None
+    ticket_resolved_at: Date = None
+    ticket_closed_at: Date = None
+    ticket_archived_at: Date = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        if "ticket_reference" not in row:
+            row["ticket_reference"] = _reference(row.get("ticket_prefix"), row.get("ticket_number"))
+        if "has_contact" not in row and "ticket_contact_id" in row:
+            row["has_contact"] = _zero_to_none(row["ticket_contact_id"]) is not None
+        return row
+
+    @property
+    def is_resolved(self) -> bool:
+        """True if the ticket has a resolution date."""
+        return self.ticket_resolved_at is not None
+
+    @property
+    def is_closed(self) -> bool:
+        """True if the ticket is closed."""
+        return self.ticket_closed_at is not None
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: ticket client, ticket project (None if none), this ticket."""
+        return Scope(
+            client_id=self.ticket_client_id,
+            project_id=self.ticket_project_id,
+            ticket_id=self.ticket_id,
+        )
+
+
+class Project(_Entity):
+    """A project (``projects/read.php``).
+
+    ``tickets`` and ``stats`` are present only when read by ``project_id``.
+    Phases are not exposed.
+    """
+
+    project_id: int
+    project_reference: str | None = None
+    project_name: str
+    project_description: PlainText = None
+    project_start: Date = None
+    project_due: Date = None
+    project_budget_hours: float | None = None
+    project_manager: OptionalId = None
+    has_contact: bool | None = None
+    project_client_id: int
+    project_created_at: Date = None
+    project_updated_at: Date = None
+    project_completed_at: Date = None
+    project_archived_at: Date = None
+    tickets: tuple[Ticket, ...] = ()
+    stats: ProjectStats | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        if "project_reference" not in row:
+            row["project_reference"] = _reference(
+                row.get("project_prefix"), row.get("project_number")
+            )
+        if "has_contact" not in row and "project_contact_id" in row:
+            row["has_contact"] = _zero_to_none(row["project_contact_id"]) is not None
+        if row.get("project_budget_hours") in ("", None):
+            row["project_budget_hours"] = None
+        embedded = row.get("tickets")
+        if isinstance(embedded, list):
+            row["tickets"] = [
+                {**t, "ticket_project_id": row.get("project_id")}
+                for t in embedded
+                if isinstance(t, Mapping)
+            ]
+        return row
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: project client and this project."""
+        return Scope(client_id=self.project_client_id, project_id=self.project_id)
+
+
+class Approval(_Entity):
+    """An approval gate of a task. The approval link key is never read."""
+
+    approval_id: int
+    approval_scope: Literal["client", "internal"]
+    approval_type: Literal["any", "technical", "billing", "specific"]
+    approval_required_user_id: OptionalId = None
+    approval_status: Literal["pending", "approved", "declined"]
+    approval_created_by: int | None = None
+    approval_approved_by: OptionalStr = None
+    approval_task_id: int
+
+    def scope(self, ticket: Ticket) -> Scope:
+        """Scope of the approval: that of the ticket its task belongs to.
+
+        The caller must pass the ticket that owns ``approval_task_id``; ITFlow does not
+        return that link in the approval row.
+        """
+        return ticket.scope()
+
+
+class Task(_Entity):
+    """A ticket task (``tasks/read.php``), with its approvals."""
+
+    task_id: int
+    task_name: str
+    task_status: OptionalStr = None
+    task_order: int = 0
+    task_completion_estimate: int = 0
+    task_completed_at: Date = None
+    task_completed_by: OptionalId = None
+    task_created_at: Date = None
+    task_updated_at: Date = None
+    task_ticket_id: int
+    ticket_reference: str | None = None
+    ticket_client_id: int
+    approvals: tuple[Approval, ...] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        if "ticket_reference" not in row:
+            row["ticket_reference"] = _reference(row.get("ticket_prefix"), row.get("ticket_number"))
+        return row
+
+    @property
+    def is_completed(self) -> bool:
+        """True if the task has a completion date."""
+        return self.task_completed_at is not None
+
+    def scope(self, ticket: Ticket) -> Scope:
+        """Scope of the task: that of its parent ticket.
+
+        Raises:
+            ValueError: if ``ticket`` is not the task's ticket or the clients differ.
+        """
+        if (
+            ticket.ticket_id != self.task_ticket_id
+            or ticket.ticket_client_id != self.ticket_client_id
+        ):
+            raise ValueError("ticket does not own this task")
+        return ticket.scope()
+
+
+class Reply(_Entity):
+    """A ticket note or reply (``ticket_replies/read.php``).
+
+    Recipient lists and sender addresses are never exposed.
+    """
+
+    ticket_reply_id: int
+    ticket_reply: PlainText = None
+    ticket_reply_type: str
+    ticket_reply_emailed: Flag = None
+    ticket_reply_time_worked: OptionalStr = None
+    ticket_reply_created_at: Date = None
+    ticket_reply_updated_at: Date = None
+    ticket_reply_archived_at: Date = None
+    ticket_reply_by: int | None = None
+    ticket_reply_by_name: OptionalStr = None
+    ticket_reply_ticket_id: int
+    ticket_client_id: int
+
+    def scope(self, ticket: Ticket) -> Scope:
+        """Scope of the reply: that of its parent ticket.
+
+        Raises:
+            ValueError: if ``ticket`` is not the reply's ticket or the clients differ.
+        """
+        if (
+            ticket.ticket_id != self.ticket_reply_ticket_id
+            or ticket.ticket_client_id != self.ticket_client_id
+        ):
+            raise ValueError("ticket does not own this reply")
+        return ticket.scope()
+
+
+class Document(_Entity):
+    """A document (``documents/read.php``).
+
+    ``document_text`` is the Markdown source when ITFlow has one, otherwise the HTML
+    content converted to plain text. Raw HTML is never returned.
+    """
+
+    document_id: int
+    document_name: str
+    document_description: PlainText = None
+    document_text: str = ""
+    document_client_visible: Flag = None
+    document_client_id: int
+    document_created_at: Date = None
+    document_updated_at: Date = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        if "document_text" not in row:
+            markdown = row.get("document_markdown")
+            if isinstance(markdown, str) and markdown.strip():
+                row["document_text"] = markdown
+            else:
+                row["document_text"] = from_itflow_html(row.get("document_content"))
+        return row
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: the document's client. Documents have no project or ticket."""
+        return Scope(client_id=self.document_client_id)
