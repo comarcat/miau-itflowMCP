@@ -9,20 +9,27 @@ How a mutating tool works (ARCHITECTURE.md sections 2 and 5):
 1. The tool validates its arguments and calls ``app.runner.mutate(tool, operation_id,
    payload, prepare)``. ``payload`` is the validated tool arguments as a JSON-compatible
    mapping; the runner hashes it (with the tool name) to detect operation mismatch.
-2. The runner authenticates, calls ``policy.authorize_tool``, then awaits ``prepare``.
+2. The runner authenticates, calls ``policy.authorize_tool`` and looks up the operation
+   by ``(identity, operation_id)``. A ``succeeded`` operation is returned without calling
+   ``prepare``, authorising the scope stored with it. Only then does it await ``prepare``.
 3. ``prepare`` reads ITFlow (through ``app.api``), builds a ``Plan`` carrying the scope
    **read from ITFlow**, and does **not** write. It may raise ``AppError`` (for example
-   ``not_found`` or ``precondition_failed``).
-4. The runner calls ``policy.authorize_scope``, reserves the operation, and runs each
-   ``Step``: POST, then ``verify`` (re-read).
+   ``not_found`` or ``precondition_failed``). It must not raise for conditions that the
+   write itself makes false (such as "no task with this name exists"): those go in
+   ``Plan.precheck``.
+4. The runner calls ``policy.authorize_scope``, then ``Plan.precheck`` if there is one and
+   no step has been attempted yet, reserves the operation, and runs each ``Step``: POST,
+   then ``verify`` (re-read). A step in state ``unknown`` is never sent again, only
+   reconciled. From the reservation on, the operation finishes even if the caller
+   disconnects.
 5. The runner turns the result into a ``ToolResult`` and audits it.
 
 Reads: a tool returns ``ReadOutcome.single``, ``.listing`` or ``.unscoped``; the runner
 authorises, filters listing items with ``policy.allows`` and accepts ``unscoped`` only from
 ``itflow_health``. Tools never call the policy to filter.
 
-Error mapping inside the runner: ``prepare`` raising ``AppError`` gives a failed
-``ToolResult`` with that code and no reservation. A ``Step`` whose ``api.write`` raises
+Error mapping inside the runner: ``prepare`` or ``precheck`` raising ``AppError`` gives a
+failed ``ToolResult`` with that code and no reservation. A ``Step`` whose ``api.write`` raises
 ``UpstreamRejected`` or ``UpstreamUncertain`` is classified as in ARCHITECTURE.md
 section 5. If ``verify`` raises any ``AppError`` after a successful POST, the step counts
 as written and the result carries ``verification="pending"``; the POST is never repeated.
@@ -175,10 +182,12 @@ class Step:
         verify: Called once after a successful POST. Re-reads ITFlow and returns the
             entity as it is now. Raises ``AppError`` if it cannot confirm (the runner
             then reports ``verification="pending"``).
-        reconcile: Called when a previous attempt ended in ``unknown``. Only reads. Returns
+        reconcile: Called when a previous attempt ended in ``unknown``; a step in that state
+            is never POSTed again, only reconciled. Only reads. Returns
             the entity if the write is found (by ``MCP-REF``, or for tasks by exact name),
-            None if it is not there. Raises ``AppError`` (for example ``conflict`` on
-            several matches) to send the operation to human review.
+            None if it is not there, in which case the operation stays ``unknown``. Raises
+            ``AppError`` (for example ``conflict`` on several matches) to send the
+            operation to human review; it also stays ``unknown``.
     """
 
     name: str
@@ -197,15 +206,33 @@ class Plan:
         scope: Scope of the target, read from ITFlow (never from tool arguments). For a
             creation it is the scope of the new entity (client and parent project/ticket).
         steps: Steps to run in order. The result of the last one is the tool's result.
-            Empty if and only if ``already_satisfied`` is set.
+            Empty if and only if ``already_satisfied`` is set. Step names are unique.
         already_satisfied: If the change is already applied, the entity as it is; the
             runner then makes no POST and reports ``verification="not_applicable"``.
+        precheck: Conditions that stop holding because of the write itself, such as "no
+            task with this name exists" (``create_task`` raises ``conflict`` here). It
+            raises ``AppError`` to refuse. The runner calls it after ``authorize_scope``
+            and only if no step has been attempted yet, so an uncertain operation can be
+            reconciled instead of failing on its own write. ``prepare`` must not raise
+            such conditions.
+
+    Raises:
+        ValueError: If ``steps`` is empty without ``already_satisfied`` (or the reverse),
+            or two steps share a name.
     """
 
     entity_type: str
     scope: Scope
     steps: Sequence[Step]
     already_satisfied: VerifiedEntity | None = None
+    precheck: Callable[[], Awaitable[None]] | None = None
+
+    def __post_init__(self) -> None:
+        if bool(self.steps) == (self.already_satisfied is not None):
+            raise ValueError("steps is empty if and only if already_satisfied is set")
+        names = [step.name for step in self.steps]
+        if len(set(names)) != len(names):
+            raise ValueError("step names must be unique")
 
 
 class ITFlowApi(Protocol):
@@ -221,7 +248,10 @@ class ITFlowApi(Protocol):
         """GET one page. Returns ``[]`` when ITFlow answers "no results".
 
         Raises:
-            AppError: ``upstream_unavailable`` (retryable) or ``upstream_rejected``.
+            AppError: ``upstream_unavailable`` (retryable: connection failure, 3xx, 5xx,
+                unreadable response), ``rate_limited`` (retryable), ``upstream_rejected``
+                (400/405), ``upstream_denied`` (401/403) or ``unsupported`` (404, the
+                endpoint does not exist in that ITFlow). Each call has an overall deadline.
         """
         ...
 
@@ -241,8 +271,11 @@ class ITFlowApi(Protocol):
         """POST once. Never retried.
 
         Raises:
-            UpstreamRejected: ITFlow certainly did not write.
-            UpstreamUncertain: ITFlow may have written.
+            UpstreamRejected: ITFlow certainly did not write. Code ``upstream_rejected``
+                (400, 405, explicit ``success: "False"``), ``upstream_denied`` (401, 403),
+                ``unsupported`` (404) or ``rate_limited`` (429, retryable); a connection
+                failure is retryable.
+            UpstreamUncertain: ITFlow may have written (any other outcome).
         """
         ...
 
@@ -328,6 +361,12 @@ class Runner(Protocol):
         prepare: Callable[[Identity, str], Awaitable[Plan]],
     ) -> ToolResult:
         """Run a mutation with reservation, POST, verification and audit.
+
+        Order: identity, tool permission, operation lookup, ``prepare``, scope permission,
+        ``Plan.precheck`` (only when no step was attempted), reservation, POST. A stored
+        ``succeeded`` result skips ``prepare``. A step in state ``unknown`` is reconciled,
+        never sent again. Once reserved, the operation finishes even if the caller
+        disconnects.
 
         ``prepare`` receives the identity and ``ref``, the ``MCP-REF`` string to write into
         ITFlow (``text.operation_ref(identity, operation_id)``).
