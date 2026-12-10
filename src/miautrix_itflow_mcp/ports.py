@@ -17,6 +17,10 @@ How a mutating tool works (ARCHITECTURE.md sections 2 and 5):
    ``Step``: POST, then ``verify`` (re-read).
 5. The runner turns the result into a ``ToolResult`` and audits it.
 
+Reads: a tool returns ``ReadOutcome.single``, ``.listing`` or ``.unscoped``; the runner
+authorises, filters listing items with ``policy.allows`` and accepts ``unscoped`` only from
+``itflow_health``. Tools never call the policy to filter.
+
 Error mapping inside the runner: ``prepare`` raising ``AppError`` gives a failed
 ``ToolResult`` with that code and no reservation. A ``Step`` whose ``api.write`` raises
 ``UpstreamRejected`` or ``UpstreamUncertain`` is classified as in ARCHITECTURE.md
@@ -28,6 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Protocol
 
 from .config import Settings
@@ -66,22 +71,96 @@ class VerifiedEntity:
 
 
 @dataclass(frozen=True, slots=True)
-class ReadOutcome:
-    """Result of a read, before the runner turns it into a ``ToolResult``.
+class ScopedItem:
+    """One item of a listing with the scope read from ITFlow for it.
 
     Attributes:
-        entity_type: Name such as ``"ticket"`` or ``"project_list"``.
-        entity_id: ID of the single entity read, or None for a list or a summary.
-        data: JSON-compatible payload; for lists use ``{"items": [...]}``.
-        scope: Scope read from ITFlow for a single entity, which the runner authorises
-            with ``policy.authorize_scope``. None means the tool already filtered every
-            item with ``policy.allows`` (lists, health) and no further check is made.
+        scope: Scope of the item (for a ticket child, that of its ticket).
+        data: JSON-compatible dictionary from an entity's ``to_data()``.
     """
 
-    entity_type: str
-    entity_id: int | None
+    scope: Scope
     data: dict[str, Any]
+
+
+class ReadKind(StrEnum):
+    """How a ``ReadOutcome`` declares its scope."""
+
+    SINGLE = "single"
+    LISTING = "listing"
+    UNSCOPED = "unscoped"
+
+
+@dataclass(frozen=True, slots=True)
+class ReadOutcome:
+    """Result of a read. It always declares its scope, in exactly one of three ways.
+
+    Build it only with ``single``, ``listing`` or ``unscoped``. Direct construction in any
+    inconsistent state raises ``ValueError``, so a tool cannot forget the scope. The runner
+    tells the kinds apart with ``kind``:
+
+    * ``SINGLE``: the runner calls ``policy.authorize_scope(identity, tool, scope)``;
+      failure is ``not_found``. ``data`` is returned as is.
+    * ``LISTING``: the runner authorises ``parent`` first, if given, then keeps only the
+      ``items`` for which ``policy.allows(identity, item.scope)`` is true and returns
+      ``{"items": [item.data, ...]}``. Tools never filter listings themselves.
+    * ``UNSCOPED``: no entity is involved. The runner accepts it only from
+      ``ToolName.ITFLOW_HEALTH`` and treats it as an internal error for any other tool.
+
+    Attributes:
+        kind: Which of the three forms this is.
+        entity_type: Name such as ``"ticket"`` or ``"project_list"``.
+        entity_id: ID of the entity for ``SINGLE``; None otherwise.
+        data: Payload for ``SINGLE`` and ``UNSCOPED``; must be empty for ``LISTING``.
+        scope: Scope for ``SINGLE``; None otherwise.
+        items: Scoped items for ``LISTING``; empty otherwise.
+        parent: Optional scope of the container of a ``LISTING`` (for example the project
+            whose tickets are listed); None otherwise.
+    """
+
+    kind: ReadKind
+    entity_type: str
+    entity_id: int | None = None
+    data: dict[str, Any] = field(default_factory=dict)
     scope: Scope | None = None
+    items: tuple[ScopedItem, ...] = ()
+    parent: Scope | None = None
+
+    def __post_init__(self) -> None:
+        if not self.entity_type:
+            raise ValueError("entity_type is required")
+        if self.kind is ReadKind.SINGLE:
+            if self.scope is None or self.entity_id is None or self.items or self.parent:
+                raise ValueError("single needs entity_id and scope, and no items or parent")
+        elif self.kind is ReadKind.LISTING:
+            if self.scope is not None or self.entity_id is not None or self.data:
+                raise ValueError("listing carries only items and an optional parent")
+        elif (
+            self.scope is not None
+            or self.entity_id is not None
+            or self.items
+            or self.parent is not None
+        ):
+            raise ValueError("unscoped carries only data")
+
+    @classmethod
+    def single(
+        cls, entity_type: str, entity_id: int, data: dict[str, Any], scope: Scope
+    ) -> ReadOutcome:
+        """One entity whose real scope was read from ITFlow."""
+        return cls(ReadKind.SINGLE, entity_type, entity_id=entity_id, data=data, scope=scope)
+
+    @classmethod
+    def listing(
+        cls, entity_type: str, items: Sequence[ScopedItem], parent: Scope | None = None
+    ) -> ReadOutcome:
+        """A list; the runner filters each item with ``policy.allows``."""
+        return cls(ReadKind.LISTING, entity_type, items=tuple(items), parent=parent)
+
+    @classmethod
+    def unscoped(cls, entity_type: str, data: dict[str, Any]) -> ReadOutcome:
+        """Data about no entity. Accepted only from ``itflow_health``."""
+        return cls(ReadKind.UNSCOPED, entity_type, data=data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,7 +272,12 @@ class ProjectRegistry(Protocol):
 
 
 class Policy(Protocol):
-    """Authorisation. Every denial of an out-of-scope entity is ``not_found``."""
+    """Authorisation. Every denial of an out-of-scope entity is ``not_found``.
+
+    The algorithm is ARCHITECTURE.md section 6: role, then points 1 to 4 (client allowlists,
+    project restriction by entity kind, identity restriction as a union of ``ticket_ids``,
+    ``project_ids`` and "created by this MCP" for orchestrator/owner), then read-only mode.
+    """
 
     def authorize_tool(self, identity: Identity, tool: ToolName) -> None:
         """Check role and read-only mode.
@@ -205,7 +289,7 @@ class Policy(Protocol):
         ...
 
     def authorize_scope(self, identity: Identity, tool: ToolName, scope: Scope) -> None:
-        """Check the real scope against global and identity allowlists.
+        """Check the real scope with the section 6 algorithm (points 1 to 3).
 
         Raises:
             AppError: ``not_found`` if out of scope (indistinguishable from missing).
@@ -213,7 +297,9 @@ class Policy(Protocol):
         ...
 
     def allows(self, identity: Identity, scope: Scope) -> bool:
-        """Return True if the identity may see an entity of ``scope`` (to filter lists)."""
+        """Return True if the identity may see ``scope``: the section 6 algorithm, points 1
+        to 3, without the tool or read-only checks. Used by the runner to filter listings.
+        """
         ...
 
 
@@ -223,7 +309,11 @@ class Runner(Protocol):
     async def read(
         self, tool: ToolName, call: Callable[[Identity], Awaitable[ReadOutcome]]
     ) -> ToolResult:
-        """Authenticate, authorise the tool, run ``call``, authorise ``outcome.scope`` if set.
+        """Authenticate, authorise the tool, run ``call``, then apply the outcome's scope.
+
+        By ``outcome.kind``: ``SINGLE`` is authorised with ``authorize_scope``; ``LISTING``
+        authorises ``parent`` if given and keeps only items passing ``policy.allows``;
+        ``UNSCOPED`` is accepted only for ``ToolName.ITFLOW_HEALTH``.
 
         ``AppError`` raised by ``call`` becomes a failed ``ToolResult``; any other
         exception becomes ``internal`` without detail.

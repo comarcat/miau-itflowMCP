@@ -134,7 +134,8 @@ class Settings:
     allowed_client_ids: frozenset[int]
     """Global allowlist; ``0`` is internal. Never empty."""
     allowed_project_ids: frozenset[int] | None
-    """Global allowlist, or None for no extra restriction."""
+    """Global project allowlist, or None. Applies to projects and project tickets, and to
+    tickets without a project (ARCHITECTURE.md section 6, point 2)."""
     read_only: bool
     db_path: Path
     transport: Literal["stdio", "http"]
@@ -196,6 +197,12 @@ def _csv(raw: str) -> list[str]:
 def _load_identities(
     path: Path, problems: _Problems
 ) -> tuple[tuple[Identity, ...], tuple[TokenCredential, ...]]:
+    """Parse the identities file.
+
+    In each identity ``project_ids`` and ``ticket_ids`` form a union (section 6, point 3):
+    both absent means no extra restriction; otherwise either one grants access. An
+    executor must have at least one non-empty.
+    """
     try:
         document = tomllib.loads(path.read_text(encoding="utf-8"))
     except OSError:

@@ -114,8 +114,14 @@ class Identity:
         name: Unique identity name.
         role: Role of the identity.
         client_ids: Explicit set of ITFlow client IDs it may touch. ``0`` is internal.
-        project_ids: Allowed project IDs, or None for no extra restriction.
-        ticket_ids: Allowed ticket IDs, or None for no extra restriction.
+        project_ids: Projects whose entities are allowed, or None.
+        ticket_ids: Tickets (and their tasks, approvals and notes) allowed, or None.
+
+    ``project_ids`` and ``ticket_ids`` form a **union** (ARCHITECTURE.md section 6, point 3):
+    if both are None there is no further restriction; otherwise an entity is allowed if its
+    ticket is in ``ticket_ids``, or its project is in ``project_ids``, or (orchestrator or
+    owner) its project was created by this MCP. With only ``ticket_ids`` an identity does
+    not see whole projects.
     """
 
     name: str

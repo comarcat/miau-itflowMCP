@@ -89,7 +89,10 @@ class Runner(Protocol):
 
 - `read` devuelve `[]` si ITFlow responde "sin resultados". Con `read_all`, superar `max_items` es un error, no un recorte silencioso.
 - `WriteResult(insert_id, count, extra)`. `extra` se usa internamente y nunca se devuelve al agente.
-- `ReadOutcome(entity_type, entity_id, data, scope)`: si `scope` es `None`, la herramienta ya filtró con `policy.allows`.
+- `ReadOutcome` declara siempre su alcance, de una de estas tres formas. Así ninguna herramienta puede olvidar el filtro:
+  - `ReadOutcome.single(entity_type, entity_id, data, scope)`: el runner autoriza `scope`.
+  - `ReadOutcome.listing(entity_type, items, parent=None)`: cada `ScopedItem(scope, data)` se filtra **en el runner** con `policy.allows`. Si hay `parent`, se autoriza antes.
+  - `ReadOutcome.unscoped(entity_type, data)`: el runner solo lo acepta de `itflow_health`.
 - `Plan(entity_type, scope, steps, already_satisfied=None)`. Si el cambio ya está aplicado, `already_satisfied` lleva la entidad y no se hace ningún POST.
 - `Step(name, endpoint, body, verify, reconcile)`:
   - `verify(WriteResult) -> VerifiedEntity`: relee y comprueba.
@@ -144,9 +147,15 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 El rol `owner` no puede aprobar por MCP: nadie puede. Además del rol:
 
 1. El cliente debe estar en la allowlist global y en la de la identidad.
-2. El proyecto, si la allowlist global o la de la identidad está definida, debe estar en ambas o haber sido creado por ese mismo MCP.
-3. Un `executor` debe tener `ticket_ids` o `project_ids` definidos; si faltan, el arranque falla.
-4. Un ticket sin proyecto solo es accesible para identidades sin restricción de proyecto, o que lo tengan en `ticket_ids`.
+2. Después se aplica la restricción de proyecto, según la entidad:
+   - **Solo cliente** (clientes, documentos, crear un proyecto): basta el punto 1.
+   - **Proyecto o ticket con proyecto:** si `MCP_ALLOWED_PROJECT_IDS` está definida, el proyecto debe estar en ella o haber sido creado por este MCP.
+   - **Ticket sin proyecto:** se rechaza si `MCP_ALLOWED_PROJECT_IDS` está definida, salvo que el ticket esté en `ticket_ids` de la identidad.
+3. Por último, la restricción de la identidad. Si no tiene `project_ids` ni `ticket_ids`, no hay más límites. Si tiene alguno, se permite cuando se cumple **una** de estas condiciones:
+   - el ticket está en `ticket_ids`;
+   - el proyecto está en `project_ids`;
+   - el rol es `orchestrator` u `owner` y el proyecto fue creado por este MCP.
+4. Un `executor` debe tener `ticket_ids` o `project_ids`; si faltan, el arranque falla. Con solo `ticket_ids` no ve proyectos completos.
 5. `MCP_READ_ONLY=true`, valor por defecto, rechaza todas las mutaciones.
 
 Una entidad fuera de alcance responde igual que una inexistente: `not_found`.
@@ -198,6 +207,7 @@ Cualquier valor desconocido, duplicado o inválido impide arrancar. Los tokens s
 - `resolve_work_package` exige cero tareas abiertas, cero aprobaciones pendientes o rechazadas y ticket no cerrado.
 - `report_blocker` cambia el estado solo si `blocked` está en `ITFLOW_STATUS_MAP` **y** el ticket es interno y sin contacto. Si no, solo añade la nota e informa de ello.
 - `create_document` y `update_document` solo trabajan con `client_id=0`.
+- `create_task` rechaza con `conflict` un nombre que ya exista en el ticket, para poder conciliar por nombre.
 - `create_project` no acepta plantilla ni contacto. La plantilla va en `apply_project_template`.
 - `get_project_status` distingue tickets de tareas y usa `stats` de ITFlow.
 - `prepare_project_closure` devuelve `ready` y la lista de impedimentos, sin escribir.
