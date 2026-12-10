@@ -25,6 +25,7 @@ dev = [
     "anyio>=4.6,<5",
     "ruff>=0.9,<1",
     "mypy>=1.14,<3",
+    "trustme>=1.2,<2",
 ]
 
 [tool.hatch.build.targets.wheel]

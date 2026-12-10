@@ -69,3 +69,35 @@ def test_check_command_validates_without_starting(tmp_path: Path) -> None:
     assert result.returncode == 0
     assert result.stdout == "Configuration is valid.\n"
     assert result.stderr == ""
+
+
+def test_check_rejects_origin_wildcard_with_exit_two(tmp_path: Path) -> None:
+    identity_file = tmp_path / "identities.toml"
+    identity_file.write_text(
+        "[[identity]]\nname='reader'\nrole='reader'\n"
+        f"token_sha256='{hashlib.sha256(b'fake-token').hexdigest()}'\nclient_ids=[0]\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "ITFLOW_BASE_URL": "https://itflow.example.invalid",
+            "ITFLOW_API_KEY": "fake-example-key",
+            "MCP_IDENTITIES_FILE": str(identity_file),
+            "MCP_STDIO_IDENTITY": "reader",
+            "MCP_ALLOWED_CLIENT_IDS": "0",
+            "MCP_DB_PATH": str(tmp_path / "db.sqlite3"),
+            "MCP_ALLOWED_ORIGINS": "*",
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "miautrix_itflow_mcp", "check"],
+        cwd=PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "MCP_ALLOWED_ORIGINS" in result.stderr
+    assert "*" not in result.stderr

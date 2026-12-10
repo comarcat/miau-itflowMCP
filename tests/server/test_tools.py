@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
+
 import pytest
 from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ConfigDict, Field
 
+from miautrix_itflow_mcp.errors import AppError, ErrorCode
 from miautrix_itflow_mcp.models import ToolName, ToolResult
 from miautrix_itflow_mcp.tools import register_tool
 
@@ -34,6 +37,7 @@ async def test_tool_schema_and_validation_use_argument_model() -> None:
         _Input,
         handler,
         description="Test tool",
+        destructive=False,
     )
     register_tool(
         server,
@@ -42,6 +46,7 @@ async def test_tool_schema_and_validation_use_argument_model() -> None:
         _MutationInput,
         handler,
         description="Test mutation",
+        destructive=True,
     )
     async with Client(server) as client:
         listed = await client.list_tools()
@@ -71,3 +76,74 @@ async def test_tool_schema_and_validation_use_argument_model() -> None:
             assert result.structured_content["ok"] is False
             assert result.structured_content["error"]["code"] == "invalid_input"
             assert "do not echo" not in str(result.structured_content)
+
+
+def test_mutations_require_operation_id_and_truthful_destructive_hint() -> None:
+    server = MCPServer(name="test", version="1")
+
+    async def handler(args: BaseModel) -> ToolResult:
+        return ToolResult(ok=True, entity_type="test", data=args.model_dump())
+
+    with pytest.raises(TypeError, match="operation_id"):
+        register_tool(
+            server,
+            object(),
+            ToolName.UPDATE_PROJECT,
+            _Input,
+            handler,
+            description="Mutation missing guard",
+            destructive=True,
+        )
+    with pytest.raises(TypeError, match="destructive"):
+        register_tool(
+            server,
+            object(),
+            ToolName.GET_TICKET,
+            _Input,
+            handler,
+            description="Incorrect annotation",
+            destructive=True,
+        )
+
+
+@pytest.mark.anyio
+async def test_errors_are_safe_and_unexpected_failures_are_logged(caplog) -> None:
+    server = MCPServer(name="test", version="1")
+
+    async def app_error(_args: _Input) -> ToolResult:
+        raise AppError(ErrorCode.CONFLICT, "Safe conflict")
+
+    register_tool(
+        server,
+        object(),
+        ToolName.GET_TICKET,
+        _Input,
+        app_error,
+        description="Known failure",
+        destructive=False,
+    )
+    async with Client(server) as client:
+        result = await client.call_tool("get_ticket", {"count": 1})
+    assert result.structured_content["error"]["code"] == "conflict"
+
+    server = MCPServer(name="test", version="1")
+
+    async def unexpected(_args: _Input) -> ToolResult:
+        raise RuntimeError("secret in repr")
+
+    register_tool(
+        server,
+        object(),
+        ToolName.GET_TICKET,
+        _Input,
+        unexpected,
+        description="Unexpected failure",
+        destructive=False,
+    )
+    caplog.set_level(logging.ERROR, logger="miautrix_itflow_mcp.tools")
+    async with Client(server) as client:
+        result = await client.call_tool("get_ticket", {"count": 1})
+    assert result.structured_content["error"]["code"] == "internal"
+    assert "get_ticket" in caplog.text and "RuntimeError" in caplog.text
+    assert "secret in repr" not in caplog.text
+    assert "secret in repr" not in str(result.structured_content)

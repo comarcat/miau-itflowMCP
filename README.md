@@ -47,7 +47,7 @@ En stdio, stdout se reserva al protocolo MCP y los diagnósticos van a stderr. N
 
 ## Claude Code y Codex con Streamable HTTP
 
-Por defecto, HTTP escucha solo en `127.0.0.1:8765`. Configure el proceso con `MCP_TRANSPORT=http`, `MCP_IDENTITIES_FILE`, `MCP_ALLOWED_CLIENT_IDS`, `MCP_DB_PATH`, `MCP_BIND=127.0.0.1`, `MCP_PORT=8765` y las listas correctas `MCP_ALLOWED_HOSTS` y `MCP_ALLOWED_ORIGINS`. Para HTTP, cada cliente se autentica con su token estático Bearer; no hay servidor OAuth.
+Por defecto, HTTP escucha solo en `127.0.0.1:8765`. Configure el proceso con `MCP_TRANSPORT=http`, `MCP_IDENTITIES_FILE`, `MCP_ALLOWED_CLIENT_IDS`, `MCP_DB_PATH`, `MCP_BIND=127.0.0.1`, `MCP_PORT=8765` y las listas correctas `MCP_ALLOWED_HOSTS` y `MCP_ALLOWED_ORIGINS`. Para HTTP, cada cliente se autentica con su token estático Bearer; no hay servidor OAuth. El transporte no crea sesiones persistentes porque no envía mensajes MCP iniciados por el servidor.
 
 Para Claude Code, defina `MIAUTRIX_MCP_HTTP_AUTH` en el entorno y use un `.mcp.json` local:
 
@@ -73,7 +73,7 @@ url = "http://127.0.0.1:8765/mcp"
 env_http_headers = { Authorization = "MIAUTRIX_MCP_HTTP_AUTH" }
 ```
 
-HTTP solo admite loopback en esta versión. No exponga el servidor a la LAN ni a Internet ni reenvíe tokens por HTTP sin cifrar.
+Para enlazar una dirección privada LAN, `MCP_BIND` debe ser una dirección específica RFC 1918 para IPv4 o ULA para IPv6. Defina ambas variables `MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`; la clave privada debe tener permisos `0600` en POSIX. Configure explícitamente `MCP_ALLOWED_HOSTS` con el nombre y puerto del certificado y sin comodines en el host. No use `0.0.0.0`, `::` ni direcciones públicas. Uvicorn requiere TLS 1.2 o posterior. El servidor no debe exponerse a Internet ni a través de Cloudflare.
 
 ## Seguridad del contenido
 

@@ -23,8 +23,7 @@ class _Api:
         if endpoint is ReadEndpoint.PROJECTS:
             raise AppError(ErrorCode.UNSUPPORTED, "Not available.")
         if endpoint is ReadEndpoint.TASKS:
-            denied = cast(ErrorCode, SimpleNamespace(value="upstream_denied"))
-            raise AppError(denied, "Fake upstream detail must not escape.")
+            raise AppError(ErrorCode.UPSTREAM_DENIED, "Fake upstream detail must not escape.")
         if endpoint is ReadEndpoint.TICKET_REPLIES:
             raise AppError(ErrorCode.UPSTREAM_REJECTED, "Fake upstream detail must not escape.")
         return []
@@ -37,8 +36,8 @@ class _Runner:
         return ToolResult(ok=True, entity_type=outcome.entity_type, data=outcome.data)
 
 
-def _app(api: _Api) -> AppContext:
-    settings = SimpleNamespace(transport="stdio", read_only=True)
+def _app(api: _Api, *, read_only: bool = True) -> AppContext:
+    settings = SimpleNamespace(transport="stdio", read_only=read_only)
     return cast(AppContext, SimpleNamespace(settings=settings, api=api, runner=_Runner()))
 
 
@@ -60,3 +59,59 @@ async def test_health_uses_valid_read_probes_and_reports_missing_endpoint() -> N
     assert (ReadEndpoint.TICKET_REPLIES, {"ticket_id": 1, "limit": 1}) in api.calls
     assert all(not endpoint.value.endswith("create.php") for endpoint, _ in api.calls)
     assert "Fake upstream detail" not in str(payload)
+
+
+@pytest.mark.anyio
+async def test_health_reports_configured_read_only_mode() -> None:
+    server = create_server(_app(_Api(), read_only=False))
+    assert "untrusted data" in server.instructions
+    async with Client(server) as client:
+        result = await client.call_tool("itflow_health", {})
+    assert result.structured_content["data"]["read_only"] is False
+
+
+def test_discovery_registers_sorted_modules_and_fails_on_import_or_register(monkeypatch) -> None:
+    import importlib
+    from types import ModuleType
+
+    import miautrix_itflow_mcp.server as server_module
+
+    original_import = importlib.import_module
+    seen: list[str] = []
+
+    def fake_import(name: str, package: str | None = None):
+        if name == ".tools":
+            return original_import(name, package)
+        if name.endswith((".alpha", ".zeta")):
+            module = ModuleType(name)
+            module.register = lambda _mcp, _app: seen.append(name.rsplit(".", 1)[-1])
+            return module
+        if name.endswith(".no_register"):
+            return ModuleType(name)
+        raise ImportError("expected fake import failure")
+
+    monkeypatch.setattr(server_module, "import_module", fake_import)
+    monkeypatch.setattr(
+        server_module,
+        "iter_modules",
+        lambda _path: [
+            SimpleNamespace(name="zeta"),
+            SimpleNamespace(name="_private"),
+            SimpleNamespace(name="alpha"),
+        ],
+    )
+    server_module.create_server(_app(_Api()))
+    assert seen == ["alpha", "zeta"]
+
+    monkeypatch.setattr(
+        server_module, "iter_modules", lambda _path: [SimpleNamespace(name="broken")]
+    )
+    with pytest.raises(ImportError, match="expected fake"):
+        server_module.create_server(_app(_Api()))
+    monkeypatch.setattr(
+        server_module,
+        "iter_modules",
+        lambda _path: [SimpleNamespace(name="no_register")],
+    )
+    with pytest.raises(RuntimeError, match="does not define register"):
+        server_module.create_server(_app(_Api()))

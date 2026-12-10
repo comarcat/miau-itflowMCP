@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -14,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from ..errors import AppError, ErrorCode
 from ..models import MUTATIONS, ToolName, ToolResult
 from ..ports import AppContext
+
+logger = logging.getLogger(__name__)
 
 
 class _PermissiveArguments(ArgModelBase):
@@ -35,6 +38,7 @@ def register_tool[ArgsT: BaseModel](
     handler: Callable[[ArgsT], Awaitable[ToolResult]],
     *,
     description: str,
+    destructive: bool,
 ) -> None:
     """Register strict arguments and a structured ``ToolResult`` response.
 
@@ -51,6 +55,8 @@ def register_tool[ArgsT: BaseModel](
     mutation = name in MUTATIONS
     if mutation and "operation_id" not in args_model.model_fields:
         raise TypeError("mutating tool argument models must require operation_id")
+    if not mutation and destructive:
+        raise TypeError("read-only tools cannot be marked destructive")
 
     async def invoke(**arguments: Any) -> ToolResult:
         try:
@@ -61,21 +67,12 @@ def register_tool[ArgsT: BaseModel](
             return await handler(parsed)
         except AppError as exc:
             return ToolResult.failure(exc)
-        except Exception:
+        except Exception as exc:
+            logger.error("Tool %s failed unexpectedly (%s).", name.value, type(exc).__name__)
             return ToolResult.failure(
                 AppError(ErrorCode.INTERNAL, "The request could not be completed.")
             )
 
-    destructive = name.value in {
-        "update_project",
-        "apply_project_template",
-        "update_work_package",
-        "resolve_work_package",
-        "update_task",
-        "complete_task",
-        "report_blocker",
-        "update_document",
-    }
     mcp.add_tool(
         invoke,
         name=name.value,
