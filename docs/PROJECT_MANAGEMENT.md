@@ -125,7 +125,7 @@ Probabilidad (P) e impacto (I): B baja, M media, A alta.
 | ID | Riesgo | P | I | Respuesta | Responsable | Estado |
 |---|---|---|---|---|---|---|
 | R-01 | `vault/` está dentro de OneDrive y se sincroniza en texto plano | A | A | El owner decide mantenerlo: el OneDrive es personal. Claves con permisos mínimos y rotación | Owner | Aceptado |
-| R-02 | La versión instalada de ITFlow no coincide con la documentada (26.12.4) | M | A | Confirmar la versión antes de congelar contratos; fixtures de esa versión | Arquitecto | Abierto |
+| R-02 | **Ocurrido.** ITFlow instalado es 26.09.3 y no tiene la API de proyectos, tareas ni aprobaciones | A | A | Actualizar ITFlow (B-02). Contratos contra 26.12.9; `itflow_health` informará de los endpoints ausentes | Owner | Abierto |
 | R-03 | No hay entorno de pruebas; la validación real será en producción | A | A | D-08: mocks, luego solo lectura, backup, y escritura limitada al proyecto piloto | Owner | Abierto |
 | R-04 | Faltan endpoints para alguna herramienta | M | M | Registrar el bloqueo y retirar esa capacidad; no tocar core ni base de datos | Arquitecto | Abierto |
 | R-05 | Los proyectos internos exigen una cuenta con acceso a todos los clientes | M | A | Allowlist en el MCP y aceptación explícita del owner | Owner | Abierto |
@@ -134,6 +134,7 @@ Probabilidad (P) e impacto (I): B baja, M media, A alta.
 | R-08 | Instrucciones maliciosas en tickets o documentos | M | A | Tratar el contenido como datos; policy fuera del modelo | Codex B | Abierto |
 | R-09 | Conflictos entre agentes en paralelo | M | M | Worktrees, propiedad de archivos y contratos congelados | Arquitecto | Abierto |
 | R-10 | OneDrive bloquea o corrompe `.git`, entornos virtuales o SQLite | M | M | Trabajo activo en `D:\Projects\miau-itflowMCP\`; copia en GitHub privado | Arquitecto | Mitigado |
+| R-11 | La actualización de ITFlow falla a medias: aplica migraciones de la base 2.7.8 a la 4.6.7 | M | A | Snapshot del servidor y backup de ITFlow antes; comprobar PHP 8.2 o posterior | Owner | Abierto |
 
 ## 8. Comunicaciones
 
@@ -167,6 +168,7 @@ Toda ampliación de alcance necesita aprobación del owner. Una solicitud indica
 | D-08 | 2026-12-10 | Sin sandbox, la prueba real va por etapas: mocks → lectura en producción → backup de ITFlow → escritura solo en el proyecto piloto, con autorización del owner | Solo existe producción; sustituye el "sandbox" de la definición | Por confirmar |
 | D-09 | 2026-12-10 | Repo en OneDrive, trabajo activo en `D:\Projects\miau-itflowMCP\` y remoto privado en GitHub | El owner quiere protegerse de pérdidas de trabajo | Aprobada |
 | D-10 | 2026-12-10 | Commit a `main` y push por cada grupo de cambios validado | Instrucción del owner | Aprobada |
+| D-11 | 2026-12-10 | Los contratos se fijan contra ITFlow 26.12.9 (`3086ada`); mínimo soportado: 26.12 | Es la primera serie con los endpoints necesarios | Propuesta |
 
 ## 11. Cierre
 
