@@ -93,7 +93,7 @@ class Runner(Protocol):
   - `ReadOutcome.single(entity_type, entity_id, data, scope)`: el runner autoriza `scope`.
   - `ReadOutcome.listing(entity_type, items, parent=None)`: cada `ScopedItem(scope, data)` se filtra **en el runner** con `policy.allows`. Si hay `parent`, se autoriza antes.
   - `ReadOutcome.unscoped(entity_type, data)`: el runner solo lo acepta de `itflow_health`.
-- `Plan(entity_type, scope, steps, already_satisfied=None)`. Si el cambio ya está aplicado, `already_satisfied` lleva la entidad y no se hace ningún POST.
+- `Plan(entity_type, scope, steps, already_satisfied=None, precheck=None)`. `precheck() -> None` contiene las condiciones que dejan de cumplirse por efecto de la propia escritura, como "no existe una tarea con ese nombre". El runner lo ejecuta solo si ningún paso se ha intentado todavía; así una operación dudosa se puede conciliar. `prepare` no debe lanzar esas condiciones. Si el cambio ya está aplicado, `already_satisfied` lleva la entidad y no se hace ningún POST.
 - `Step(name, endpoint, body, verify, reconcile)`:
   - `verify(WriteResult) -> VerifiedEntity`: relee y comprueba.
   - `reconcile() -> VerifiedEntity | None`: busca, solo leyendo, si la escritura ya ocurrió.
@@ -122,7 +122,13 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 | Mismo hash, `unknown` | Ejecuta `reconcile`. Si la encuentra, `succeeded`; si no, `outcome_unknown` y revisión humana |
 | Hash distinto | `operation_mismatch` |
 
-- Al arrancar, todo `pending` pasa a `unknown`.
+- Orden exacto: identidad, permiso de herramienta, **buscar la operación**, `prepare`, permiso de alcance, `precheck`, reservar, POST. Una operación `succeeded` se devuelve sin llamar a `prepare`, autorizando el alcance guardado con ella.
+- Pasar de `failed` o `unknown` a `pending` es atómico: de dos reintentos simultáneos, solo uno continúa.
+- **Un paso `unknown` nunca se vuelve a enviar.** Si `reconcile` no lo encuentra o falla, la operación sigue `unknown`.
+- Cada paso pasa por `attempting` antes del POST y `written` justo después, antes de releer. Un fallo inesperado en `attempting` es `unknown`.
+- El registro de un proyecto creado se guarda en la misma transacción que `written`.
+- Desde la reserva, la operación termina aunque el cliente se desconecte.
+- Al arrancar, todo `pending` pasa a `unknown`, y todo paso `attempting` también.
 - El permiso de herramienta y alcance se comprueba también al devolver un resultado guardado.
 - POST correcto con relectura fallida: `succeeded` con `verification: pending`. Nunca se repite el POST.
 - Cada paso guarda su estado. `complete_task` usa dos: nota de evidencia y completar.
@@ -148,7 +154,7 @@ El rol `owner` no puede aprobar por MCP: nadie puede. Además del rol:
 
 1. El cliente debe estar en la allowlist global y en la de la identidad.
 2. Después se aplica la restricción de proyecto, según la entidad:
-   - **Solo cliente** (clientes, documentos, crear un proyecto): basta el punto 1.
+   - **Solo cliente** (clientes, documentos, crear un proyecto): basta el punto 1, y tampoco se aplica el punto 3.
    - **Proyecto o ticket con proyecto:** si `MCP_ALLOWED_PROJECT_IDS` está definida, el proyecto debe estar en ella o haber sido creado por este MCP.
    - **Ticket sin proyecto:** se rechaza si `MCP_ALLOWED_PROJECT_IDS` está definida, salvo que el ticket esté en `ticket_ids` de la identidad.
 3. Por último, la restricción de la identidad. Si no tiene `project_ids` ni `ticket_ids`, no hay más límites. Si tiene alguno, se permite cuando se cumple **una** de estas condiciones:
@@ -207,7 +213,7 @@ Cualquier valor desconocido, duplicado o inválido impide arrancar. Los tokens s
 - `resolve_work_package` exige cero tareas abiertas, cero aprobaciones pendientes o rechazadas y ticket no cerrado.
 - `report_blocker` cambia el estado solo si `blocked` está en `ITFLOW_STATUS_MAP` **y** el ticket es interno y sin contacto. Si no, solo añade la nota e informa de ello.
 - `create_document` y `update_document` solo trabajan con `client_id=0`.
-- `create_task` rechaza con `conflict` un nombre que ya exista en el ticket, para poder conciliar por nombre.
+- `create_task` rechaza con `conflict`, en `precheck`, un nombre que ya exista en el ticket, para poder conciliar por nombre.
 - `create_project` no acepta plantilla ni contacto. La plantilla va en `apply_project_template`.
 - `get_project_status` distingue tickets de tareas y usa `stats` de ITFlow.
 - `prepare_project_closure` devuelve `ready` y la lista de impedimentos, sin escribir.
