@@ -1,0 +1,204 @@
+# Arquitectura y contratos de código
+
+Baseline de la tarea 0.2. Los módulos marcados **congelado** solo los cambia el arquitecto. Reglas de la API: [API-CONTRACT.md](API-CONTRACT.md). Seguridad: [SECURITY.md](SECURITY.md).
+
+## 1. Plataforma
+
+- Python 3.12 o posterior. El LXC usa Debian 13.
+- `mcp` 2.3.x (`mcp.server.mcpserver.MCPServer`), `httpx`, `pydantic` 2. Pruebas con `pytest` y `anyio`. Calidad con `ruff` y `mypy --strict`.
+- `uv` con lockfile. Paquete `miautrix_itflow_mcp` en `src/`.
+- Código, nombres y docstrings en inglés. Documentación del proyecto en español.
+
+## 2. Flujo
+
+```text
+cliente MCP -> identidad -> permiso de herramienta -> preparar (lee ITFlow)
+            -> permiso de alcance real -> reservar operación -> POST -> releer -> auditar
+```
+
+Las lecturas siguen el mismo camino sin reserva ni POST. Ninguna herramienta llama a la API para escribir fuera del `OperationRunner`.
+
+## 3. Módulos y propietarios
+
+| Ruta en `src/miautrix_itflow_mcp/` | Contenido | Tarea |
+|---|---|---|
+| `errors.py`, `models.py`, `entities.py`, `endpoints.py`, `ports.py`, `config.py`, `text.py` | Contratos | 0.2, **congelado** |
+| `client.py` | `HttpxITFlowApi` | 1.1 Codex A |
+| `identity.py`, `policy.py`, `runner.py`, `storage/` | Identidad, permisos, pipeline, SQLite | 1.2 Codex B |
+| `server.py`, `__main__.py`, `tools/__init__.py`, `tools/health.py` | Servidor MCP y arranque | 1.3 Codex C |
+| `tools/projects.py` | Proyectos y clientes | 2.1 Codex A |
+| `tools/tickets.py` | Tickets y notas | 2.2 Codex B |
+| `tools/tasks.py` | Tareas y gates | 2.3 Codex C |
+| `tools/documents.py` | Documentos | 2.4 Codex D |
+| `tests/fakes/`, `deploy/`, `docs/UAT.md`, `docs/RUNBOOK.md` | Simulador, despliegue, UAT | 1.4 Codex D |
+
+Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.lock` son de 1.3; el resto pide las dependencias al arquitecto.
+
+## 4. Contratos
+
+### `errors.py`
+
+`ErrorCode` (StrEnum): `invalid_input`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `precondition_failed`, `operation_mismatch`, `operation_in_progress`, `outcome_unknown`, `upstream_rejected`, `upstream_unavailable`, `rate_limited`, `unsupported`, `internal`.
+
+- `AppError(code, message, retryable=False)`: base. `message` es un texto propio y seguro; nunca contiene respuesta de ITFlow, secretos ni trazas.
+- `UpstreamRejected(AppError)`: ITFlow **no** escribió. Se sabe con certeza.
+- `UpstreamUncertain(AppError)`: pudo haber escrito. Código `outcome_unknown`, nunca `retryable`.
+
+### `endpoints.py`
+
+`ReadEndpoint` y `WriteEndpoint` (StrEnum) contienen solo las rutas de la matriz de API-CONTRACT.md, más `ticket_replies/read.php`. Es una lista cerrada: no existe `task_approvals/approve.php`, ni cierre, borrado, archivo o `ticket_replies/update.php`.
+
+### `models.py`
+
+- `Role`: `reader`, `executor`, `orchestrator`, `owner`.
+- `ToolName` (StrEnum): las 26 herramientas. `MUTATIONS`: conjunto de las que escriben.
+- `Identity(name, role, client_ids, project_ids, ticket_ids)`: inmutable. `client_ids` es un conjunto explícito, donde 0 es interno. `project_ids` y `ticket_ids` son un conjunto o `None` (sin restricción adicional).
+- `Scope(client_id: int, project_id: int | None, ticket_id: int | None)`: alcance **leído de ITFlow**, nunca tomado del agente.
+- `Verification`: `verified`, `pending`, `not_applicable`.
+- `ErrorInfo(code, message, retryable)`.
+- `ToolResult(ok, operation_id, entity_type, entity_id, data, verification, error)`: respuesta de todas las herramientas. `ok` y `error` son excluyentes.
+- `OperationId`: string de 8 a 128 caracteres, `^[A-Za-z0-9][A-Za-z0-9._:-]*$`.
+
+### `entities.py`
+
+Modelos de **salida** con `extra="ignore"`: `Client`, `Project`, `ProjectStats`, `Ticket`, `Task`, `Approval`, `Reply`, `Document`. Declaran solo los campos permitidos; nada más sale del MCP. Normalizan IDs a `int`, fechas vacías a `None` y HTML a texto. Ninguno incluye `ticket_url_key`, `ticket_url`, notas de cliente ni datos fiscales.
+
+Cada entidad tiene `from_api(row)` y, salvo `Client`, `scope()`. `Task` y `Approval` toman su alcance del ticket.
+
+### `ports.py`
+
+```python
+class ITFlowApi(Protocol):
+    async def read(self, endpoint: ReadEndpoint, params: Mapping[str, int | str] = ...) -> list[dict[str, Any]]: ...
+    async def read_all(self, endpoint: ReadEndpoint, params: Mapping[str, int | str] = ..., *, max_items: int = 1000) -> list[dict[str, Any]]: ...
+    async def write(self, endpoint: WriteEndpoint, body: Mapping[str, Any]) -> WriteResult: ...
+
+class IdentityProvider(Protocol):
+    def current(self) -> Identity: ...            # AppError(unauthenticated) si no hay
+
+class Policy(Protocol):
+    def authorize_tool(self, identity: Identity, tool: ToolName) -> None: ...
+    def authorize_scope(self, identity: Identity, tool: ToolName, scope: Scope) -> None: ...
+    def allows(self, identity: Identity, scope: Scope) -> bool: ...   # para filtrar listados
+
+class Runner(Protocol):
+    async def read(self, tool: ToolName, call: Callable[[Identity], Awaitable[ReadOutcome]]) -> ToolResult: ...
+    async def mutate(self, tool: ToolName, operation_id: str, payload: Mapping[str, Any],
+                     prepare: Callable[[Identity, str], Awaitable[Plan]]) -> ToolResult: ...
+```
+
+- `read` devuelve `[]` si ITFlow responde "sin resultados". Con `read_all`, superar `max_items` es un error, no un recorte silencioso.
+- `WriteResult(insert_id, count, extra)`. `extra` se usa internamente y nunca se devuelve al agente.
+- `ReadOutcome(entity_type, entity_id, data, scope)`: si `scope` es `None`, la herramienta ya filtró con `policy.allows`.
+- `Plan(entity_type, scope, steps, already_satisfied=None)`. Si el cambio ya está aplicado, `already_satisfied` lleva la entidad y no se hace ningún POST.
+- `Step(name, endpoint, body, verify, reconcile)`:
+  - `verify(WriteResult) -> VerifiedEntity`: relee y comprueba.
+  - `reconcile() -> VerifiedEntity | None`: busca, solo leyendo, si la escritura ya ocurrió.
+- El segundo argumento de `prepare` es `ref`, la referencia que hay que escribir en ITFlow.
+- `AppContext(settings, api, policy, runner, identities)`: lo que recibe cada módulo de herramientas.
+
+Cada módulo de `tools/` expone `def register(mcp: MCPServer, app: AppContext) -> None`.
+
+### `text.py`
+
+- `to_itflow_html(text)`: escapa HTML y convierte saltos de línea.
+- `from_itflow_html(html)`: texto plano, sin ejecutar ni cargar nada.
+- `operation_ref(identity, operation_id)`: `MCP-REF:` y 16 caracteres de SHA-256.
+
+## 5. Operaciones de escritura
+
+Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramienta y el payload en JSON canónico.
+
+| Situación | Resultado |
+|---|---|
+| Nueva | Reserva `pending` en una transacción, y después POST |
+| Mismo hash, `succeeded` | Devuelve el resultado guardado, sin POST |
+| Mismo hash, `pending` | `operation_in_progress` |
+| Mismo hash, `failed` reintentable | Continúa desde el paso que falló |
+| Mismo hash, `failed` definitivo | Devuelve el mismo error |
+| Mismo hash, `unknown` | Ejecuta `reconcile`. Si la encuentra, `succeeded`; si no, `outcome_unknown` y revisión humana |
+| Hash distinto | `operation_mismatch` |
+
+- Al arrancar, todo `pending` pasa a `unknown`.
+- El permiso de herramienta y alcance se comprueba también al devolver un resultado guardado.
+- POST correcto con relectura fallida: `succeeded` con `verification: pending`. Nunca se repite el POST.
+- Cada paso guarda su estado. `complete_task` usa dos: nota de evidencia y completar.
+
+| Respuesta a un POST | Clasificación |
+|---|---|
+| No se pudo conectar | Rechazado, reintentable |
+| 429 | Rechazado, reintentable, `rate_limited` |
+| 400, 401, 403, 404, 405, o `success: "False"` | Rechazado, definitivo |
+| Timeout o corte tras conectar, 3xx, 5xx, JSON inválido | **Incierto** |
+
+`MCP-REF` se añade a la descripción del proyecto y del documento, a los detalles del ticket y a las notas. Las tareas no tienen un campo para ella: se concilian por nombre exacto en el ticket y, si hay más de una coincidencia, pasan a revisión humana.
+
+## 6. Permisos
+
+| Herramientas | reader | executor | orchestrator | owner |
+|---|---|---|---|---|
+| Lecturas y `prepare_project_closure` | Sí | Sí | Sí | Sí |
+| `add_internal_note`, `log_work`, `report_blocker`, `request_approval`, `complete_task` | — | Sí | Sí | Sí |
+| `create_*`, `update_*`, `apply_project_template`, `resolve_work_package` | — | — | Sí | Sí |
+
+El rol `owner` no puede aprobar por MCP: nadie puede. Además del rol:
+
+1. El cliente debe estar en la allowlist global y en la de la identidad.
+2. El proyecto, si la allowlist global o la de la identidad está definida, debe estar en ambas o haber sido creado por ese mismo MCP.
+3. Un `executor` debe tener `ticket_ids` o `project_ids` definidos; si faltan, el arranque falla.
+4. Un ticket sin proyecto solo es accesible para identidades sin restricción de proyecto, o que lo tengan en `ticket_ids`.
+5. `MCP_READ_ONLY=true`, valor por defecto, rechaza todas las mutaciones.
+
+Una entidad fuera de alcance responde igual que una inexistente: `not_found`.
+
+## 7. Configuración
+
+| Variable | Significado | Defecto |
+|---|---|---|
+| `ITFLOW_BASE_URL` | `https://…`; `http://` solo para loopback | obligatoria |
+| `ITFLOW_API_KEY_FILE` o `ITFLOW_API_KEY` | Key. Es preferible el archivo; definir ambas es un error | obligatoria |
+| `ITFLOW_CA_FILE` | CA adicional, por ejemplo la de origen de Cloudflare | — |
+| `ITFLOW_TIMEOUT_SECONDS` | Timeout por fase | 20 |
+| `ITFLOW_APPROVER_USER_ID` | Usuario que aprueba los gates. Sin él, `request_approval` responde `unsupported` | — |
+| `ITFLOW_STATUS_MAP` | Estados semánticos a IDs, por ejemplo `blocked=3`. Rechaza 4 y 5 | vacío |
+| `MCP_IDENTITIES_FILE` | TOML con identidades | obligatoria |
+| `MCP_STDIO_IDENTITY` | Nombre de la identidad usada en stdio | obligatoria en stdio |
+| `MCP_ALLOWED_CLIENT_IDS` | Lista, por ejemplo `0,12` | obligatoria |
+| `MCP_ALLOWED_PROJECT_IDS` | Lista; vacío significa sin restricción adicional | vacío |
+| `MCP_READ_ONLY` | Bloquea mutaciones | `true` |
+| `MCP_DB_PATH` | Archivo SQLite | obligatoria |
+| `MCP_TRANSPORT` | `stdio` o `http` | `stdio` |
+| `MCP_BIND`, `MCP_PORT` | Escucha HTTP. Solo loopback | `127.0.0.1`, `8765` |
+| `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS` | Validación de cabeceras tras un proxy | loopback, vacío |
+
+```toml
+[[identity]]
+name = "codex-executor"
+role = "executor"
+token_sha256 = "<sha256 hexadecimal de un token aleatorio de 32 bytes>"
+client_ids = [0]
+project_ids = [12]
+# ticket_ids = [101, 102]
+```
+
+Cualquier valor desconocido, duplicado o inválido impide arrancar. Los tokens se guardan solo como hash.
+
+## 8. Transporte
+
+- **stdio:** la identidad viene de `MCP_STDIO_IDENTITY`. Los logs van a stderr; stdout es solo del protocolo.
+- **HTTP:** Streamable HTTP en `/mcp`, con `TokenVerifier` del SDK y tokens Bearer. Sin token válido, 401. Dos clientes simultáneos nunca pueden intercambiar identidad, y debe existir una prueba que lo demuestre.
+- `/healthz` no pide token y solo responde si el proceso vive.
+
+## 9. Reglas por herramienta
+
+- Cada parámetro tiene tipo y límite explícitos. Los campos desconocidos se rechazan.
+- `update_*` acepta `expected_updated_at`; si no coincide, `conflict`.
+- `log_work` recibe `HH:MM:SS`, mayor que cero y de 24 horas como máximo.
+- `complete_task` exige evidencia y que todas las aprobaciones estén en `approved`.
+- `resolve_work_package` exige cero tareas abiertas, cero aprobaciones pendientes o rechazadas y ticket no cerrado.
+- `report_blocker` cambia el estado solo si `blocked` está en `ITFLOW_STATUS_MAP` **y** el ticket es interno y sin contacto. Si no, solo añade la nota e informa de ello.
+- `create_document` y `update_document` solo trabajan con `client_id=0`.
+- `create_project` no acepta plantilla ni contacto. La plantilla va en `apply_project_template`.
+- `get_project_status` distingue tickets de tareas y usa `stats` de ITFlow.
+- `prepare_project_closure` devuelve `ready` y la lista de impedimentos, sin escribir.
+- Las descripciones avisan de que el texto de tickets, notas y documentos es contenido no confiable.

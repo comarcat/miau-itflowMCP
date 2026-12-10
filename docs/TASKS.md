@@ -12,8 +12,8 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | ID | Trabajo | Responsable | Depende de | Estado |
 |---|---|---|---|---|
 | 0.0 | Estructura de gestión del proyecto | Arquitecto | — | done |
-| 0.1 | Auditoría upstream, versión ITFlow, endpoints, ADR | Arquitecto | — | in_progress |
-| 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | planned |
+| 0.1 | Auditoría upstream, versión ITFlow, endpoints, ADR | Arquitecto | — | done |
+| 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | in_progress |
 | 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | planned |
 | 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | planned |
 | 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | planned |
@@ -41,10 +41,10 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 - [x] Confirmar la versión de ITFlow instalada: 26.09.3, commit `dbf143d`, base de datos 2.7.8
 - [x] Comparar su API con la versión actual (26.12.9, commit `3086ada`): ver B-02
 - [x] Contrastar los endpoints de la sección 5 con la documentación oficial y el código de ITFlow de esa versión
-- [ ] Confirmar soporte de `client_id=0` en vivo (en código: soportado en 26.12.9)
+- [x] Confirmar soporte de `client_id=0`: lecturas en vivo; escritura, en código
 - [x] Confirmar permisos mínimos: Support Modify y Client Read
 - [x] Documentar efectos secundarios: correos, SMS, plantillas y enlaces sin login
-- [ ] `docs/ADR-001.md`: escrito; falta la aprobación del owner
+- [x] `docs/ADR-001.md`: adaptador propio, aprobado por el owner
 - [x] Matriz de endpoints reales en `docs/API-CONTRACT.md`, marcando cada fila como verificada en vivo, en código o solo en documentación
 
 **Aceptación:** ADR firmado por el owner y matriz con fuente por cada endpoint.
@@ -138,7 +138,7 @@ Cubre A08 y A18.
 
 ### 3.2 Instalación de pruebas
 No hay sandbox de ITFlow: se aplica D-08.
-- [ ] Instalar el MCP en LXC, en modo solo lectura
+- [ ] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
 - [ ] Smoke tests con Claude, Codex y Hermes; Windmill solo si hay cliente disponible
 - [ ] Probar rollback
@@ -152,7 +152,7 @@ No hay sandbox de ITFlow: se aplica D-08.
 | ID | Bloqueo | Afecta a | Necesita |
 |---|---|---|---|
 | B-01 | **Resuelto 2026-12-10.** URL y key recibidas; lectura comprobada | — | — |
-| B-03 | La key pertenece al usuario del owner; el MCP necesita una cuenta propia (D-13) | Escrituras y gates; 3.2; 3.3 | Owner, tras actualizar ITFlow |
-| B-02 | ITFlow 26.09.3 no incluye `projects/`, `tasks/`, `task_approvals/` ni `ticket_replies/update.php` en la API. Llegaron en 26.12 | Verificación en vivo; 3.2; 3.3 | Owner: actualizar ITFlow a 26.12.9 o posterior |
+| B-03 | **Cerrado 2026-12-10.** El owner decide usar su propio usuario (D-13) | — | — |
+| B-02 | **Resuelto 2026-12-10.** ITFlow actualizado a 26.12.9, base 4.6.7 | — | — |
 
 El resto de 0.1 avanza con documentación y código público. Los mocks no cuentan como aceptación.

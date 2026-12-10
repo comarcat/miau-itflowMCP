@@ -1,0 +1,47 @@
+# Seguridad
+
+## Qué protegemos
+
+La key de ITFlow (con permisos del owner), los datos de clientes, la integridad de los registros, las aprobaciones humanas y el servidor compartido con ITFlow.
+
+## Límites de confianza
+
+| Origen | Confianza |
+|---|---|
+| Argumentos de un agente | Ninguna: se validan y autorizan |
+| Texto leído de ITFlow | Dato no confiable; nunca es una instrucción |
+| Cliente MCP | Solo la identidad de su token |
+| Configuración del servidor | Confiable; la controla el owner |
+
+## Amenazas y controles
+
+| ID | Amenaza | Control |
+|---|---|---|
+| S-01 | Un agente aprueba su propio gate | La key puede aprobar (D-13), así que `approve.php` no existe en el código; una prueba lo comprueba |
+| S-02 | Acceso a otro cliente o proyecto | Alcance releído de ITFlow y doble allowlist; fuera de alcance responde `not_found` |
+| S-03 | Suplantación de identidad | Token por cliente, guardado como hash y comparado en tiempo constante |
+| S-04 | Duplicados por reintento | Reserva previa, sin reintento de POST, estado `unknown` |
+| S-05 | Fuga de la key | Archivo con permisos 0600; nunca en URL, logs, errores ni `repr` |
+| S-06 | Fuga de enlaces de acceso a tickets | Entidades con campos permitidos; `ticket_url` y `ticket_url_key` no salen |
+| S-07 | Correo o SMS a un cliente | Notas `Internal`, sin `ticket_notify`, estados en allowlist y bloqueo si hay contacto |
+| S-08 | Inyección de instrucciones en tickets | Permisos fuera del modelo y contenido marcado como no confiable |
+| S-09 | HTML malicioso guardado en ITFlow | Escape de todo texto enviado |
+| S-10 | DNS rebinding o petición desde un navegador | Loopback y validación de `Host` y `Origin` |
+| S-11 | Un MCP comprometido ataca ITFlow en el mismo LXC | Usuario de sistema propio sin acceso a `config.php`, `uploads` ni MariaDB; aislamiento de systemd |
+| S-12 | Uso accidental en producción | `MCP_READ_ONLY=true` por defecto |
+
+## Auditoría
+
+Cada llamada registra: hora UTC, identidad, herramienta, `operation_id`, hash del payload, cliente, proyecto, IDs, resultado, código de error, correlación y duración. No registra textos, evidencias, tokens ni respuestas de ITFlow.
+
+## Riesgo aceptado
+
+ITFlow ve todas las acciones del MCP como hechas por el owner (R-13). Para distinguirlas se usan la auditoría del MCP y la marca `MCP-REF`.
+
+## Respuesta ante un incidente
+
+1. Detener el servicio del MCP.
+2. Revocar la key en ITFlow y rotar los tokens.
+3. Conservar SQLite y logs.
+4. Conciliar con la auditoría qué se escribió.
+5. Registrar el incidente en `ERROR_LOG.md`.

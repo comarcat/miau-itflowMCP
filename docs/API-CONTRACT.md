@@ -2,7 +2,7 @@
 
 Objetivo: ITFlow **26.12.9**, commit `3086ada`. Extraído del código fuente el 2026-12-10. Las referencias `archivo:línea` son relativas a la raíz de ITFlow.
 
-**Estado de verificación:** verificado **en código** con una segunda revisión independiente, no en vivo. La instancia del owner es 26.09.3 y no tiene parte de estos endpoints (B-02).
+**Estado de verificación:** verificado **en código** con una segunda revisión independiente, no en vivo. La instancia del owner se actualizó el 2026-12-10 a 26.12.9 (`3086ada`, base 4.6.7), la misma versión de este contrato. En ella solo se han probado lecturas.
 
 ## 1. Reglas comunes
 
@@ -47,7 +47,7 @@ Ningún endpoint usado por el MCP requiere nivel 3 (Full).
 
 ## 2. Matriz de endpoints
 
-Todos existen en 26.12.9. La columna 26.09.3 indica la versión instalada por el owner.
+Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de versiones antiguas.
 
 26.09.3 valida mucho menos: edita y responde tickets cerrados, acepta cualquier estado y no admite `document_markdown`. Por eso el MCP no escribirá en ella (C-15).
 
@@ -174,7 +174,7 @@ Todos existen en 26.12.9. La columna 26.09.3 indica la versión instalada por el
 | C-04 | Validar longitudes, fechas, prioridad y duración: ITFlow corrige o recorta sin avisar |
 | C-05 | Notas siempre `Internal`; nunca enviar `ticket_notify` |
 | C-06 | `request_approval` solo con `internal` + `specific` y un aprobador fijado en la configuración |
-| C-07 | La cuenta del MCP debe ser distinta de la del aprobador |
+| C-07 | La key pertenece al usuario del owner (D-13), que también aprueba. El gate se pide como `specific` a ese usuario, se aprueba **solo en la UI** y el código no contiene ninguna ruta a `approve.php`. ITFlow no avisa de estos gates: el MCP devuelve el enlace o la referencia al agente |
 | C-08 | `resolve_work_package` comprueba antes todas las tareas y aprobaciones |
 | C-09 | Cambiar de estado solo a IDs incluidos en la configuración; por defecto, no se cambia |
 | C-10 | `create_document` solo con `client_id=0` en v0.1, hasta poder controlar la visibilidad |
@@ -186,7 +186,7 @@ Todos existen en 26.12.9. La columna 26.09.3 indica la versión instalada por el
 
 ## 5. Pendiente de verificar en vivo
 
-- Tickets, tareas y documentos con `client_id=0`.
+- Escritura de tickets, tareas y documentos con `client_id=0`.
 - Nombres e IDs de los estados de ticket del owner, y cuáles avisan al cliente.
 - Si los SMS a clientes están configurados.
 - Acciones propias en `functions/custom/custom_action_handler.php`.
@@ -194,7 +194,9 @@ Todos existen en 26.12.9. La columna 26.09.3 indica la versión instalada por el
 
 ## 6. Comprobaciones hechas en la instancia real
 
-2026-12-10, solo GET, sobre ITFlow 26.09.3:
+2026-12-10, solo GET, sobre ITFlow 26.12.9 y con la key en `X-API-Key`: `clients`, `projects`, `tickets`, `tasks`, `ticket_replies`, `documents` y `technicians` responden 200; con `client_id=0` también. No hay proyectos ni tickets todavía.
+
+Antes de actualizar, sobre 26.09.3:
 
 | Llamada | Resultado |
 |---|---|

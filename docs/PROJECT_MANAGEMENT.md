@@ -125,7 +125,7 @@ Probabilidad (P) e impacto (I): B baja, M media, A alta.
 | ID | Riesgo | P | I | Respuesta | Responsable | Estado |
 |---|---|---|---|---|---|---|
 | R-01 | `vault/` está dentro de OneDrive y se sincroniza en texto plano | A | A | El owner decide mantenerlo: el OneDrive es personal. Claves con permisos mínimos y rotación | Owner | Aceptado |
-| R-02 | **Ocurrido.** ITFlow instalado es 26.09.3 y no tiene la API de proyectos, tareas ni aprobaciones | A | A | Actualizar ITFlow (B-02). Contratos contra 26.12.9; `itflow_health` informará de los endpoints ausentes | Owner | Abierto |
+| R-02 | La versión de ITFlow no coincide con el contrato | B | A | Resuelto: instalada 26.12.9, igual que el contrato. C-15 protege ante cambios futuros | Arquitecto | Cerrado |
 | R-03 | No hay entorno de pruebas; la validación real será en producción | A | A | D-08: mocks, luego solo lectura, backup, y escritura limitada al proyecto piloto | Owner | Abierto |
 | R-04 | Faltan endpoints para alguna herramienta | M | M | Registrar el bloqueo y retirar esa capacidad; no tocar core ni base de datos | Arquitecto | Abierto |
 | R-05 | Los proyectos internos exigen una cuenta con acceso a todos los clientes | M | A | Allowlist en el MCP y aceptación explícita del owner | Owner | Abierto |
@@ -134,8 +134,10 @@ Probabilidad (P) e impacto (I): B baja, M media, A alta.
 | R-08 | Instrucciones maliciosas en tickets o documentos | M | A | Tratar el contenido como datos; policy fuera del modelo | Codex B | Abierto |
 | R-09 | Conflictos entre agentes en paralelo | M | M | Worktrees, propiedad de archivos y contratos congelados | Arquitecto | Abierto |
 | R-10 | OneDrive bloquea o corrompe `.git`, entornos virtuales o SQLite | M | M | Trabajo activo en `D:\Projects\miau-itflowMCP\`; copia en GitHub privado | Arquitecto | Mitigado |
-| R-11 | La actualización de ITFlow falla a medias: aplica migraciones de la base 2.7.8 a la 4.6.7 | M | A | Snapshot del servidor y backup de ITFlow antes; comprobar PHP 8.2 o posterior | Owner | Abierto |
+| R-11 | La actualización de ITFlow falla a medias | — | — | Actualización completada por el owner, con snapshot | Owner | Cerrado |
 | R-12 | La API contacta a clientes por SMS o correo, o devuelve enlaces sin login | M | A | Reglas C-05, C-09, C-11 y C-14 de [API-CONTRACT.md](API-CONTRACT.md) | Arquitecto | Abierto |
+| R-13 | El MCP actúa con los permisos del owner: ITFlow no frena un fallo del MCP y la auditoría de ITFlow no distingue a la persona del agente | M | A | Lista cerrada de endpoints sin `approve`, allowlist, auditoría propia por identidad y referencia `MCP-REF` en cada escritura | Owner | Aceptado |
+| R-14 | Compartir LXC: un fallo del MCP consume recursos o expone ITFlow | B | A | Usuario propio, límites y aislamiento de systemd, escucha solo en localhost, snapshot | Arquitecto | Abierto |
 
 ## 8. Comunicaciones
 
@@ -170,9 +172,10 @@ Toda ampliación de alcance necesita aprobación del owner. Una solicitud indica
 | D-09 | 2026-12-10 | Repo en OneDrive, trabajo activo en `D:\Projects\miau-itflowMCP\` y remoto privado en GitHub | El owner quiere protegerse de pérdidas de trabajo | Aprobada |
 | D-10 | 2026-12-10 | Commit a `main` y push por cada grupo de cambios validado | Instrucción del owner | Aprobada |
 | D-11 | 2026-12-10 | Los contratos se fijan contra ITFlow 26.12.9 (`3086ada`); mínimo soportado: 26.12 | Es la primera serie con los endpoints necesarios | Aprobada |
-| D-12 | 2026-12-10 | Adaptador propio, sin fork ([ADR-001](ADR-001.md)) | El proyecto existente reintenta POST y no tiene identidad ni roles | Propuesta |
-| D-13 | 2026-12-10 | El MCP usa un usuario de ITFlow propio, distinto del owner | Con la cuenta del owner, el MCP podría aprobar sus propios gates y sus acciones quedarían a nombre del owner | Propuesta |
-| D-14 | 2026-12-10 | En v0.1 solo se crean documentos internos (`client_id=0`) | Los de clientes quedarían visibles en su portal | Propuesta |
+| D-12 | 2026-12-10 | Adaptador propio, sin fork ([ADR-001](ADR-001.md)) | El proyecto existente reintenta POST y no tiene identidad ni roles | Aprobada |
+| D-13 | 2026-12-10 | El MCP usa el usuario de ITFlow del owner | Decisión del owner. Se había propuesto una cuenta separada; el riesgo residual es R-13 | Aprobada |
+| D-14 | 2026-12-10 | En v0.1 solo se crean documentos internos (`client_id=0`) | Los de clientes quedarían visibles en su portal | Aprobada |
+| D-15 | 2026-12-10 | El MCP se instala en el mismo LXC que ITFlow | Instrucción del owner; se aísla con usuario de sistema propio y sin acceso a los archivos de ITFlow | Aprobada |
 
 ## 11. Cierre
 
