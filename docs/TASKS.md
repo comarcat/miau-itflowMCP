@@ -17,8 +17,9 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | done |
 | 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | done |
 | 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress |
-| 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | in_progress |
+| 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
+| 2.0 | Banco de pruebas común de las herramientas | Codex D | 1.2, 1.3, 1.4 | in_progress |
 | 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | planned |
 | 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | planned |
 | 2.3 | Tareas, gates, validación de cierre | Codex C | 1.1, 1.2 | planned |
@@ -98,10 +99,10 @@ En curso una ronda corta: tope del apagado cuando SQLite está ocupado y pruebas
 **Aceptación:** `tools/list` y `tools/call` responden con mock. Cubre A01 en simulación.
 
 ### 1.4 ITFlow simulado — Codex D
-- [ ] Respuestas por endpoint según la matriz 0.1 y el código PHP de ITFlow
-- [ ] Rechaza lo mismo que ITFlow: campos obligatorios, permisos y referencias inexistentes
+- [x] Respuestas por endpoint según la matriz 0.1 y el código PHP de ITFlow
+- [x] Rechaza lo mismo que ITFlow: campos obligatorios, permisos y referencias inexistentes
 
-**Aceptación:** un MCP con errores de contrato falla contra el simulador.
+**Aceptación:** un MCP con errores de contrato falla contra el simulador. Revisado por Sonnet en tres rondas; commit `31401fb`.
 
 ### 1.4b Operación y UAT — Codex E
 - [ ] Instalador idempotente, unit systemd, actualización y rollback

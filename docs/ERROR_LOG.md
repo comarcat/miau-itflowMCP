@@ -18,7 +18,7 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-004 | 2026-12-10 | 1.2 | Alta | Una operación `unknown` podía volver a enviarse y duplicar datos | Resuelto (`502e9a8`) |
 | ERR-005 | 2026-12-10 | 1.3 | Alta | Al detener el servicio se cortaba sin cerrar la base de datos ni las operaciones en curso | En corrección |
 | ERR-006 | 2026-12-10 | 1.3 | Media | Un token puesto en la URL quedaba en el registro de accesos | En corrección |
-| ERR-007 | 2026-12-10 | 1.4 | Alta | El simulador aceptaba peticiones que ITFlow rechaza, y ocultaba errores del MCP | Resuelto (`d7fa917`), pendiente de integrar |
+| ERR-007 | 2026-12-10 | 1.4 | Alta | El simulador aceptaba peticiones que ITFlow rechaza, y ocultaba errores del MCP | Resuelto (`d7fa917`) |
 | ERR-008 | 2026-12-10 | 1.4b | Alta | El servicio instalado no podía leer su clave y el rollback automático no funcionaba | En corrección |
 | ERR-009 | 2026-12-10 | 1.2 | Alta | Tras una caída entre dos pasos, la operación no podía terminar y empujaba a duplicar la nota | Resuelto (`b746415`) |
 | ERR-010 | 2026-12-10 | 1.2 | Media | Con la base de datos ocupada, el apagado tardaba 32 s | En corrección |
