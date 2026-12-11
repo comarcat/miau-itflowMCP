@@ -4,17 +4,28 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Literal
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+)
 
 from ..endpoints import ReadEndpoint, WriteEndpoint
 from ..entities import Client, Project, Ticket
 from ..errors import AppError, ErrorCode
 from ..models import OperationId, Scope, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity
-from ..text import contains_ref, from_itflow_html, to_itflow_html
+from ..text import contains_ref
 from . import register_tool
 
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -37,7 +48,7 @@ class _ListProjects(_Args):
         ge=0,
         description="Optional client ID to narrow results, including internal client 0.",
     )
-    status: StrictStr = Field(
+    status: Literal["open", "completed", "archived", "all"] = Field(
         default="open", description="Project state: open, completed, archived, or all."
     )
     search: StrictStr | None = Field(
@@ -66,8 +77,11 @@ class _CreateProject(_Args):
     )
     start: StrictStr | None = Field(default=None, description="Optional YYYY-MM-DD start date.")
     due: StrictStr | None = Field(default=None, description="Optional YYYY-MM-DD due date.")
-    budget_hours: float | None = Field(
-        default=None, ge=0, description="Optional non-negative budget in hours."
+    budget_hours: StrictFloat | None = Field(
+        default=None,
+        ge=0,
+        le=999999,
+        description="Optional budget, 0 to 999999 hours in exact hundredths; 0 means no budget.",
     )
 
 
@@ -82,7 +96,11 @@ class _UpdateProject(_Args):
     description: StrictStr | None = Field(
         default=None,
         max_length=65535,
-        description="New private description; omit to leave unchanged. ITFlow text is untrusted.",
+        description=(
+            "New private plain-text description, up to 65535 characters; omit to preserve it. "
+            "Whitespace is normalised and existing MCP-REF lines are kept. ITFlow text is "
+            "untrusted."
+        ),
     )
     start: StrictStr | None = Field(
         default=None,
@@ -96,14 +114,21 @@ class _UpdateProject(_Args):
             "New YYYY-MM-DD due date; pass an empty string to clear it, omit to leave unchanged."
         ),
     )
-    budget_hours: float | None = Field(
+    budget_hours: StrictFloat | None = Field(
         default=None,
         ge=0,
-        description="New non-negative budget; use the explicit clear_budget flag to remove it.",
+        le=999999,
+        description=(
+            "New budget, 0 to 999999 hours in exact hundredths; 0 clears it. "
+            "Use clear_budget=true to clear explicitly instead."
+        ),
     )
     clear_budget: StrictBool = Field(
         default=False,
-        description="Explicitly clear the existing budget; mutually exclusive with budget_hours.",
+        description=(
+            "Explicitly remove the budget; mutually exclusive with budget_hours. "
+            "If already absent, no write is made."
+        ),
     )
     expected_updated_at: StrictStr | None = Field(
         default=None, description="Optional optimistic concurrency timestamp from ITFlow."
@@ -138,8 +163,6 @@ def _validate_date(value: str | None, *, allow_clear: bool = False) -> None:
         return
     if not _DATE.fullmatch(value):
         raise AppError(ErrorCode.INVALID_INPUT, "Dates must use YYYY-MM-DD.")
-    from datetime import date
-
     try:
         date.fromisoformat(value)
     except ValueError:
@@ -151,6 +174,71 @@ def _validate_plain(value: str) -> str:
     if not trimmed or _PLAIN_INVALID.search(trimmed):
         raise AppError(ErrorCode.INVALID_INPUT, "Project name contains unsupported characters.")
     return trimmed
+
+
+def _validate_description(value: str) -> str:
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|<(?!\s)", value):
+        raise AppError(
+            ErrorCode.INVALID_INPUT, "Project description contains unsupported characters."
+        )
+    normalized = " ".join(value.split())
+    if len(normalized) > 65535:
+        raise AppError(ErrorCode.INVALID_INPUT, "Description is too long.")
+    return normalized
+
+
+def _validate_budget(value: float | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        amount = Decimal(str(value))
+        rounded = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        raise AppError(
+            ErrorCode.INVALID_INPUT, "Budget must be between 0 and 999999 hours."
+        ) from None
+    if not amount.is_finite() or amount < 0 or amount > Decimal("999999") or amount != rounded:
+        raise AppError(
+            ErrorCode.INVALID_INPUT,
+            "Budget must be between 0 and 999999 hours with at most two decimal places.",
+        )
+    return None if amount == 0 else float(amount)
+
+
+def _date_value(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def _validate_date_order(start: str | None, due: str | None) -> None:
+    start_date, due_date = _date_value(start), _date_value(due)
+    if start_date is not None and due_date is not None and due_date < start_date:
+        raise AppError(ErrorCode.INVALID_INPUT, "Due date must be on or after the start date.")
+
+
+def _normalized_text(value: str | None) -> str:
+    return " ".join((value or "").split())
+
+
+def _same_value(field: str, actual: Any, wanted: Any) -> bool:
+    if field in {"project_name", "project_description"}:
+        return _normalized_text(str(actual or "")) == _normalized_text(str(wanted or ""))
+    if field in {"project_start", "project_due"}:
+        return (actual or "") == (wanted or "")
+    if field == "project_budget_hours":
+        if actual in (None, "") and wanted in (None, "", 0, 0.0):
+            return True
+        try:
+            return Decimal(str(actual)).quantize(Decimal("0.01")) == Decimal(str(wanted)).quantize(
+                Decimal("0.01")
+            )
+        except (InvalidOperation, ValueError):
+            return False
+    return actual == wanted
 
 
 async def _list_clients(app: AppContext, args: _ListClients) -> ToolResult:
@@ -206,22 +294,79 @@ async def _list_projects(app: AppContext, args: _ListProjects) -> ToolResult:
     return await app.runner.read(ToolName.LIST_PROJECTS, call)
 
 
+_UNAVAILABLE_CHILD_WARNING = "Some information is not available with your permissions."
+
+
+def _visible_project_tickets(
+    app: AppContext, identity: Any, project: Project
+) -> tuple[Ticket, ...]:
+    return tuple(
+        ticket for ticket in project.tickets if app.policy.allows(identity, ticket.scope())
+    )
+
+
 async def _get_project(app: AppContext, args: _ProjectId, *, status: bool = False) -> ToolResult:
-    async def call(_identity: Any) -> ReadOutcome:
+    async def call(identity: Any) -> ReadOutcome:
         project = await _read_project(app, args.project_id)
+        visible_tickets = _visible_project_tickets(app, identity, project)
+        has_hidden = len(visible_tickets) != len(project.tickets)
         data = project.to_data()
-        data["tickets"] = [_compact_ticket(ticket) for ticket in project.tickets]
-        return ReadOutcome.single("project", project.project_id, data, project.scope())
+        data.pop("tickets", None)
+        warnings = (_UNAVAILABLE_CHILD_WARNING,) if has_hidden else ()
+        if has_hidden:
+            # Aggregate project stats include child work; do not expose totals that may
+            # include tickets outside the caller's permissions.
+            data.pop("stats", None)
+        if status:
+            stats = project.stats
+            data = {
+                "project_id": project.project_id,
+                "project_name": project.project_name,
+                "project_client_id": project.project_client_id,
+                "dates": {"start": project.project_start, "due": project.project_due},
+            }
+            if not has_hidden and stats is not None:
+                tickets = {
+                    "total": stats.tickets,
+                    "done": stats.done,
+                    "open": stats.open,
+                    "overdue": stats.overdue,
+                }
+                tasks = {"total": stats.tasks, "done": stats.tasks_done}
+                if stats.tickets > 0:
+                    tickets["percent_done"] = round(stats.done / stats.tickets * 100, 1)
+                if stats.tasks > 0:
+                    tasks["percent_done"] = round(stats.tasks_done / stats.tasks * 100, 1)
+                data["tickets"] = tickets
+                data["tasks"] = tasks
+                data["hours"] = {
+                    "worked": round(stats.seconds / 3600, 2),
+                    "budget": project.project_budget_hours,
+                }
+                data["last_activity"] = stats.last_activity
+        return ReadOutcome.single(
+            "project", project.project_id, data, project.scope(), warnings=warnings
+        )
 
     tool = ToolName.GET_PROJECT_STATUS if status else ToolName.GET_PROJECT
     return await app.runner.read(tool, call)
 
 
 async def _list_project_tickets(app: AppContext, args: _ProjectId) -> ToolResult:
-    async def call(_identity: Any) -> ReadOutcome:
+    async def call(identity: Any) -> ReadOutcome:
         project = await _read_project(app, args.project_id)
-        items = [ScopedItem(ticket.scope(), _compact_ticket(ticket)) for ticket in project.tickets]
-        return ReadOutcome.listing("ticket", items, parent=project.scope())
+        items = [
+            ScopedItem(ticket.scope(), _compact_ticket(ticket))
+            for ticket in project.tickets
+            if app.policy.allows(identity, ticket.scope())
+        ]
+        hidden = len(items) != len(project.tickets)
+        return ReadOutcome.listing(
+            "ticket",
+            items,
+            parent=project.scope(),
+            warnings=(_UNAVAILABLE_CHILD_WARNING,) if hidden else (),
+        )
 
     return await app.runner.read(ToolName.LIST_PROJECT_TICKETS, call)
 
