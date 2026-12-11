@@ -28,8 +28,11 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-014 | 2026-12-10 | 1.2 | Alta | En operaciones de varios pasos se podía responder «hecho» sin saber si el último paso llegó a ITFlow | Resuelto (`d0e4777`) |
 | ERR-015 | 2026-12-10 | 2.1 | Alta | El mensaje de error revelaba que existía un proyecto de otro cliente | En corrección |
 | ERR-016 | 2026-12-10 | 2.1 | Alta | Un proyecto interno mostraba tickets y totales de otros clientes | En corrección |
+| ERR-017 | 2026-12-10 | 1.2 | Media | En un caso raro, una operación de varios pasos respondía «hecho» con el ID de un paso anterior | Resuelto (`d31f8f7`) |
+| ERR-018 | 2026-12-10 | 0.2e | Baja | El aviso «no se pudo registrar» podía perderse si ya había diez avisos | Resuelto (`d31f8f7`) |
+| ERR-019 | 2026-12-11 | 2.4 | Alta | Un documento podía incluir imágenes externas que se cargan al abrirlo en ITFlow | En corrección |
 
-Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013 y ERR-014, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
+Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 
 ## Plantilla
 

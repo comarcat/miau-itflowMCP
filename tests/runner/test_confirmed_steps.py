@@ -8,6 +8,8 @@ without sending any accepted or uncertain step again.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from miautrix_itflow_mcp.endpoints import WriteEndpoint
@@ -66,7 +68,7 @@ class World:
         if mode == "plain":
             self.consumed.append(name)
             raise RuntimeError("boom")
-        return WriteResult(body["id"], 1)
+        return WriteResult(body.get("id"), 1)
 
 
 class FaultDB(Database):
@@ -79,7 +81,7 @@ class FaultDB(Database):
         await super().set_step(identity, op_id, name, status, *args, **kwargs)
 
 
-def build_plan(world, count):
+def build_plan(world, count, *, no_id_last=False, many_warnings=None):
     steps = []
     for index in range(count):
         name = f"s{index}"
@@ -93,6 +95,10 @@ def build_plan(world, count):
                 raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "Read failed.", True)
             if fault == "unverified":
                 return VerifiedEntity(entity_id, {"id": entity_id}, False, (WARN,))
+            if fault == "cancel":
+                raise asyncio.CancelledError
+            if many_warnings and name == "s0":
+                return VerifiedEntity(entity_id, {"id": entity_id}, False, many_warnings)
             return VerifiedEntity(entity_id, {"id": entity_id})
 
         async def reconcile(name=name, entity_id=entity_id):
@@ -104,7 +110,9 @@ def build_plan(world, count):
             Step(
                 name,
                 next(iter(WriteEndpoint)),
-                {"step": name, "id": entity_id},
+                {"step": name}
+                if no_id_last and index == count - 1
+                else {"step": name, "id": entity_id},
                 verify,
                 reconcile,
             )
@@ -262,3 +270,125 @@ async def test_reconciled_step_with_recording_failure_is_ok_only_if_it_is_the_la
         assert await step_states(db, count) == ["succeeded"] * count
         await runner.shutdown()
         await db.close()
+
+
+async def _plain_setup(tmp_path, count, *, no_id_last=False, many_warnings=None):
+    world = World()
+    db = FaultDB(tmp_path / "matrix.sqlite")
+    await db.start()
+    runner = OperationRunner(IDs(), Policy(), world, db)
+    plan = build_plan(world, count, no_id_last=no_id_last, many_warnings=many_warnings)
+
+    async def prepare(identity, ref):
+        return plan
+
+    return world, db, runner, prepare
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count", [2, 3])
+@pytest.mark.parametrize("fault", ["rec_written", "verify_raises", "cancel"])
+async def test_last_step_without_id_never_returns_an_earlier_entity(tmp_path, count, fault):
+    world, db, runner, prepare = await _plain_setup(tmp_path, count, no_id_last=True)
+    last = f"s{count - 1}"
+    if fault == "rec_written":
+        db.fail_once = (last, "written")
+    elif fault == "rec_succeeded":
+        db.fail_once = (last, "succeeded")
+    else:
+        world.verify_faults[last] = fault
+    first = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    assert not first.ok and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert first.entity_id is None and first.data is None
+    message = first.error.message
+    if "Known entity ID" in message:
+        assert f"step 's{count - 2}'" in message
+    second = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    assert second.ok and second.entity_id == 10 + count - 1
+    assert world.posts == {f"s{k}": 1 for k in range(count)}
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_unknown_message_names_the_step_of_the_known_entity(tmp_path):
+    world, db, runner, prepare = await _plain_setup(tmp_path, 2)
+    world.modes["s1"] = "lost"
+    first = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    assert not first.ok and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert "Known entity ID: 10 (step 's0')." in first.error.message
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_fixed_warnings_survive_the_limit_of_ten(tmp_path):
+    from miautrix_itflow_mcp.runner import WARNING_UNRECORDED
+
+    many = tuple(f"other warning {i}" for i in range(12))
+    world, db, runner, prepare = await _plain_setup(tmp_path, 2, many_warnings=many)
+    world.verify_faults["s1"] = "verify_raises"
+    first = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    assert first.ok and len(first.warnings) == 10
+    assert first.warnings[-1] == WARNING_UNREAD and first.warnings[:9] == many[:9]
+    assert dump(await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)) == dump(first)
+    await runner.shutdown()
+    await db.close()
+
+    sub = tmp_path / "unrecorded"
+    sub.mkdir()
+    world, db, runner, prepare = await _plain_setup(sub, 2, many_warnings=many)
+    db.fail_once = ("s1", "succeeded")
+    result = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    assert result.ok and len(result.warnings) == 10
+    assert result.warnings[-1] == WARNING_UNRECORDED and result.warnings[:9] == many[:9]
+    await runner.shutdown()
+    await db.close()
+
+
+def test_clean_reserves_room_for_both_fixed_warnings_and_keeps_order():
+    from miautrix_itflow_mcp.runner import WARNING_UNRECORDED, _clean
+
+    others = tuple(f"w{i}" for i in range(30))
+    result = _clean((*others[:5], WARNING_UNREAD, *others[5:], WARNING_UNRECORDED))
+    assert len(result) == 10
+    assert result == (*others[:5], WARNING_UNREAD, *others[5:8], WARNING_UNRECORDED)
+    assert max(len(WARNING_UNREAD), len(WARNING_UNRECORDED)) <= 200
+    assert _clean((WARNING_UNREAD, WARNING_UNREAD)) == (WARNING_UNREAD,)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count", [2, 3])
+async def test_last_step_without_id_recorded_late_returns_only_its_own_entity(tmp_path, count):
+    _world, db, runner, prepare = await _plain_setup(tmp_path, count, no_id_last=True)
+    db.fail_once = (f"s{count - 1}", "succeeded")
+    first = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    # verify re-read the last step itself, so its own entity may be returned.
+    assert first.ok and first.entity_id == 10 + count - 1
+    assert first.verification is Verification.PENDING
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", RECORD_FAULTS)
+async def test_recording_failure_message_names_the_step_of_the_entity(tmp_path, fault):
+    _world, db, runner, prepare = await _plain_setup(tmp_path, 2)
+    db.fail_once = ("s0", "written" if fault == "rec_written" else "succeeded")
+    first = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    assert not first.ok
+    assert "Known entity ID: 10 (step 's0')." in first.error.message
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_cancel_at_last_step_keeps_earlier_warnings_in_the_failure(tmp_path):
+    world, db, runner, prepare = await _plain_setup(tmp_path, 2, no_id_last=True)
+    world.verify_faults["s0"] = "unverified"
+    world.verify_faults["s1"] = "cancel"
+    first = await runner.mutate(TOOL, "matrix-op-0001", PAYLOAD, prepare)
+    assert not first.ok and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert first.warnings == (WARN,)
+    await runner.shutdown()
+    await db.close()
