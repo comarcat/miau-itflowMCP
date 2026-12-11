@@ -237,7 +237,7 @@ def _same_value(field: str, actual: Any, wanted: Any) -> bool:
             )
         except (InvalidOperation, ValueError):
             return False
-    return actual == wanted
+    return bool(actual == wanted)
 
 
 async def _list_clients(app: AppContext, args: _ListClients) -> ToolResult:
