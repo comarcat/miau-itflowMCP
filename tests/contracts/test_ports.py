@@ -141,3 +141,16 @@ def test_plan_with_steps_cannot_be_already_satisfied() -> None:
 def test_plan_step_names_are_unique() -> None:
     with pytest.raises(ValueError, match="unique"):
         Plan("x", _scope(), [_step("a"), _step("a")])
+
+
+def test_verified_entity_and_read_outcome_warning_defaults() -> None:
+    from miautrix_itflow_mcp.models import Scope
+    from miautrix_itflow_mcp.ports import ReadOutcome, VerifiedEntity
+
+    entity = VerifiedEntity(1, {})
+    assert entity.verified is True and entity.warnings == ()
+    assert VerifiedEntity(1, {}, False, ("w",)).warnings == ("w",)
+    assert ReadOutcome.single("t", 1, {}, Scope(0)).warnings == ()
+    assert ReadOutcome.single("t", 1, {}, Scope(0), warnings=("n",)).warnings == ("n",)
+    assert ReadOutcome.listing("t", [], warnings=("n",)).warnings == ("n",)
+    assert ReadOutcome.unscoped("t", {}, warnings=("n",)).warnings == ("n",)

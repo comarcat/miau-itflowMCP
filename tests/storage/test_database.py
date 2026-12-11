@@ -222,8 +222,57 @@ async def test_A15_crash_points_reopen_to_safe_recoverable_state(tmp_path, crash
         assert await resumed.step_status("crash", "crash-op-001", "create") == expected_step
         assert resumed.is_created_by_mcp(901)
         result = await resumed.step_result("crash", "crash-op-001", "create")
-        assert result == {"entity_id": 901, "data": {"project_id": 901}}
+        assert result == {
+            "entity_id": 901,
+            "data": {"project_id": 901},
+            "verified": True,
+            "warnings": (),
+        }
     elif crash_at in {"reserved", "attempting"}:
         step = await resumed.step_status("crash", "crash-op-001", "create")
         assert step == (None if crash_at == "reserved" else "unknown")
     await resumed.close()
+
+
+@pytest.mark.anyio
+async def test_step_warnings_and_verified_flag_survive_reopen(tmp_path) -> None:
+    path = tmp_path / "warn.sqlite"
+    db = Database(path)
+    await db.start()
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    await db.reserve("w", "warn-op-0001", "create_project", "hash", scope, _audit())
+    await db.set_step(
+        "w",
+        "warn-op-0001",
+        "one",
+        "succeeded",
+        7,
+        {"id": 7},
+        verified=False,
+        warnings=("assigned_to: ITFlow stored a different value.", "second"),
+    )
+    await db.set_step("w", "warn-op-0001", "two", "succeeded", 8, {"id": 8})
+    await db.set_status("w", "warn-op-0001", "succeeded", warnings_json='["x"]')
+    await db.close()
+
+    reopened = Database(path)
+    await reopened.start()
+    first = await reopened.step_result("w", "warn-op-0001", "one")
+    assert first == {
+        "entity_id": 7,
+        "data": {"id": 7},
+        "verified": False,
+        "warnings": ("assigned_to: ITFlow stored a different value.", "second"),
+    }
+    second = await reopened.step_result("w", "warn-op-0001", "two")
+    assert second is not None and second["verified"] is True and second["warnings"] == ()
+    last = await reopened.last_step_result("w", "warn-op-0001")
+    assert last is not None and last["entity_id"] == 8
+    assert (await reopened.lookup("w", "warn-op-0001"))["warnings_json"] == '["x"]'
+    await reopened.close()
+
+
+def test_load_warnings_tolerates_garbage() -> None:
+    load = database_module.load_warnings
+    assert load(None) == () and load("") == () and load("not json") == ()
+    assert load('{"a": 1}') == () and load('["a", 3, "b"]') == ("a", "b")
