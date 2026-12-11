@@ -218,7 +218,9 @@ check_failed_upgrade_recovery() {
   local variant="$1"
   local previous="$2"
   local old_schema="$3"
-  if python3 -I "$DEPLOYER" upgrade --bundle "$WORK/$variant"; then
+  if [[ "$variant" == crash ]]; then
+    python3 -I "$SCRIPT_DIR/assert-stopped-backup.py" "$DEPLOYER" "$WORK/$variant"
+  elif python3 -I "$DEPLOYER" upgrade --bundle "$WORK/$variant"; then
     echo "The $variant test bundle unexpectedly upgraded." >&2
     exit 1
   fi
@@ -254,6 +256,25 @@ python3 -I "$DEPLOYER" rollback --yes
 systemctl is-active --quiet miautrix-itflow-mcp.service
 python3 -I "$DEPLOYER" check
 echo "PASS schema-changing rollback restored its database backup after explicit confirmation"
+
+python3 -I "$SCRIPT_DIR/make-variant.py" "$BUNDLE" "$WORK/start-health-fail" health-fail
+(cd "$WORK/start-health-fail" && sha256sum -- *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
+python3 -I "$DEPLOYER" install --bundle "$WORK/start-health-fail"
+good_current="$(readlink "$BASE/current")"
+bad_digest="$(sha256sum "$WORK/start-health-fail/SHA256SUMS" | cut -d ' ' -f 1)"
+ln -sfn "$BASE/releases/release-${bad_digest:0:16}" "$BASE/current"
+if python3 -I "$DEPLOYER" start; then
+  echo "A service that returned HTTP 503 unexpectedly passed start." >&2
+  exit 1
+fi
+if systemctl is-active --quiet miautrix-itflow-mcp.service; then
+  echo "A failed start left the HTTP 503 process active." >&2
+  exit 1
+fi
+ln -sfn "$good_current" "$BASE/current"
+python3 -I "$DEPLOYER" start
+systemctl is-active --quiet miautrix-itflow-mcp.service
+echo "PASS failed start stopped the HTTP 503 process and printed its journal tail"
 
 LAN_CIDR="$(ip -4 -o addr show dev eth0 scope global | awk '{print $4; exit}')"
 [[ -n "$LAN_CIDR" ]] || { echo "No private test interface address is available." >&2; exit 1; }
