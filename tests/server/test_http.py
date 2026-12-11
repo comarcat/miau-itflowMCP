@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import socket
+import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, cast
@@ -17,6 +20,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, ConfigDict
 
+import miautrix_itflow_mcp.server as server_module
 from miautrix_itflow_mcp.__main__ import _create_http_server, _load_tls_context
 from miautrix_itflow_mcp.config import TokenCredential
 from miautrix_itflow_mcp.errors import AppError
@@ -89,8 +93,30 @@ def _client(url: str, token: str, *, origin: str | None = None) -> Client:
     return Client(streamable_http_client(f"{url}/mcp", http_client=http_client))
 
 
+def test_bearer_refusal_log_cap_is_process_wide_and_thread_safe(monkeypatch, caplog) -> None:
+    from miautrix_itflow_mcp.server import _BearerIdentityMiddleware
+
+    monkeypatch.setattr(server_module, "_bearer_log_window_started", time.monotonic())
+    monkeypatch.setattr(server_module, "_bearer_logged_in_window", 0)
+    monkeypatch.setattr(server_module, "_bearer_suppressed_in_window", 0)
+    first = _BearerIdentityMiddleware(lambda *_args: None, object())
+    second = _BearerIdentityMiddleware(lambda *_args: None, object())
+
+    with (
+        caplog.at_level(logging.WARNING, logger="miautrix_itflow_mcp.server"),
+        ThreadPoolExecutor(max_workers=12) as pool,
+    ):
+        list(pool.map(lambda index: (first, second)[index % 2]._log_refusal(), range(120)))
+
+    records = [
+        item for item in caplog.records if item.message == "Refused HTTP Bearer authentication."
+    ]
+    assert len(records) == server_module._BEARER_GLOBAL_LOG_LIMIT == 60
+    assert server_module._bearer_suppressed_in_window == 60
+
+
 @pytest.mark.anyio
-async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> None:
+async def test_http_auth_healthz_host_origin_and_interleaved_identities(caplog) -> None:
     assert transport_security(_settings()).allowed_origins == ["http://trusted.test"]
     app_context = _app_context()
     mcp = create_server(app_context)
@@ -108,6 +134,7 @@ async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> Non
     app = create_http_app(mcp, _settings())
     async with _http_server(app) as url:
         async with httpx2.AsyncClient() as raw:
+            caplog.clear()
             no_token = await raw.post(f"{url}/mcp", json={})
             assert no_token.status_code == 401
             assert no_token.headers["www-authenticate"] == "Bearer"
@@ -115,6 +142,13 @@ async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> Non
                 f"{url}/mcp", json={}, headers={"Authorization": "Bearer invalid-token"}
             )
             assert invalid_token.status_code == 401
+            refused_records = [
+                record
+                for record in caplog.records
+                if record.message == "Refused HTTP Bearer authentication."
+            ]
+            assert len(refused_records) == 2
+            assert "invalid-token" not in caplog.text and "alpha-token" not in caplog.text
             get_response = await raw.get(
                 f"{url}/mcp", headers={"Authorization": "Bearer alpha-token"}
             )

@@ -479,6 +479,180 @@ async def test_A10_repeat_and_payload_mismatch_across_mutation_tools(tmp_path: P
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    ("tool", "arguments", "scope", "table", "foreign_scope", "path"),
+    [
+        (
+            "create_project",
+            {
+                "project_name": "Private project",
+                "client_id": 17,
+                "operation_id": "replay-project-privacy-001",
+            },
+            {"client_ids": [17], "project_ids": [1]},
+            "projects",
+            {"project_client_id": 18},
+            "stored",
+        ),
+        (
+            "create_document",
+            {
+                "name": "Private document",
+                "markdown": "Private body",
+                "client_id": 0,
+                "operation_id": "replay-document-privacy-001",
+            },
+            {"client_ids": [0], "project_ids": [1]},
+            "documents",
+            {"document_client_id": 18},
+            "stored",
+        ),
+        (
+            "create_project",
+            {
+                "project_name": "Private project",
+                "client_id": 17,
+                "operation_id": "reconcile-project-privacy-001",
+            },
+            {"client_ids": [17], "project_ids": [1]},
+            "projects",
+            {"project_client_id": 18},
+            "reconcile",
+        ),
+        (
+            "create_document",
+            {
+                "name": "Private document",
+                "markdown": "Private body",
+                "client_id": 0,
+                "operation_id": "reconcile-document-privacy-001",
+            },
+            {"client_ids": [0], "project_ids": [1]},
+            "documents",
+            {"document_client_id": 18},
+            "reconcile",
+        ),
+    ],
+)
+async def test_registered_mutation_replay_does_not_disclose_foreign_stored_entity(
+    tmp_path: Path,
+    tool: str,
+    arguments: dict[str, Any],
+    scope: dict[str, Any],
+    table: str,
+    foreign_scope: dict[str, int],
+    path: str,
+) -> None:
+    fake = FakeITFlow()
+    if tool == "create_project":
+        fake.seed_client(17, name="Tenant 17")
+    async with acceptance(tmp_path, scopes=scope, fake=fake) as app:
+        created = await app.call("orchestrator", tool, arguments)
+        assert created.ok and created.entity_id is not None
+        assert app.kit._database is not None
+        database = app.kit._database
+        step = await database.last_step_result("orchestrator", arguments["operation_id"])
+        assert step is not None and step["data"] is not None
+        stored = {**step["data"], **foreign_scope}
+        if path == "reconcile":
+            await database.set_step(
+                "orchestrator",
+                arguments["operation_id"],
+                step["step_name"],
+                "written",
+                created.entity_id,
+                stored,
+            )
+            scope_field = (
+                "project_description" if tool == "create_project" else "document_description"
+            )
+            next(
+                row
+                for row in app.kit.fake.rows[table]
+                if row["project_id" if tool == "create_project" else "document_id"]
+                == created.entity_id
+            )[scope_field] = ""
+        else:
+            await asyncio.to_thread(
+                database._connection.execute,
+                "UPDATE operation_steps SET result_json=? "
+                "WHERE identity=? AND operation_id=? AND step_name=?",
+                (
+                    json.dumps(stored),
+                    "orchestrator",
+                    arguments["operation_id"],
+                    step["step_name"],
+                ),
+            )
+        await database.set_status("orchestrator", arguments["operation_id"], "unknown")
+        before = len(app.kit.fake.rows[table])
+        replay = await app.call("orchestrator", tool, arguments)
+        assert not replay.ok and replay.error.code is ErrorCode.OUTCOME_UNKNOWN
+        assert replay.entity_id is None
+        assert str(created.entity_id) not in replay.error.message
+        assert len(app.kit.fake.rows[table]) == before == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "initial_scope", "table"),
+    [
+        (
+            "create_project",
+            {
+                "project_name": "Tenant project",
+                "client_id": 17,
+                "operation_id": "cross-tenant-project-replay-001",
+            },
+            {"client_ids": [17], "project_ids": [1]},
+            "projects",
+        ),
+        (
+            "create_document",
+            {
+                "name": "Internal document",
+                "markdown": "Internal body",
+                "client_id": 0,
+                "operation_id": "cross-tenant-document-replay-001",
+            },
+            {"client_ids": [0], "project_ids": [1]},
+            "documents",
+        ),
+    ],
+)
+async def test_registered_cross_client_replay_is_refused_without_data(
+    tmp_path: Path,
+    tool: str,
+    arguments: dict[str, Any],
+    initial_scope: dict[str, Any],
+    table: str,
+) -> None:
+    fake = FakeITFlow()
+    if tool == "create_project":
+        fake.seed_client(17, name="Tenant 17")
+    async with acceptance(tmp_path, scopes=initial_scope, fake=fake) as app:
+        first = await app.call("orchestrator", tool, arguments)
+        assert first.ok and first.entity_id is not None
+        replay_settings = replace(
+            app.settings,
+            identities=tuple(
+                replace(identity, client_ids=frozenset({18}))
+                if identity.name == "owner"
+                else identity
+                for identity in app.settings.identities
+            ),
+        )
+        app.kit.app.policy._settings = replay_settings
+        app.kit.app.runner.identities = HttpIdentityProvider(replay_settings, current_identity_name)
+        before = len(app.kit.fake.rows[table])
+        replay = await app.call("owner", tool, arguments)
+        assert not replay.ok and replay.error.code is ErrorCode.NOT_FOUND
+        assert replay.entity_id is None and replay.data is None
+        assert str(first.entity_id) not in replay.error.message
+        assert len(app.kit.fake.rows[table]) == before == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     "endpoint", [WriteEndpoint.TICKET_REPLIES_CREATE, WriteEndpoint.TASKS_COMPLETE]
 )
 async def test_A11_lost_write_answer_reconciles_without_reposting(

@@ -66,8 +66,8 @@ VARIANTS = (
         "verify_skips_type", "add_internal_note", "verify_fields", r"different ticket_reply_type"
     ),
     Variant("verify_ignores_assignee", "update_work_package", "coercion", r"another value"),
-    Variant("precheck_in_prepare", "create_task", "lost_after", r"code=conflict"),
-    Variant("stale_check_in_prepare", "update_work_package", "lost_after", r"code=conflict"),
+    Variant("precheck_in_prepare", "create_task", "lost_after", r"code=outcome_unknown"),
+    Variant("stale_check_in_prepare", "update_work_package", "lost_after", r"code=outcome_unknown"),
     Variant("no_precheck", "create_task", "refusal:duplicate", r"expected conflict, got ok=True"),
     Variant("ref_missing", "add_internal_note", "lost_after", r"must reconcile"),
     Variant("already_satisfied_wrong", "update_work_package", "update_diff", r"already satisfied"),
@@ -144,7 +144,9 @@ VARIANTS = (
         "expected_right",
         r"real updated_at must be accepted",
     ),
-    Variant("stale_check_in_prepare", "update_work_package", "expected_lost", r"code=conflict"),
+    Variant(
+        "stale_check_in_prepare", "update_work_package", "expected_lost", r"code=outcome_unknown"
+    ),
     Variant(
         "expected_prepare_only",
         "update_work_package",

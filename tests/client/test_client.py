@@ -6,6 +6,7 @@ import gzip
 import json
 import logging
 import ssl
+import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import replace
@@ -150,6 +151,251 @@ async def test_read_parses_data_and_exact_no_results_message() -> None:
     async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
         assert await api.read(ReadEndpoint.CLIENTS) == [{"id": 1}]
         assert await api.read(ReadEndpoint.CLIENTS, {"offset": 1}) == []
+
+
+@pytest.mark.anyio
+async def test_process_request_slots_cap_concurrent_upstream_calls() -> None:
+    entered = 0
+    peak = 0
+    release = asyncio.Event()
+    enough = asyncio.Event()
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal entered, peak
+        entered += 1
+        peak = max(peak, entered)
+        if entered == 4:
+            enough.set()
+        await release.wait()
+        entered -= 1
+        return httpx.Response(200, json={"success": True, "count": 0, "data": []})
+
+    transport = transport_for(handler)
+    async with (
+        HttpxITFlowApi(settings(), transport=transport) as api1,
+        HttpxITFlowApi(settings(), transport=transport) as api2,
+    ):
+        calls = [
+            asyncio.create_task((api1 if index % 2 else api2).read(ReadEndpoint.CLIENTS))
+            for index in range(8)
+        ]
+        await asyncio.wait_for(enough.wait(), timeout=1)
+        assert peak == 4
+        release.set()
+        await asyncio.gather(*calls)
+    assert peak == 4
+
+
+@pytest.mark.anyio
+async def test_process_request_slots_are_shared_between_event_loops() -> None:
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active >= 4:
+                entered.set()
+        await asyncio.to_thread(release.wait)
+        with lock:
+            active -= 1
+        return httpx.Response(200, json={"success": True, "count": 0, "data": []})
+
+    transport = transport_for(handler)
+
+    def worker() -> None:
+        async def run() -> None:
+            async with HttpxITFlowApi(settings(), transport=transport) as api:
+                await api.read(ReadEndpoint.CLIENTS)
+
+        asyncio.run(run())
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    assert await asyncio.to_thread(entered.wait, 2)
+    await asyncio.sleep(0.05)
+    with lock:
+        assert active == 4 and peak == 4
+    release.set()
+    for thread in threads:
+        await asyncio.to_thread(thread.join, 3)
+        assert not thread.is_alive()
+    assert peak == 4
+
+
+@pytest.mark.anyio
+async def test_write_that_times_out_waiting_for_a_slot_is_never_sent() -> None:
+    settings_with_long_read_deadline = configured_settings(itflow_timeout_seconds=0.5)
+    settings_with_short_write_deadline = configured_settings(itflow_timeout_seconds=0.02)
+    release = asyncio.Event()
+    entered = 0
+    posts = 0
+    enough = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal entered, posts
+        if request.method == "POST":
+            posts += 1
+            return httpx.Response(200, json={"success": True, "count": 1})
+        entered += 1
+        if entered == 4:
+            enough.set()
+        await release.wait()
+        return httpx.Response(200, json={"success": True, "count": 0, "data": []})
+
+    transport = transport_for(handler)
+    async with (
+        HttpxITFlowApi(settings_with_long_read_deadline, transport=transport) as read_api,
+        HttpxITFlowApi(settings_with_short_write_deadline, transport=transport) as write_api,
+    ):
+        reads = [asyncio.create_task(read_api.read(ReadEndpoint.CLIENTS)) for _ in range(4)]
+        await asyncio.wait_for(enough.wait(), timeout=1)
+        with pytest.raises(UpstreamRejected):
+            await write_api.write(WriteEndpoint.PROJECTS_UPDATE, {"project_id": 1})
+        assert posts == 0
+        release.set()
+        await asyncio.gather(*reads, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_document_listing_has_a_total_response_byte_limit(monkeypatch) -> None:
+    monkeypatch.setattr(client_module, "_MAX_DOCUMENT_LIST_BYTES", 80)
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"success": True, "count": 1, "data": [{"document_id": 1, "text": "x" * 100}]},
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler)) as api:
+        with pytest.raises(AppError, match="document listing reached its response-size limit"):
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+
+
+@pytest.mark.anyio
+async def test_document_listing_stops_streaming_at_remaining_byte_budget(monkeypatch) -> None:
+    monkeypatch.setattr(client_module, "_MAX_DOCUMENT_LIST_BYTES", 80)
+    consumed = 0
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal consumed
+            for _ in range(256):
+                chunk = b"x" * 4096
+                consumed += len(chunk)
+                yield chunk
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=OversizedStream(),
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler)) as api:
+        with pytest.raises(AppError, match="document listing reached its response-size limit"):
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    assert consumed < 256 * 4096
+
+
+@pytest.mark.anyio
+async def test_document_listing_charges_transient_response_bytes(monkeypatch) -> None:
+    monkeypatch.setattr(client_module, "_MAX_DOCUMENT_LIST_BYTES", 100)
+    calls = 0
+    consumed = 0
+
+    class TransientStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal consumed
+            chunk = b"x" * 60
+            consumed += len(chunk)
+            yield chunk
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, headers={"content-type": "text/plain"}, stream=TransientStream())
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(handler), jitter=lambda _low, _high: 0
+    ) as api:
+        with pytest.raises(AppError, match="document listing reached its response-size limit"):
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    assert calls == 2
+    # HTTPX can receive one yielded transport chunk past the remaining budget, but
+    # the client debits it and refuses before issuing a third request.
+    assert consumed <= 160
+
+
+@pytest.mark.anyio
+async def test_document_listing_counts_partial_bytes_from_failing_streams(monkeypatch) -> None:
+    monkeypatch.setattr(client_module, "_MAX_DOCUMENT_LIST_BYTES", 128 * 1024)
+    consumed = 0
+    requests = 0
+
+    class FailingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal consumed
+            for _ in range(3):
+                chunk = b"x" * (16 * 1024)
+                consumed += len(chunk)
+                yield chunk
+            raise httpx.ReadError("synthetic mid-stream failure")
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(503, stream=FailingStream())
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(handler), jitter=lambda _low, _high: 0
+    ) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    assert caught.value.code is ErrorCode.PRECONDITION_FAILED
+    assert consumed <= 128 * 1024 + 16 * 1024
+    assert requests == 3
+
+
+@pytest.mark.anyio
+async def test_listing_attempt_uses_the_shorter_request_deadline() -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.08)
+        return httpx.Response(200, json={"success": True, "data": []})
+
+    started = asyncio.get_running_loop().time()
+    async with HttpxITFlowApi(
+        configured_settings(itflow_timeout_seconds=0.05),
+        transport=transport_for(handler),
+        jitter=lambda _low, _high: 0,
+        sleep=no_sleep,
+    ) as api:
+        api._total_timeout = 0.05
+        with pytest.raises(AppError) as caught:
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert caught.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert calls > 1
+    assert elapsed < 0.35
 
 
 @pytest.mark.anyio

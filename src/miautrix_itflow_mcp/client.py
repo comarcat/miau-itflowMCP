@@ -8,8 +8,9 @@ import logging
 import math
 import random
 import ssl
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from typing import Any, cast
 
 import httpx
 
@@ -19,6 +20,7 @@ from .errors import AppError, ErrorCode, UpstreamRejected, UpstreamUncertain
 from .ports import WriteResult
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_DOCUMENT_LIST_BYTES = 8 * 1024 * 1024
 _MAX_RETRIES = 3
 _MAX_RETRY_AFTER = 10.0
 # One attempt is bounded to four times the configured per-phase timeout. This
@@ -26,6 +28,7 @@ _MAX_RETRY_AFTER = 10.0
 _TOTAL_TIMEOUT_FACTOR = 4.0
 _READ_ALL_TIMEOUT_FACTOR = 12.0
 _MAX_INTEGER = 2**63 - 1
+_REQUEST_SLOTS = threading.BoundedSemaphore(4)
 _COULD_NOT_REACH_ITFLOW = "Could not reach ITFlow."
 _ITFLOW_ANSWERED_WITH_ERROR = "ITFlow answered with an error."
 _LOG = logging.getLogger("httpx")
@@ -41,6 +44,38 @@ _CREATIONS = frozenset(
     }
 )
 _DEFINITIVE_STATUS = {400, 401, 403, 404, 405}
+
+
+async def _acquire_request_slot(deadline: float) -> None:
+    """Acquire a process-wide slot without blocking an event loop or worker thread."""
+    while not _REQUEST_SLOTS.acquire(blocking=False):
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        await asyncio.sleep(min(0.01, remaining))
+
+
+class _CountingByteStream(httpx.AsyncByteStream):
+    """Count transport bytes before content decoding can buffer or discard them."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, counter: list[int], limit: int) -> None:
+        self._stream = stream
+        self._counter = counter
+        self._limit = limit
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._stream:
+            self._counter[0] += len(chunk)
+            if self._counter[0] > self._limit:
+                raise AppError(
+                    ErrorCode.PRECONDITION_FAILED,
+                    "The document listing reached its response-size limit; narrow the search or "
+                    "read one document.",
+                )
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
 
 
 class HttpxITFlowApi:
@@ -135,10 +170,14 @@ class HttpxITFlowApi:
                 result: list[dict[str, Any]] = []
                 seen_ids: set[int] = set()
                 seen_pages: set[tuple[str, ...]] = set()
+                document_bytes = [0] if endpoint is ReadEndpoint.DOCUMENTS else None
                 id_field = _PRIMARY_KEYS[endpoint]
                 while True:
                     page = await self._read_page(
-                        endpoint, {**base, "limit": 100, "offset": offset}, deadline
+                        endpoint,
+                        {**base, "limit": 100, "offset": offset},
+                        deadline,
+                        document_bytes,
                     )
                     if len(result) + len(page) > max_items:
                         raise AppError(
@@ -192,14 +231,27 @@ class HttpxITFlowApi:
         if invalid:
             raise AppError(ErrorCode.INTERNAL, "The write request is invalid.")
         failure: str | None = None
+        deadline = asyncio.get_running_loop().time() + self._total_timeout
+        acquired = False
         try:
-            response = await self._send_bounded(request)
+            await _acquire_request_slot(deadline)
+            acquired = True
+        except TimeoutError:
+            # No slot means no request was sent, so this is a definitive rejection.
+            raise UpstreamRejected(
+                ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is busy.", True
+            ) from None
+        try:
+            response = await self._send_bounded(request, deadline)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             failure = "connect"
         except AppError:
             failure = "uncertain"
         except Exception:
             failure = "uncertain"
+        finally:
+            if acquired:
+                _REQUEST_SLOTS.release()
         if failure == "connect":
             raise UpstreamRejected(retryable=True)
         if failure is not None:
@@ -249,17 +301,41 @@ class HttpxITFlowApi:
         endpoint: ReadEndpoint,
         params: Mapping[str, int | str],
         deadline: float,
+        byte_counter: list[int] | None = None,
     ) -> httpx.Response:
         for attempt in range(_MAX_RETRIES + 1):
             failure = False
             certificate_error = False
             decoding_error = False
             try:
+                request_deadline = min(
+                    deadline, asyncio.get_running_loop().time() + self._total_timeout
+                )
                 safe_params = {
                     key: value for key, value in params.items() if key.lower() != "api_key"
                 }
                 request = self._client.build_request("GET", endpoint.value, params=safe_params)
-                response = await self._send_bounded(request)
+                await _acquire_request_slot(request_deadline)
+                try:
+                    document_budget = (
+                        _MAX_DOCUMENT_LIST_BYTES - byte_counter[0]
+                        if byte_counter is not None
+                        else None
+                    )
+                    if document_budget is not None and document_budget <= 0:
+                        raise AppError(
+                            ErrorCode.PRECONDITION_FAILED,
+                            "The document listing reached its response-size limit; narrow the "
+                            "search or read one document.",
+                        )
+                    response = await self._send_bounded(
+                        request,
+                        request_deadline,
+                        max_bytes=document_budget,
+                        byte_counter=byte_counter,
+                    )
+                finally:
+                    _REQUEST_SLOTS.release()
             except AppError:
                 raise
             except httpx.DecodingError:
@@ -304,8 +380,9 @@ class HttpxITFlowApi:
         endpoint: ReadEndpoint,
         params: Mapping[str, int | str],
         deadline: float,
+        byte_counter: list[int] | None = None,
     ) -> list[dict[str, Any]]:
-        response = await self._get_until(endpoint, params, deadline)
+        response = await self._get_until(endpoint, params, deadline, byte_counter)
         payload = self._decode(response)
         success = payload.get("success")
         if self._is_false(success):
@@ -364,19 +441,55 @@ class HttpxITFlowApi:
             else None
         )
 
-    async def _send_bounded(self, request: httpx.Request) -> httpx.Response:
-        async with asyncio.timeout(self._total_timeout):
+    async def _send_bounded(
+        self,
+        request: httpx.Request,
+        deadline: float | None = None,
+        *,
+        max_bytes: int | None = None,
+        byte_counter: list[int] | None = None,
+    ) -> httpx.Response:
+        end = (
+            deadline
+            if deadline is not None
+            else asyncio.get_running_loop().time() + self._total_timeout
+        )
+        async with asyncio.timeout_at(end):
             response = await self._client.send(request, stream=True)
-            return await self._read_bounded_response(response)
+            return await self._read_bounded_response(
+                response, max_bytes=max_bytes, byte_counter=byte_counter
+            )
 
-    async def _read_bounded_response(self, response: httpx.Response) -> httpx.Response:
+    async def _read_bounded_response(
+        self,
+        response: httpx.Response,
+        *,
+        max_bytes: int | None = None,
+        byte_counter: list[int] | None = None,
+    ) -> httpx.Response:
         chunks: list[bytes] = []
         size = 0
+        response_limit = (
+            _MAX_RESPONSE_BYTES if max_bytes is None else min(_MAX_RESPONSE_BYTES, max_bytes)
+        )
+        if byte_counter is not None:
+            # Enforce the listing cap at the transport boundary, before HTTPX buffers bytes.
+            response.stream = _CountingByteStream(
+                cast(httpx.AsyncByteStream, response.stream),
+                byte_counter,
+                _MAX_DOCUMENT_LIST_BYTES,
+            )
         try:
-            async for chunk in response.aiter_bytes():
+            async for chunk in response.aiter_bytes(chunk_size=min(64 * 1024, response_limit)):
                 size += len(chunk)
-                if size > _MAX_RESPONSE_BYTES:
+                if size > response_limit:
                     await response.aclose()
+                    if max_bytes is not None and max_bytes <= _MAX_RESPONSE_BYTES:
+                        raise AppError(
+                            ErrorCode.PRECONDITION_FAILED,
+                            "The document listing reached its response-size limit; narrow the "
+                            "search or read one document.",
+                        )
                     raise AppError(
                         ErrorCode.UPSTREAM_UNAVAILABLE,
                         _ITFLOW_ANSWERED_WITH_ERROR,

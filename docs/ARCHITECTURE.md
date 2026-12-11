@@ -108,7 +108,7 @@ Cada módulo de `tools/` expone `def register(mcp: MCPServer, app: AppContext) -
 
 - `to_itflow_html(text)`: escapa HTML y convierte saltos de línea.
 - `from_itflow_html(html)`: texto plano, sin ejecutar ni cargar nada.
-- `operation_ref(identity, operation_id)`: `MCP-REF:` y 16 caracteres de SHA-256.
+- `operation_ref(identity, operation_id, secret)`: `MCP-REF:` y 16 caracteres hexadecimales de HMAC-SHA-256. La clave aleatoria de 32 bytes se guarda en `meta` de SQLite. `strip_operation_refs(text)` elimina referencias aportadas por quien llama antes de enviar cualquier texto a ITFlow.
 
 ## 5. Operaciones de escritura
 
@@ -121,22 +121,26 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 | Mismo hash, `pending` | `operation_in_progress` |
 | Mismo hash, `failed` reintentable | Continúa desde el paso que falló |
 | Mismo hash, `failed` definitivo | Devuelve el mismo error |
-| Mismo hash, `unknown` | Ejecuta `reconcile`. Si la encuentra, `succeeded`; si no, `outcome_unknown` y revisión humana |
+| Mismo hash, `unknown` | Si algún paso llegó a `attempting`, `written`, `unknown` o `succeeded`, reconcilia sin repetirlo; si no se encuentra, devuelve `outcome_unknown` y revisión humana. Si no hay ningún paso intentado, ejecuta el flujo normal |
 | Hash distinto | `operation_mismatch` |
 
-- Orden exacto: identidad, permiso de herramienta, **buscar la operación**, `prepare`, permiso de alcance, `precheck`, reservar, POST. Una operación `succeeded` se devuelve sin llamar a `prepare`, autorizando el alcance guardado con ella.
+- Orden exacto: identidad, rol y modo de solo lectura, validación de argumentos, **buscar la operación**, `prepare`, permiso de alcance, `precheck`, reservar, POST. Cada rechazo se audita una vez sin argumentos. Una operación `succeeded` se devuelve sin llamar a `prepare`, autorizando el alcance guardado con ella.
 - Pasar de `failed` o `unknown` a `pending` es atómico: de dos reintentos simultáneos, solo uno continúa.
 - **Un paso `unknown` nunca se vuelve a enviar.** Si `reconcile` no lo encuentra o falla, la operación sigue `unknown`.
+- Todo replay con un paso intentado tiene un plazo total de 20 segundos desde la primera lectura de almacenamiento, incluidos `prepare`, alcance, `precheck`, reserva y conciliación. Si vence, devuelve `outcome_unknown`, no reintentable, y pide conservar el mismo `operation_id`. Un rechazo de alcance no incluye el ID guardado.
 - Cada paso pasa por `attempting` antes del POST y `written` justo después, antes de releer. Un fallo inesperado en `attempting` es `unknown`.
 - El registro de un proyecto creado se guarda en la misma transacción que `written`.
 - Desde la reserva, la operación termina aunque el cliente se desconecte.
-- Al arrancar, todo `pending` pasa a `unknown`, y todo paso `attempting` también.
+- Al arrancar, una reserva `pending` con algún paso intentado pasa a `unknown`; una reserva sin fila de paso intentado pasa a `failed` reintentable e indica conservar el mismo `operation_id`. Los estados `attempting` pasan a `unknown`. Si no se puede leer el historial, se devuelve `internal` reintentable; `outcome_unknown` requiere evidencia de un intento.
+- Cada llamada usa una clave de auditoría estable; incluso si vencen el plazo externo y la tarea propia en distinto orden, la invocación deja como máximo una fila. Si una negativa no se puede auditar, la respuesta lo indica; si el resultado de escritura es incierto, se conserva y se añade un aviso de auditoría.
 - El permiso de herramienta y alcance se comprueba también al devolver un resultado guardado.
 - POST correcto con relectura fallida: `succeeded` con `verification: pending` y el aviso fijo «The write was accepted but could not be re-read; check it in ITFlow.». Nunca se repite el POST.
 - `verify` o `reconcile` con `verified=False`: escritura confirmada, `verification: pending`, con sus avisos. Nunca se repite el POST ni se vuelve a concilar un paso ya confirmado.
 - Varios pasos: los avisos de todos se conservan en orden y sin repetidos; un paso sin verificar hace `pending` todo el resultado (nunca se «mejora» a `verified`). Si el runner no puede guardar el resultado de una escritura confirmada, añade el aviso fijo «The write was accepted but its outcome could not be fully recorded; check it in ITFlow.».
 - Los avisos y la marca de verificación se guardan con cada paso y con la operación (`operation_steps.verified`, `warnings_json`; `operations.warnings_json`). Una repetición devuelve exactamente el mismo resultado, avisos incluidos, también tras reiniciar. Un fallo definitivo repetido devuelve también los avisos de los pasos anteriores.
 - Cada paso guarda su estado. `complete_task` usa dos: nota de evidencia y completar.
+
+Los listados de documentos cuentan bytes en el límite del transporte, antes de que HTTPX decodifique o descarte un búfer parcial. También cuentan los fragmentos recibidos antes de un fallo de lectura, por lo que los reintentos no restablecen el presupuesto. El último fragmento ya entregado puede exceder el límite restante hasta en un fragmento de transporte; se detiene la lectura antes de aceptar más bytes o iniciar otro intento.
 
 | Respuesta a un POST | Clasificación |
 |---|---|
@@ -148,6 +152,8 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 | Cualquier otra cosa: timeout o corte tras conectar, 3xx, 5xx, otros 4xx, JSON inválido, 2xx sin un `success` reconocible | **Incierto** |
 
 En lecturas se usan los mismos códigos; los fallos de conexión, 3xx, 5xx y respuestas ilegibles son `upstream_unavailable`. `unauthenticated` y `forbidden` se refieren siempre a quien llama al MCP, nunca a ITFlow. Cada llamada tiene además un plazo total, no solo por fase.
+
+El cliente limita a cuatro las peticiones simultáneas a ITFlow en todo el proceso, también entre hilos y bucles; esperar un turno consume el plazo total. Cada identidad admite ocho llamadas simultáneas y 120 en una ventana móvil de 60 segundos; se libera una llamada al cumplir exactamente 60 segundos. Excederlo produce `rate_limited` sin petición upstream. Una lectura de documentos deja de consumir la respuesta al alcanzar los 8 MiB acumulados, con el plazo total de listado incluido en cada petición.
 
 `MCP-REF` se añade a la descripción del proyecto y del documento, a los detalles del ticket y a las notas. Las tareas no tienen un campo para ella: se concilian por nombre exacto en el ticket y, si hay más de una coincidencia, pasan a revisión humana.
 

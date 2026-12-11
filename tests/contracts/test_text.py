@@ -9,6 +9,7 @@ from miautrix_itflow_mcp.text import (
     contains_ref,
     from_itflow_html,
     operation_ref,
+    strip_operation_refs,
     to_itflow_html,
 )
 
@@ -68,17 +69,23 @@ def test_none_and_empty() -> None:
 def test_operation_ref_is_stable_and_per_identity() -> None:
     a = Identity("a", Role.READER, frozenset({0}))
     b = Identity("b", Role.READER, frozenset({0}))
-    ref = operation_ref(a, "op-12345678")
-    assert ref == operation_ref(a, "op-12345678")
-    assert ref != operation_ref(b, "op-12345678")
-    assert ref != operation_ref(a, "op-87654321")
+    secret = b"s" * 32
+    ref = operation_ref(a, "op-12345678", secret)
+    assert ref == operation_ref(a, "op-12345678", secret)
+    assert ref != operation_ref(b, "op-12345678", secret)
+    assert ref != operation_ref(a, "op-87654321", secret)
+    assert ref != operation_ref(a, "op-12345678", b"t" * 32)
     assert ref.startswith("MCP-REF:") and len(ref) == len("MCP-REF:") + 16
 
 
 def test_contains_ref_survives_html_round_trip() -> None:
-    ref = operation_ref(Identity("a", Role.READER, frozenset({0})), "op-12345678")
+    ref = operation_ref(Identity("a", Role.READER, frozenset({0})), "op-12345678", b"s" * 32)
     stored = to_itflow_html(f"details\n{ref}")
     assert contains_ref(stored, ref)
     assert contains_ref(from_itflow_html(stored), ref)
     assert not contains_ref(stored + "0", ref)
     assert not contains_ref("nothing here", ref)
+
+
+def test_caller_supplied_references_are_removed_case_insensitively() -> None:
+    assert strip_operation_refs("a MCP-REF:deadbeef and mCp-ReF:anything z") == "a  and  z"

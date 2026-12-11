@@ -10,6 +10,7 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -43,6 +44,14 @@ WARNING_UNREAD = "The write was accepted but could not be re-read; check it in I
 WARNING_UNRECORDED = (
     "The write was accepted but its outcome could not be fully recorded; check it in ITFlow."
 )
+WARNING_EXPIRED = "Stored result details have expired; entity data is no longer stored."
+WARNING_AUDIT_FAILED = "The audit record could not be saved; contact the administrator."
+WARNING_AUDIT_PENDING = (
+    "The audit record could not be confirmed before the response deadline; it may still be saved."
+)
+AUDIT_FAILURE_MESSAGE = "The request was refused, but its audit record could not be saved."
+_ATTEMPTED_REPLAY_TIMEOUT_SECONDS = 20.0
+_IDENTITY_RATE_WINDOW_SECONDS = 60.0
 """Fixed warning when the runner could not store the result of a confirmed write."""
 
 
@@ -69,9 +78,11 @@ class OperationRunner:
         self.database = database
         self.shutdown_timeout = shutdown_timeout
         self._owned: set[asyncio.Task[ToolResult]] = set()
-        self._audits: set[asyncio.Task[None]] = set()
+        self._audits: set[asyncio.Task[bool]] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._closing = False
+        self._identity_calls: dict[str, int] = {}
+        self._identity_starts: dict[str, deque[float]] = {}
 
     async def read(
         self, tool: ToolName, call: Callable[[Identity], Awaitable[ReadOutcome]]
@@ -81,9 +92,12 @@ class OperationRunner:
         error: AppError | None = None
         scope: Scope | None = None
         entity_id: int | None = None
+        admitted = False
         try:
             identity = self.identities.current()
             self.policy.authorize_tool(identity, tool)
+            self._admit_identity(identity)
+            admitted = True
             outcome = await call(identity)
             if outcome.kind is ReadKind.SINGLE:
                 if outcome.scope is None or outcome.entity_id is None:
@@ -134,6 +148,8 @@ class OperationRunner:
             error = AppError(ErrorCode.INTERNAL, "The operation could not be completed.")
             raise
         finally:
+            if identity is not None and admitted:
+                self._release_identity(identity)
             await self._audit_owned(
                 identity,
                 tool,
@@ -159,17 +175,50 @@ class OperationRunner:
         scope: Scope | None = None
         owned_task: asyncio.Task[ToolResult] | None = None
         stored_warnings: tuple[str, ...] = ()
+        invocation_audit_key: str | None = None
+        admitted = False
         try:
             identity = self.identities.current()
             self.policy.authorize_tool(identity, tool)
+            self._admit_identity(identity)
+            admitted = True
             payload_hash = _payload_hash(tool, payload)
+            invocation_audit_key = uuid.uuid4().hex
+            replay_deadline = asyncio.get_running_loop().time() + _ATTEMPTED_REPLAY_TIMEOUT_SECONDS
             if self._closing:
                 raise AppError(
                     ErrorCode.OPERATION_IN_PROGRESS,
                     "The operation runner is shutting down; retry this operation later.",
                     retryable=True,
                 )
-            prior = await self.database.lookup(identity.name, operation_id)
+            try:
+                async with asyncio.timeout_at(replay_deadline):
+                    prior = await self.database.lookup(identity.name, operation_id)
+            except Exception:
+                history_error = AppError(
+                    ErrorCode.INTERNAL,
+                    "Operation history is unavailable. No request was sent; retry safely with "
+                    "the same operation ID.",
+                    retryable=True,
+                )
+                audit_saved = await self._audit_before_deadline(
+                    replay_deadline,
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "failed",
+                    history_error,
+                    started,
+                    None,
+                    audit_key=invocation_audit_key,
+                )
+                result = ToolResult.failure(history_error, operation_id)
+                return (
+                    _with_audit_warning(result, pending=audit_saved is None)
+                    if audit_saved is not True
+                    else result
+                )
             if prior is not None:
                 scope = _scope_from_record(prior)
                 if prior["payload_hash"] != payload_hash:
@@ -192,6 +241,7 @@ class OperationRunner:
                         started,
                         scope,
                         replay.entity_id,
+                        audit_key=invocation_audit_key,
                     )
                     return replay
                 if state == "pending":
@@ -202,36 +252,155 @@ class OperationRunner:
                     stored_warnings = load_warnings(prior.get("warnings_json"))
                     raise _stored_error(prior)
 
-            ref = operation_ref(identity, operation_id)
-            plan = await prepare(identity, ref)
-            scope = plan.scope
-            self.policy.authorize_scope(identity, tool, plan.scope)
-            step_attempted = False
+            attempted_before_prepare = False
             if prior is not None:
-                for step in plan.steps:
-                    step_attempted = step_attempted or (
-                        await self.database.step_status(identity.name, operation_id, step.name)
-                        in {"attempting", "written", "unknown", "succeeded"}
+                try:
+                    async with asyncio.timeout_at(replay_deadline):
+                        attempted_before_prepare = await self.database.has_attempted_step(
+                            identity.name, operation_id
+                        )
+                except Exception:
+                    history_error = (
+                        _unknown_error()
+                        if str(prior["status"]) == "unknown"
+                        else AppError(
+                            ErrorCode.INTERNAL,
+                            "Operation history is unavailable. No request was sent; retry safely "
+                            "with the same operation ID.",
+                            retryable=True,
+                        )
                     )
-            if step_attempted or plan.already_satisfied is not None:
-                # A previous write was attempted; do not rerun self-invalidating checks.
-                pass
-            elif plan.precheck is not None:
-                await plan.precheck()
+                    audit_saved = await self._audit_before_deadline(
+                        replay_deadline,
+                        identity,
+                        tool,
+                        operation_id,
+                        payload_hash,
+                        "failed",
+                        history_error,
+                        started,
+                        scope,
+                        audit_key=invocation_audit_key,
+                    )
+                    result = ToolResult.failure(history_error, operation_id, stored_warnings)
+                    return (
+                        _with_audit_warning(result, pending=audit_saved is None)
+                        if audit_saved is not True
+                        else result
+                    )
+            if attempted_before_prepare:
+                plan: Plan | None = None
+                scope_authorized = False
+                try:
+                    async with asyncio.timeout_at(replay_deadline):
+                        ref = operation_ref(
+                            identity, operation_id, await self.database.reference_secret()
+                        )
+                        plan = await prepare(identity, ref)
+                        scope = plan.scope
+                        self.policy.authorize_scope(identity, tool, plan.scope)
+                        scope_authorized = True
+                        step_attempted = False
+                        for step in plan.steps:
+                            step_attempted = step_attempted or (
+                                await self.database.step_status(
+                                    identity.name, operation_id, step.name
+                                )
+                                in {"attempting", "written", "unknown", "succeeded"}
+                            )
+                        if (
+                            not step_attempted
+                            and plan.already_satisfied is None
+                            and plan.precheck is not None
+                        ):
+                            await plan.precheck()
+                except Exception:
+                    unknown = _unknown_error()
+                    if plan is not None and scope_authorized:
+                        with contextlib.suppress(Exception):
+                            async with asyncio.timeout_at(replay_deadline):
+                                unknown = await _unknown_for_last_step(
+                                    self.database,
+                                    identity,
+                                    self.policy,
+                                    tool,
+                                    operation_id,
+                                    plan,
+                                )
+                    audit_saved = await self._audit_before_deadline(
+                        replay_deadline,
+                        identity,
+                        tool,
+                        operation_id,
+                        payload_hash,
+                        "unknown",
+                        unknown,
+                        started,
+                        scope,
+                        audit_key=invocation_audit_key,
+                    )
+                    result = ToolResult.failure(unknown, operation_id, stored_warnings)
+                    return (
+                        _with_audit_warning(result, pending=audit_saved is None)
+                        if audit_saved is not True
+                        else result
+                    )
+            else:
+                ref = operation_ref(identity, operation_id, await self.database.reference_secret())
+                plan = await prepare(identity, ref)
+                scope = plan.scope
+                self.policy.authorize_scope(identity, tool, plan.scope)
+                if plan.already_satisfied is None and plan.precheck is not None:
+                    await plan.precheck()
+            if plan is None:
+                raise AppError(ErrorCode.INTERNAL, "The operation plan is unavailable.")
 
             task = asyncio.create_task(
                 self._reserve_and_complete(
-                    identity, tool, operation_id, payload_hash, plan, started
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    plan,
+                    started,
+                    replay_deadline if attempted_before_prepare else None,
+                    invocation_audit_key,
                 ),
                 context=contextvars.Context(),
             )
             owned_task = task
             self._owned.add(task)
             task.add_done_callback(self._observe_owned)
+            task.add_done_callback(lambda _task: self._release_identity(identity))
+            admitted = False
+            if attempted_before_prepare:
+                try:
+                    async with asyncio.timeout_at(replay_deadline):
+                        return await asyncio.shield(task)
+                except TimeoutError:
+                    unknown = _unknown_error()
+                    audit_saved = await self._audit_before_deadline(
+                        replay_deadline,
+                        identity,
+                        tool,
+                        operation_id,
+                        payload_hash,
+                        "unknown",
+                        unknown,
+                        started,
+                        scope,
+                        audit_key=invocation_audit_key,
+                    )
+                    result = ToolResult.failure(unknown, operation_id, stored_warnings)
+                    return (
+                        _with_audit_warning(result, pending=audit_saved is None)
+                        if audit_saved is not True
+                        else result
+                    )
             return await asyncio.shield(task)
         except AppError as exc:
             if identity is None or payload_hash is None:
-                await self._audit_later(
+                audit_saved = await self._audit_later(
                     identity,
                     tool,
                     operation_id,
@@ -240,9 +409,10 @@ class OperationRunner:
                     exc,
                     started,
                     scope,
+                    audit_key=invocation_audit_key,
                 )
             else:
-                await self._audit_later(
+                audit_saved = await self._audit_later(
                     identity,
                     tool,
                     operation_id,
@@ -251,19 +421,42 @@ class OperationRunner:
                     exc,
                     started,
                     scope,
+                    audit_key=invocation_audit_key,
                 )
+            if not audit_saved:
+                exc = _audit_failure_error()
             return ToolResult.failure(exc, operation_id, stored_warnings)
         except (TypeError, ValueError):
             error = AppError(ErrorCode.INVALID_INPUT, "Payload must contain JSON values only.")
-            await self._audit_later(
-                identity, tool, operation_id, None, "failed", error, started, scope
+            audit_saved = await self._audit_later(
+                identity,
+                tool,
+                operation_id,
+                None,
+                "failed",
+                error,
+                started,
+                scope,
+                audit_key=invocation_audit_key,
             )
+            if not audit_saved:
+                error = _audit_failure_error()
             return ToolResult.failure(error, operation_id)
         except Exception:
             error = AppError(ErrorCode.INTERNAL, "The operation could not be completed.")
-            await self._audit_later(
-                identity, tool, operation_id, payload_hash, "failed", error, started, scope
+            audit_saved = await self._audit_later(
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                "failed",
+                error,
+                started,
+                scope,
+                audit_key=invocation_audit_key,
             )
+            if not audit_saved:
+                error = _audit_failure_error()
             return ToolResult.failure(error, operation_id)
         except asyncio.CancelledError:
             if owned_task is None:
@@ -277,12 +470,78 @@ class OperationRunner:
                         AppError(ErrorCode.INTERNAL, "The operation could not be completed."),
                         started,
                         scope,
+                        audit_key=invocation_audit_key,
                     ),
                     context=contextvars.Context(),
                 )
                 self._audits.add(audit_task)
                 audit_task.add_done_callback(self._audits.discard)
             raise
+        finally:
+            if admitted and identity is not None:
+                self._release_identity(identity)
+
+    def _admit_identity(self, identity: Identity) -> None:
+        now = time.monotonic()
+        starts = self._identity_starts.setdefault(identity.name, deque())
+        while starts and starts[0] <= now - _IDENTITY_RATE_WINDOW_SECONDS:
+            starts.popleft()
+        active = self._identity_calls.get(identity.name, 0)
+        if active >= 8 or len(starts) >= 120:
+            raise AppError(ErrorCode.RATE_LIMITED, "Too many requests; retry later.", True)
+        starts.append(now)
+        self._identity_calls[identity.name] = active + 1
+
+    def _release_identity(self, identity: Identity) -> None:
+        active = self._identity_calls.get(identity.name, 0)
+        if active <= 1:
+            self._identity_calls.pop(identity.name, None)
+        else:
+            self._identity_calls[identity.name] = active - 1
+
+    async def audit_refusal(
+        self, identity: Identity | None, tool: ToolName, error: AppError, started: float
+    ) -> bool:
+        return await self._audit_later(
+            identity, tool, None, None, _audit_outcome(error), error, started
+        )
+
+    async def _audit_before_deadline(
+        self,
+        deadline: float,
+        identity: Identity | None,
+        tool: ToolName,
+        op_id: str | None,
+        payload_hash: str | None,
+        outcome: str,
+        error: AppError | None,
+        started: float,
+        scope: Scope | None,
+        *,
+        audit_key: str | None = None,
+    ) -> bool | None:
+        task = asyncio.create_task(
+            self._audit_later(
+                identity,
+                tool,
+                op_id,
+                payload_hash,
+                outcome,
+                error,
+                started,
+                scope,
+                audit_key=audit_key,
+            ),
+            context=contextvars.Context(),
+        )
+        self._audits.add(task)
+        task.add_done_callback(self._audits.discard)
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await asyncio.shield(task)
+        except TimeoutError:
+            # The audit remains tracked; the caller still gets the bounded safe result.
+            return None
 
     async def _reserve_and_complete(
         self,
@@ -292,21 +551,44 @@ class OperationRunner:
         payload_hash: str,
         plan: Plan,
         started: float,
+        deadline: float | None = None,
+        audit_key: str | None = None,
     ) -> ToolResult:
         audit = _audit_fields(
-            identity, tool, operation_id, payload_hash, "pending", None, started, plan.scope
+            identity,
+            tool,
+            operation_id,
+            payload_hash,
+            "pending",
+            None,
+            started,
+            plan.scope,
+            audit_key=audit_key,
         )
         async with self._lifecycle_lock:
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                unknown = _unknown_error()
+                return ToolResult.failure(unknown, operation_id)
             if self._closing:
                 error = AppError(
                     ErrorCode.OPERATION_IN_PROGRESS,
                     "The operation runner is shutting down; retry this operation later.",
                     retryable=True,
                 )
-                await self._audit_later(
-                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                audit_saved = await self._audit_later(
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "failed",
+                    error,
+                    started,
+                    plan.scope,
+                    audit_key=audit_key,
                 )
-                return ToolResult.failure(error, operation_id)
+                return ToolResult.failure(
+                    error if audit_saved else _audit_failure_error(), operation_id
+                )
             acquired, previous, audit_id = await self.database.reserve(
                 identity.name,
                 operation_id,
@@ -315,6 +597,21 @@ class OperationRunner:
                 _scope_dict(plan.scope),
                 audit,
             )
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            unknown = _unknown_error()
+            if acquired == "acquired" and audit_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.database.set_status(identity.name, operation_id, "unknown")
+                audit_saved = await self._finish_reserved_audit(
+                    audit_id, "unknown", unknown, plan.scope, None, started, plan.entity_type
+                )
+                if not audit_saved:
+                    unknown = AppError(
+                        ErrorCode.OUTCOME_UNKNOWN,
+                        f"{unknown.message} {WARNING_AUDIT_FAILED}",
+                        retryable=False,
+                    )
+            return ToolResult.failure(unknown, operation_id)
         if self._closing:
             error = AppError(
                 ErrorCode.OPERATION_IN_PROGRESS,
@@ -324,36 +621,70 @@ class OperationRunner:
             if acquired == "acquired" and audit_id is not None:
                 with contextlib.suppress(Exception):
                     await self.database.set_status(identity.name, operation_id, "unknown")
-                await self._finish_reserved_audit(
+                audit_saved = await self._finish_reserved_audit(
                     audit_id, "unknown", error, plan.scope, None, started, plan.entity_type
                 )
+                result = ToolResult.failure(error, operation_id)
+                if not audit_saved:
+                    result = _with_audit_warning(result)
+                return result
             else:
-                await self._audit_later(
-                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                audit_saved = await self._audit_later(
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "failed",
+                    error,
+                    started,
+                    plan.scope,
+                    audit_key=audit_key,
                 )
+                if not audit_saved:
+                    error = _audit_failure_error()
             return ToolResult.failure(error, operation_id)
         if acquired == "busy":
             error = AppError(
                 ErrorCode.OPERATION_IN_PROGRESS, "This operation is already in progress."
             )
-            await self._audit_later(
-                identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+            audit_saved = await self._audit_later(
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                "failed",
+                error,
+                started,
+                plan.scope,
+                audit_key=audit_key,
             )
+            if not audit_saved:
+                error = _audit_failure_error()
             return ToolResult.failure(error, operation_id)
         if acquired == "mismatch":
             error = AppError(
                 ErrorCode.OPERATION_MISMATCH,
                 "This operation ID was used with different input.",
             )
-            await self._audit_later(
-                identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+            audit_saved = await self._audit_later(
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                "failed",
+                error,
+                started,
+                plan.scope,
+                audit_key=audit_key,
             )
+            if not audit_saved:
+                error = _audit_failure_error()
             return ToolResult.failure(error, operation_id)
         if acquired == "existing" and previous is not None:
             if previous["status"] == "succeeded":
                 self.policy.authorize_scope(identity, tool, _scope_from_record(previous))
                 replay = self._replay(previous, operation_id)
-                await self._audit_later(
+                audit_saved = await self._audit_later(
                     identity,
                     tool,
                     operation_id,
@@ -363,31 +694,80 @@ class OperationRunner:
                     started,
                     _scope_from_record(previous),
                     replay.entity_id,
+                    audit_key=audit_key,
                 )
+                if not audit_saved:
+                    replay = _with_audit_warning(replay)
                 return replay
             if previous["status"] == "pending":
                 error = AppError(
                     ErrorCode.OPERATION_IN_PROGRESS, "This operation is already in progress."
                 )
-                await self._audit_later(
-                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                audit_saved = await self._audit_later(
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "failed",
+                    error,
+                    started,
+                    plan.scope,
+                    audit_key=audit_key,
                 )
+                if not audit_saved:
+                    error = _audit_failure_error()
                 return ToolResult.failure(error, operation_id)
             error = AppError(ErrorCode.INTERNAL, "The operation state changed unexpectedly.")
-            await self._audit_later(
-                identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+            audit_saved = await self._audit_later(
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                "failed",
+                error,
+                started,
+                plan.scope,
+                audit_key=audit_key,
             )
+            if not audit_saved:
+                error = _audit_failure_error()
             return ToolResult.failure(error, operation_id)
         if audit_id is None:
             await self.database.set_status(identity.name, operation_id, "unknown")
             return ToolResult.failure(
-                AppError(ErrorCode.INTERNAL, "The operation reservation was not audited."),
+                _audit_failure_error(),
                 operation_id,
             )
+        audit_status: list[bool] = []
         try:
-            return await self._complete_reserved(
-                identity, tool, operation_id, payload_hash, plan, previous, audit_id, started
-            )
+            if deadline is None:
+                result = await self._complete_reserved(
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    plan,
+                    previous,
+                    audit_id,
+                    started,
+                    audit_status,
+                )
+            else:
+                async with asyncio.timeout_at(deadline):
+                    result = await self._complete_reserved(
+                        identity,
+                        tool,
+                        operation_id,
+                        payload_hash,
+                        plan,
+                        previous,
+                        audit_id,
+                        started,
+                        audit_status,
+                    )
+            if audit_status and not audit_status[0]:
+                result = _with_audit_warning(result)
+            return result
         except BaseException:
             # Reservation is durable. Any unexpected failure from here may follow a POST.
             return ToolResult.failure(
@@ -409,6 +789,7 @@ class OperationRunner:
         previous: dict[str, Any] | None,
         audit_id: int,
         started: float,
+        audit_status: list[bool],
     ) -> ToolResult:
         verification = Verification.VERIFIED
         final: VerifiedEntity | None = plan.already_satisfied
@@ -432,7 +813,12 @@ class OperationRunner:
                     )
                     if step_state == "succeeded":
                         final = await _stored_step_entity(
-                            self.database, identity.name, operation_id, step.name
+                            self.database,
+                            identity,
+                            self.policy,
+                            tool,
+                            operation_id,
+                            step.name,
                         )
                         if final is not None:
                             warnings = _clean((*warnings, *final.warnings))
@@ -450,12 +836,14 @@ class OperationRunner:
                                     "Do not retry with a new operation ID.",
                                 ) from None
                             raise await _unknown_after(
-                                self.database, identity.name, operation_id
+                                self.database, identity, self.policy, tool, operation_id
                             ) from None
                         except Exception:
                             found = None
                         if found is None:
-                            raise await _unknown_after(self.database, identity.name, operation_id)
+                            raise await _unknown_after(
+                                self.database, identity, self.policy, tool, operation_id
+                            )
                         final = found
                         confirmed = found if step is plan.steps[-1] else None
                         warnings = _clean((*warnings, *found.warnings))
@@ -474,9 +862,36 @@ class OperationRunner:
                         )
                         continue
                     # No row or an explicit upstream rejection has no known side effect.
-                    await self.database.set_step(
-                        identity.name, operation_id, step.name, "attempting"
-                    )
+                    try:
+                        await self.database.set_step(
+                            identity.name, operation_id, step.name, "attempting"
+                        )
+                    except Exception:
+                        try:
+                            marker_status = await self.database.step_status(
+                                identity.name, operation_id, step.name
+                            )
+                        except Exception:
+                            marker_status = None
+                            marker_readable = False
+                        else:
+                            marker_readable = True
+                        marker_may_have_committed = marker_status in {
+                            "attempting",
+                            "written",
+                            "unknown",
+                            "succeeded",
+                        }
+                        if marker_readable and not marker_may_have_committed:
+                            raise AppError(
+                                ErrorCode.INTERNAL,
+                                "The write attempt marker was not saved; retry safely with the "
+                                "same operation ID.",
+                                retryable=True,
+                            ) from None
+                        with contextlib.suppress(Exception):
+                            await self.database.set_status(identity.name, operation_id, "unknown")
+                        raise _unknown_error() from None
                     try:
                         written = await self.api.write(step.endpoint, step.body)
                     except UpstreamRejected as exc:
@@ -501,7 +916,7 @@ class OperationRunner:
                         with contextlib.suppress(Exception):
                             await self.database.set_status(identity.name, operation_id, "unknown")
                         raise await _unknown_after(
-                            self.database, identity.name, operation_id
+                            self.database, identity, self.policy, tool, operation_id
                         ) from exc
                     except BaseException:
                         with contextlib.suppress(Exception):
@@ -632,22 +1047,27 @@ class OperationRunner:
                     verification=Verification.PENDING,
                     warnings=_clean((*warnings, *confirmed.warnings, WARNING_UNRECORDED)),
                 )
-            error = await _unknown_after(self.database, identity.name, operation_id)
+            error = await _unknown_after(self.database, identity, self.policy, tool, operation_id)
             return ToolResult.failure(error, operation_id, warnings)
         finally:
             # The initial attempt audit was committed atomically with reservation.
             # This outcome entry is best effort and carries identifiers only.
-            await self._finish_reserved_audit(
-                audit_id,
-                status,
-                error,
-                plan.scope,
-                final_entity_id,
-                started,
-                plan.entity_type,
+            audit_status.append(
+                await self._finish_reserved_audit(
+                    audit_id,
+                    status,
+                    error,
+                    plan.scope,
+                    final_entity_id,
+                    started,
+                    plan.entity_type,
+                )
             )
 
     def _replay(self, row: dict[str, Any], operation_id: str) -> ToolResult:
+        warnings = load_warnings(row.get("warnings_json"))
+        if row.get("result_json") is None:
+            warnings = _clean((*warnings, WARNING_EXPIRED))
         return ToolResult(
             ok=True,
             operation_id=operation_id,
@@ -655,7 +1075,7 @@ class OperationRunner:
             entity_id=row["entity_id"],
             data=json.loads(row["result_json"] or "{}"),
             verification=Verification(row["verification"] or "pending"),
-            warnings=load_warnings(row.get("warnings_json")),
+            warnings=warnings,
         )
 
     async def _audit_later(
@@ -669,14 +1089,29 @@ class OperationRunner:
         started: float,
         scope: Scope | None = None,
         entity_id: int | None = None,
-    ) -> None:
+        audit_key: str | None = None,
+    ) -> bool:
         fields = _audit_fields(
-            identity, tool, op_id, payload_hash, outcome, error, started, scope, entity_id
+            identity,
+            tool,
+            op_id,
+            payload_hash,
+            outcome,
+            error,
+            started,
+            scope,
+            entity_id,
+            audit_key,
         )
-        try:
-            await self.database.audit_call(**fields)
-        except Exception:
-            _LOG.error("MCP audit persistence failed.")
+        for attempt in range(3):
+            try:
+                await self.database.audit_call(**fields)
+                return True
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        _LOG.error("MCP audit persistence failed after bounded retries.")
+        return False
 
     async def _audit_owned(self, *args: Any, **kwargs: Any) -> None:
         task = asyncio.create_task(
@@ -695,7 +1130,7 @@ class OperationRunner:
         entity_id: int | None,
         started: float,
         entity_type: str | None = None,
-    ) -> None:
+    ) -> bool:
         try:
             await self.database.finish_audit(
                 audit_id,
@@ -713,8 +1148,10 @@ class OperationRunner:
                 entity_id=entity_id,
                 duration_ms=max(0, int((time.monotonic() - started) * 1000)),
             )
+            return True
         except Exception:
             _LOG.error("MCP audit persistence failed.")
+            return False
 
     async def shutdown(self) -> None:
         """Wait for accepted operations; leave unfinished operations recoverable."""
@@ -742,7 +1179,9 @@ class OperationRunner:
             task.exception()
 
 
-_FIXED_WARNINGS = frozenset({WARNING_UNREAD, WARNING_UNRECORDED})
+_FIXED_WARNINGS = frozenset(
+    {WARNING_UNREAD, WARNING_UNRECORDED, WARNING_AUDIT_FAILED, WARNING_AUDIT_PENDING}
+)
 
 
 def _clean(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -857,6 +1296,7 @@ def _audit_fields(
     started: float,
     scope: Scope | None = None,
     entity_id: int | None = None,
+    audit_key: str | None = None,
 ) -> dict[str, Any]:
     return {
         "timestamp": datetime_now(),
@@ -872,6 +1312,7 @@ def _audit_fields(
         "error_code": error.code.value if error else None,
         "correlation_id": op_id or uuid.uuid4().hex,
         "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+        "audit_key": audit_key or uuid.uuid4().hex,
     }
 
 
@@ -887,12 +1328,39 @@ def _audit_outcome(error: AppError) -> str:
     return "failed"
 
 
+def _audit_failure_error() -> AppError:
+    return AppError(ErrorCode.INTERNAL, AUDIT_FAILURE_MESSAGE)
+
+
+def _with_audit_warning(result: ToolResult, *, pending: bool = False) -> ToolResult:
+    warning = WARNING_AUDIT_PENDING if pending else WARNING_AUDIT_FAILED
+    return result.model_copy(update={"warnings": _clean((*result.warnings, warning))})
+
+
 async def _stored_step_entity(
-    database: Database, identity: str, op_id: str, name: str
+    database: Database,
+    identity: Identity,
+    policy: Policy,
+    tool: ToolName,
+    op_id: str,
+    name: str,
 ) -> VerifiedEntity | None:
-    row = await database.step_result(identity, op_id, name)
+    operation = await database.lookup(identity.name, op_id)
+    row = await database.step_result(identity.name, op_id, name)
     if row is None:
         return None
+    if operation is None:
+        raise _unknown_error()
+    saved_scope = _scope_from_record(operation)
+    entity_scope = _stored_entity_scope(
+        row.get("data") or {}, saved_scope, row.get("entity_id"), tool
+    )
+    try:
+        policy.authorize_scope(identity, tool, saved_scope)
+        policy.authorize_scope(identity, tool, entity_scope)
+    except AppError:
+        # Preserve the operation's unknown state without disclosing its stored entity.
+        raise _unknown_error() from None
     return VerifiedEntity(
         int(row["entity_id"] or 0),
         row["data"] or {},
@@ -901,12 +1369,86 @@ async def _stored_step_entity(
     )
 
 
-async def _unknown_after(database: Database, identity: str, op_id: str) -> AppError:
+async def _unknown_after(
+    database: Database,
+    identity: Identity,
+    policy: Policy,
+    tool: ToolName,
+    op_id: str,
+) -> AppError:
     """An ``outcome_unknown`` error that names the latest written entity and its step."""
-    row = await database.last_step_result(identity, op_id)
+    operation = await database.lookup(identity.name, op_id)
+    row = await database.last_step_result(identity.name, op_id)
     if row is None or not row["entity_id"]:
         return _unknown_error()
+    if operation is None:
+        return _unknown_error()
+    saved_scope = _scope_from_record(operation)
+    entity_scope = _stored_entity_scope(
+        row.get("data") or {}, saved_scope, row.get("entity_id"), tool
+    )
+    try:
+        policy.authorize_scope(identity, tool, saved_scope)
+        policy.authorize_scope(identity, tool, entity_scope)
+    except AppError:
+        return _unknown_error()
     return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), row["step_name"])
+
+
+async def _unknown_for_last_step(
+    database: Database,
+    identity: Identity,
+    policy: Policy,
+    tool: ToolName,
+    op_id: str,
+    plan: Plan,
+) -> AppError:
+    """Expose a known ID during failed replay preparation only for the plan's final step."""
+    if not plan.steps:
+        return _unknown_error()
+    operation = await database.lookup(identity.name, op_id)
+    row = await database.last_step_result(identity.name, op_id)
+    if row is None or row["step_name"] != plan.steps[-1].name or not row["entity_id"]:
+        return _unknown_error()
+    if operation is None:
+        return _unknown_error()
+    saved_scope = _scope_from_record(operation)
+    entity_scope = _stored_entity_scope(
+        row.get("data") or {}, saved_scope, row.get("entity_id"), tool
+    )
+    try:
+        policy.authorize_scope(identity, tool, saved_scope)
+        policy.authorize_scope(identity, tool, entity_scope)
+    except AppError:
+        return _unknown_error()
+    return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), str(row["step_name"]))
+
+
+def _stored_entity_scope(
+    data: Mapping[str, Any], saved_scope: Scope, entity_id: Any, tool: ToolName
+) -> Scope:
+    """Reconstruct the scope of a stored entity without trusting the plan arguments."""
+    client_id = data.get(
+        "project_client_id",
+        data.get(
+            "ticket_client_id",
+            data.get("document_client_id", data.get("client_id", saved_scope.client_id)),
+        ),
+    )
+    if not isinstance(client_id, int) or isinstance(client_id, bool) or client_id < 0:
+        client_id = saved_scope.client_id
+    project_id = data.get("project_id", data.get("ticket_project_id", saved_scope.project_id))
+    ticket_id = data.get(
+        "ticket_id",
+        data.get("ticket_reply_ticket_id", saved_scope.ticket_id),
+    )
+    if tool is ToolName.CREATE_PROJECT and project_id is None:
+        project_id = entity_id
+    if not isinstance(project_id, int) or isinstance(project_id, bool) or project_id <= 0:
+        project_id = None if project_id is None else saved_scope.project_id
+    if not isinstance(ticket_id, int) or isinstance(ticket_id, bool) or ticket_id <= 0:
+        ticket_id = None if ticket_id is None else saved_scope.ticket_id
+    return Scope(client_id=client_id, project_id=project_id, ticket_id=ticket_id)
 
 
 def _unknown_error(entity: VerifiedEntity | None = None, step_name: str | None = None) -> AppError:

@@ -35,13 +35,14 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-021 | 2026-12-11 | 2.1 | Alta | La respuesta al modificar un proyecto interno mostraba tickets de otros clientes | Resuelto (`4fd3df1`) |
 | ERR-022 | 2026-12-11 | 2.1, 2.4 | Media | Al repetir una edición tras perder la respuesta, salía un conflicto falso | Resuelto (`4fd3df1`, `6903066`) |
 | ERR-023 | 2026-12-11 | 1.3 | Alta | En modo stdio, el servidor no se detenía al pedírselo mientras el cliente seguía conectado | Resuelto (`e100e96`) |
-| ERR-024 | 2026-12-11 | 3.1 | Media | Un agente podía imitar la referencia de otro y hacer que adoptara un registro equivocado tras perder una respuesta | En corrección |
+| ERR-024 | 2026-12-11 | 3.1 | Media | Un agente podía imitar la referencia de otro y hacer que adoptara un registro equivocado tras perder una respuesta | Resuelto (`ff6914e`) |
 | ERR-025 | 2026-12-11 | 1.4b | Alta | Tras una actualización fallida o una vuelta atrás, el servicio podía seguir con la versión equivocada | En corrección, con diseño nuevo (D-19) |
 | ERR-026 | 2026-12-11 | 1.3 | Media | Un error al leer una respuesta corrupta conservaba la clave de ITFlow en la cadena de la excepción | Resuelto (`1a4f39b`) |
 | ERR-027 | 2026-12-11 | 1.3 | Baja | Al agotarse el límite de tiempo, la comprobación de estado daba por caídos puntos que no había llegado a consultar | Resuelto (`1a4f39b`) |
-| ERR-028 | 2026-12-11 | 3.1b | Media | Un fallo de la base de datos antes de anotar el intento se informaba como «no sé si se escribió», cuando no se había enviado nada | En corrección (ronda 5) |
-| ERR-029 | 2026-12-11 | 3.1b | Media | Con la lista de avisos llena, el aviso de «no se pudo auditar» desaparecía de la respuesta | En corrección (ronda 5) |
-| ERR-030 | 2026-12-11 | 3.1b | Baja | Una auditoría pendiente de confirmar se describía como auditoría fallida | En corrección (ronda 5) |
+| ERR-028 | 2026-12-11 | 3.1b | Media | Un fallo de la base de datos antes de anotar el intento se informaba como «no sé si se escribió», cuando no se había enviado nada | Resuelto (`ff6914e`) |
+| ERR-029 | 2026-12-11 | 3.1b | Media | Con la lista de avisos llena, el aviso de «no se pudo auditar» desaparecía de la respuesta | Resuelto (`ff6914e`) |
+| ERR-030 | 2026-12-11 | 3.1b | Baja | Una auditoría pendiente de confirmar se describía como auditoría fallida | Resuelto (`ff6914e`) |
+| ERR-031 | 2026-12-11 | 3.1b | Baja | Una prueba falló una sola vez al mezclar 3.1b en `main` y no se ha podido reproducir en nueve ejecuciones; no se sabe cuál | Abierto, en investigación |
 
 Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 
