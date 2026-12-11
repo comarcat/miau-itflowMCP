@@ -67,20 +67,21 @@ if not hidden(socket_dir):
     try:
         names = os.listdir(socket_dir)
     except PermissionError:
-        names = []
+        names = None
     except FileNotFoundError:
         fail("configured MariaDB socket directory does not exist")
-    for name in names:
-        path = os.path.join(socket_dir, name)
-        try:
-            if not stat.S_ISSOCK(os.stat(path).st_mode):
+    if names is not None:
+        for name in names:
+            path = os.path.join(socket_dir, name)
+            try:
+                if not stat.S_ISSOCK(os.stat(path).st_mode):
+                    continue
+            except (FileNotFoundError, PermissionError):
                 continue
-        except (FileNotFoundError, PermissionError):
-            continue
-        connection = socket.socket(socket.AF_UNIX)
-        try:
-            if connection.connect_ex(path) == 0:
-                fail("a MariaDB socket accepted a connection")
-        finally:
-            connection.close()
-    fail("MariaDB socket directory is visible in the service namespace")
+            connection = socket.socket(socket.AF_UNIX)
+            try:
+                if connection.connect_ex(path) == 0:
+                    fail("a MariaDB socket accepted a connection")
+            finally:
+                connection.close()
+        fail("MariaDB socket directory is visible in the service namespace")

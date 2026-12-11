@@ -83,16 +83,17 @@ UV_LINK_MODE=copy "$UV" run --no-project --with pip==24.3.1 python -m pip downlo
   "${platform_args[@]}" -r "$TMP/target-requirements.txt"
 [[ -n "$(find "$TMP/wheelhouse" -maxdepth 1 -name '*.whl' -print -quit)" ]] || { echo 'No target wheels downloaded.' >&2; exit 1; }
 mv "$TMP/wheelhouse" "$OUT/deploy/wheelhouse"
+rm -f -- "$OUT/deploy/.gitignore"
 cp "$ROOT/deploy/mcp_deploy.py" "$ROOT/deploy/database_helper.py" \
   "$ROOT/deploy/check-isolation.py" "$OUT/deploy/"
 cat > "$OUT/deploy/server.env.example" <<'ENV'
 ITFLOW_BASE_URL=https://itflow.example.invalid
-ITFLOW_API_KEY_FILE=/etc/miautrix-itflow-mcp/itflow-api-key
+ITFLOW_API_KEY_FILE=/var/lib/miautrix-itflow-mcp/itflow-api-key
 ITFLOW_CA_FILE=
 ITFLOW_TIMEOUT_SECONDS=20
 ITFLOW_APPROVER_USER_ID=
 ITFLOW_STATUS_MAP=
-MCP_IDENTITIES_FILE=/etc/miautrix-itflow-mcp/identities.toml
+MCP_IDENTITIES_FILE=/var/lib/miautrix-itflow-mcp/identities.toml
 MCP_STDIO_IDENTITY=
 MCP_ALLOWED_CLIENT_IDS=0
 MCP_ALLOWED_PROJECT_IDS=
@@ -132,6 +133,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
+ReadWritePaths=/var/lib/miautrix-itflow-mcp
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
@@ -143,5 +145,5 @@ AmbientCapabilities=
 InaccessiblePaths=@WEB_CONFIG_FILE@ @WEB_UPLOADS_DIR@ @MARIADB_SOCKET_DIR@
 UNIT
 printf 'python=3.13\narchitecture=%s\n' "$ARCH" > "$OUT/deploy/TARGET"
-(cd "$OUT/deploy" && { sha256sum ./*.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example; sha256sum wheelhouse/*.whl; } > SHA256SUMS)
+(cd "$OUT/deploy" && { sha256sum *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example; sha256sum wheelhouse/*.whl; } > SHA256SUMS)
 echo "Release bundle assembled at $OUT; verify SHA256SUMS and transfer the entire directory."

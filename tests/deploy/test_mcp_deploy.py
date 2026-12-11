@@ -20,6 +20,7 @@ from deploy.mcp_deploy import (  # noqa: E402
     parse_env,
     parser,
     release_unit,
+    service_check,
     verify_bundle,
 )
 
@@ -138,6 +139,14 @@ def test_bundle_rejects_empty_changed_missing_and_unlisted_files(tmp_path: Path)
         verify_bundle(tmp_path)
 
 
+def test_bundle_accepts_sha256sum_binary_marker(tmp_path: Path) -> None:
+    payload = tmp_path / "payload.whl"
+    payload.write_bytes(b"wheel bytes")
+    checksum = hashlib.sha256(payload.read_bytes()).hexdigest()
+    (tmp_path / "SHA256SUMS").write_text(f"{checksum} *payload.whl\n")
+    assert verify_bundle(tmp_path)
+
+
 def test_cli_subcommands_and_arguments_parse() -> None:
     cli = parser()
     for argv in (
@@ -168,6 +177,53 @@ def test_cli_subcommands_and_arguments_parse() -> None:
         cli.parse_args(["configure"])
     with pytest.raises(SystemExit):
         cli.parse_args(["upgrade", "--bundle", "x", "--mistyped"])
+
+
+def test_service_check_uses_the_unit_environment(tmp_path: Path) -> None:
+    paths = Paths(
+        base=tmp_path / "opt",
+        etc=tmp_path / "etc",
+        state=tmp_path / "state",
+        deploy=tmp_path / "deploy",
+        unit=tmp_path / "unit.service",
+    )
+    paths.etc.mkdir()
+    (paths.etc / "server.env").write_text(
+        "ITFLOW_BASE_URL=https://192.0.2.123\nMCP_BIND=127.0.0.1\n"
+    )
+    (paths.etc / "network.env").write_text("MCP_PORT=8765\nMCP_BIND=127.0.0.2\n")
+    system = System(paths)
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def record(argv: list[str], *, env: dict[str, str] | None = None) -> None:
+        calls.append((argv, env))
+
+    system.run = record  # type: ignore[method-assign]
+    service_check(system)
+    assert len(calls) == 1
+    argv, environment = calls[0]
+    assert argv[0:4] == ["runuser", "--preserve-environment", "-u", "miautrix-itflow-mcp"]
+    assert environment is not None
+    assert environment["ITFLOW_BASE_URL"] == "https://192.0.2.123"
+    assert environment["MCP_BIND"] == "127.0.0.2"
+    assert environment["MCP_PORT"] == "8765"
+    assert environment["PATH"].startswith("/usr/local/sbin:")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="release scripts use POSIX shebangs")
+def test_venv_console_scripts_use_the_stable_current_path(tmp_path: Path) -> None:
+    paths = Paths(base=tmp_path / "opt")
+    venv = tmp_path / "building/venv"
+    scripts = venv / "bin"
+    scripts.mkdir(parents=True)
+    executable = scripts / "miautrix-itflow-mcp"
+    executable.write_text(f"#!{venv}/bin/python\nprint('ok')\n")
+    executable.chmod(0o755)
+
+    System(paths).stabilize_venv_scripts(venv)
+
+    assert executable.read_text().startswith(f"#!{paths.base}/current/venv/bin/python\n")
+    assert executable.stat().st_mode & 0o777 == 0o755
 
 
 def test_system_commands_use_argument_vectors_without_shell() -> None:

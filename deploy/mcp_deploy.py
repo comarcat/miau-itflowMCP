@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -57,10 +57,16 @@ class System:
         check: bool = True,
         timeout: int = 60,
         input_data: bytes | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         try:
             result = subprocess.run(  # noqa: S603 -- fixed argument arrays, shell parsing is disabled.
-                list(argv), input=input_data, capture_output=True, timeout=timeout, check=False
+                list(argv),
+                input=input_data,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env=dict(env) if env is not None else None,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise DeployError(f"No se pudo ejecutar {argv[0]}: {exc}") from exc
@@ -97,6 +103,17 @@ class System:
 
     def copy_bundle(self, source: Path, dest: Path) -> None:
         shutil.copytree(source, dest, symlinks=False)
+
+    def stabilize_venv_scripts(self, venv: Path) -> None:
+        temporary_prefix = f"#!{venv}/bin/".encode()
+        stable_prefix = f"#!{self.p.base}/current/venv/bin/".encode()
+        for script in venv.joinpath("bin").iterdir():
+            if script.is_symlink() or not script.is_file():
+                continue
+            content = self.read(script)
+            if content.startswith(temporary_prefix):
+                mode = stat.S_IMODE(script.stat().st_mode)
+                self.write(script, content.replace(temporary_prefix, stable_prefix, 1), mode)
 
     def remove(self, path: Path) -> None:
         if path.is_symlink() or path.is_file():
@@ -200,10 +217,12 @@ def verify_bundle(directory: Path) -> str:
         raise DeployError("SHA256SUMS falta o está vacío.")
     listed: set[str] = set()
     for line in checksum.read_text().splitlines():
-        digest, sep, name = line.partition("  ")
+        digest = line[:64]
+        suffix = line[64:]
+        name = suffix[2:] if suffix.startswith(("  ", " *")) else ""
         relative = Path(name)
         if (
-            not sep
+            not name
             or not re.fullmatch(r"[0-9a-f]{64}", digest)
             or relative.is_absolute()
             or ".." in relative.parts
@@ -247,6 +266,13 @@ def release_name(bundle: Path, digest: str) -> str:
 def activate(system: System, release: Path) -> None:
     if not release.is_dir() or release.parent != system.p.base / "releases":
         raise DeployError("La versión no existe dentro del directorio releases.")
+    state = (
+        system.run(["systemctl", "show", "--property=ActiveState", "--value", SERVICE], check=False)
+        .stdout.decode()
+        .strip()
+    )
+    if state == "failed":
+        system.run(["systemctl", "reset-failed", SERVICE])
     system.run(["systemctl", "stop", SERVICE])
     system.replace_link(system.p.base / "current", release)
     system.write(system.p.isolation, system.read(release / "check-isolation.py"), 0o755)
@@ -312,6 +338,7 @@ def preflight(system: System, paths: tuple[str, str, str] | None = None) -> None
         "--property=PrivateTmp=yes",
         "--property=ProtectSystem=strict",
         "--property=ProtectHome=yes",
+        "--property=ReadWritePaths=-/var/lib/miautrix-itflow-mcp",
         "--property=ProtectKernelTunables=yes",
         "--property=ProtectKernelModules=yes",
         "--property=ProtectControlGroups=yes",
@@ -400,6 +427,7 @@ def install(system: System, bundle: Path) -> None:
             system.run(
                 [str(temp / "venv/bin/pip"), "install", "--no-index", "--no-deps", str(wheel)]
             )
+            system.stabilize_venv_scripts(temp / "venv")
             for name in ("check-isolation.py", "database_helper.py", "unit.service", "TARGET"):
                 shutil.copy2(payload / name, temp / name)
             (temp / "DIGEST").write_text(digest + "\n")
@@ -494,6 +522,24 @@ def database_helper(
 def database_path(system: System) -> str:
     env = parse_env(system.read(system.p.etc / "server.env"))
     return env.get("MCP_DB_PATH", str(system.p.state / "operations.sqlite3"))
+
+
+def service_check(system: System) -> None:
+    values = parse_env(system.read(system.p.etc / "server.env"))
+    values.update(parse_env(system.read(system.p.etc / "network.env")))
+    values["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    system.run(
+        [
+            "runuser",
+            "--preserve-environment",
+            "-u",
+            USER,
+            "--",
+            str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"),
+            "check",
+        ],
+        env=values,
+    )
 
 
 def recovery_failure(system: System, operation: str, errors: list[str]) -> DeployError:
@@ -680,11 +726,15 @@ def status(system: System) -> None:
     if active and pid.isdigit() and int(pid):
         isolation = "verified in service namespace"
         try:
-            for path in isolation_paths(system):
-                target = f"/proc/{pid}/root{path}"
-                if system.run(["test", "-e", target], check=False).returncode == 0:
-                    isolation = "FAILED: configured path is visible"
-                    break
+            expected = set(isolation_paths(system))
+            mountinfo = system.run(["cat", f"/proc/{pid}/mountinfo"]).stdout.decode()
+            hidden_mounts = set()
+            for line in mountinfo.splitlines():
+                fields = line.split()
+                if len(fields) > 5 and fields[3].startswith("/systemd/inaccessible/"):
+                    hidden_mounts.add(fields[4])
+            if not expected.issubset(hidden_mounts):
+                isolation = "FAILED: configured paths are not all inaccessible mounts"
         except DeployError:
             isolation = "FAILED: configured path is missing"
     last_backup = "none"
@@ -707,7 +757,7 @@ def status(system: System) -> None:
 
 
 def start_service(system: System) -> None:
-    system.run([str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"])
+    service_check(system)
     system.run(["systemctl", "start", SERVICE])
     system.health(system.p.etc / "network.env")
     system.run(["systemctl", "enable", SERVICE])
@@ -740,7 +790,7 @@ def dispatch(system: System, args: argparse.Namespace) -> None:
     elif args.command == "backup":
         sys.stdout.write(f"{backup(system)}\n")
     elif args.command == "check":
-        system.run([str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"])
+        service_check(system)
     elif args.command == "start":
         start_service(system)
     elif args.command == "uninstall":
@@ -793,7 +843,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with system.lock():
                 system.clear_marker()
             return 0
-        if mutating:
+        if mutating or args.command == "check":
             require_root(system)
         if mutating:
             if args.command == "install":
