@@ -16,14 +16,14 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | done |
 | 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | done |
 | 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | done |
-| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress |
+| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress (falta la composición real) |
 | 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
-| 2.0 | Banco de pruebas común de las herramientas | Codex D | 1.2, 1.3, 1.4 | in_progress |
-| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | planned |
-| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | planned |
-| 2.3 | Tareas, gates, validación de cierre | Codex C | 1.1, 1.2 | planned |
-| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | planned |
+| 2.0 | Banco de pruebas común de las herramientas | Codex D + Sonnet | 1.2, 1.3, 1.4 | done |
+| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | done |
+| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
+| 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | done |
+| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | in_progress |
 | 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | planned |
 | 3.2 | Instalación LXC y smoke tests | Codex | 3.1 | planned |
 | 3.3 | UAT en proyecto piloto y autorización de producción | Owner | 3.2 | planned |
@@ -87,14 +87,15 @@ Pendiente menor: tres pruebas (tope total en POST, tope total con fallos rápido
 
 **Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17. Revisado por Sonnet en tres rondas; commit `b746415`.
 
-En curso una ronda corta: tope del apagado cuando SQLite está ocupado y pruebas pendientes.
+El tope del apagado con SQLite ocupado se corrigió en `9dde02b`. Faltan dos pruebas menores (`write_confirmed`), que se añaden en 2.2.
 
 ### 1.3 Estructura MCP — Codex C
-- [ ] Servidor con SDK oficial, stdio y Streamable HTTP
-- [ ] Autenticación y validación de origen en HTTP; bind a localhost por defecto
-- [ ] TLS y filtro de equipos permitidos para el uso en la LAN (D-16, D-17)
-- [ ] `itflow_health`
-- [ ] `pyproject.toml`, lockfile, `.env.example` y wheel
+- [x] Servidor con SDK oficial, stdio y Streamable HTTP
+- [x] Autenticación y validación de origen en HTTP; bind a localhost por defecto
+- [x] TLS y filtro de equipos permitidos para el uso en la LAN (D-16, D-17)
+- [x] `itflow_health`
+- [x] `pyproject.toml`, lockfile, `.env.example` y wheel
+- [ ] Composición con los módulos reales y pruebas de extremo a extremo (gate G2)
 
 **Aceptación:** `tools/list` y `tools/call` responden con mock. Cubre A01 en simulación.
 
@@ -115,8 +116,8 @@ En curso una ronda corta: tope del apagado cuando SQLite está ocupado y pruebas
 ## Fase 2 — Herramientas (en paralelo)
 
 ### 2.1 Proyectos y clientes — Codex A
-- [ ] `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`
-- [ ] `create_project`, `update_project`, `apply_project_template`
+- [x] `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`
+- [x] `create_project`, `update_project`, `apply_project_template`
 
 Cubre A02, A04 y A09.
 
@@ -126,10 +127,10 @@ Cubre A02, A04 y A09.
 
 Cubre A03, A05 y A06.
 
-### 2.3 Tareas y gates — Codex C
-- [ ] `list_tasks`, `create_task`, `update_task`, `complete_task`
-- [ ] `request_approval`, `get_approval_status`
-- [ ] `prepare_project_closure` (sin mutar)
+### 2.3 Tareas y gates — Codex A
+- [x] `list_tasks`, `create_task`, `update_task`, `complete_task`
+- [x] `request_approval`, `get_approval_status`
+- [x] `prepare_project_closure` (sin mutar)
 
 Cubre A03, A07 y A14.
 

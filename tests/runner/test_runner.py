@@ -4,7 +4,9 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -524,6 +526,23 @@ async def test_audit_records_client_project_and_ticket_scope(tmp_path):
     await db.close()
 
 
+def test_audit_fields_include_client_project_and_ticket():
+    from miautrix_itflow_mcp.runner import _audit_fields
+
+    scope = Scope(0, project_id=41, ticket_id=73)
+    fields = _audit_fields(
+        Identity("audit", Role.ORCHESTRATOR, frozenset({0})),
+        ToolName.COMPLETE_TASK,
+        "audit-fields",
+        "hash",
+        "pending",
+        None,
+        time.monotonic(),
+        scope,
+    )
+    assert (fields["client_id"], fields["project_id"], fields["ticket_id"]) == (0, 41, 73)
+
+
 @pytest.mark.anyio
 async def test_shutdown_timeout_cancels_owned_operation_into_unknown(tmp_path):
     class BlockingAPI(API):
@@ -543,13 +562,175 @@ async def test_shutdown_timeout_cancels_owned_operation_into_unknown(tmp_path):
         runner.mutate(ToolName.CREATE_PROJECT, "shutdown-inflight", {"x": 1}, prepare)
     )
     await api.entered.wait()
+    started = time.monotonic()
     await runner.shutdown()
-    assert request.done(), "shutdown must cancel work left after its drain limit"
-    result = await request
+    assert time.monotonic() - started < 0.2
+    result = await asyncio.wait_for(request, timeout=0.2)
     row = await db.lookup("fake-orchestrator", "shutdown-inflight")
     assert api.posts == 1
     assert row["status"] == "unknown"
     assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_shutdown_deadline_and_post_reservation_close_check(tmp_path, monkeypatch):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    runner.shutdown_timeout = 0.1
+    reserve_started = asyncio.Event()
+    allow_reserve = asyncio.Event()
+    original_reserve = db.reserve
+
+    async def delayed_reserve(*args, **kwargs):
+        reserve_started.set()
+        try:
+            await allow_reserve.wait()
+        except asyncio.CancelledError:
+            await allow_reserve.wait()
+        return await original_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(db, "reserve", delayed_reserve)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    request = asyncio.create_task(
+        runner.mutate(ToolName.CREATE_PROJECT, "close-race", {"x": 1}, prepare)
+    )
+    await reserve_started.wait()
+    started = time.monotonic()
+    await runner.shutdown()
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.3
+    allow_reserve.set()
+    result = await request
+    assert result.error.code is ErrorCode.OPERATION_IN_PROGRESS
+    assert result.error.retryable
+    assert api.posts == 0
+    assert (await db.lookup("fake-orchestrator", "close-race"))["status"] == "unknown"
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_shutdown_deadline_with_external_sqlite_write_lock(tmp_path, monkeypatch):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    runner.shutdown_timeout = 0.1
+    blocker = sqlite3.connect(db.path, timeout=0)
+    blocker.execute("BEGIN IMMEDIATE")
+    reserve_started = asyncio.Event()
+    original_reserve = db.reserve
+
+    async def observed_reserve(*args, **kwargs):
+        reserve_started.set()
+        return await original_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(db, "reserve", observed_reserve)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    request = asyncio.create_task(
+        runner.mutate(ToolName.CREATE_PROJECT, "sqlite-shutdown-lock", {"x": 1}, prepare)
+    )
+    await reserve_started.wait()
+    started = time.monotonic()
+    await runner.shutdown()
+    elapsed = time.monotonic() - started
+    blocker.rollback()
+    blocker.close()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    row = await db.lookup("fake-orchestrator", "sqlite-shutdown-lock")
+    assert elapsed < 0.3
+    assert api.posts == 0
+    assert row is None or row["status"] == "pending"
+    await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failed_state", ["written", "succeeded"])
+async def test_result_persistence_step_failure_returns_known_pending_entity(
+    tmp_path, monkeypatch, failed_state
+):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    original_set_step = db.set_step
+
+    async def fail_state(identity, op_id, name, status, *args, **kwargs):
+        if status == failed_state:
+            raise OSError("database unavailable")
+        await original_set_step(identity, op_id, name, status, *args, **kwargs)
+
+    monkeypatch.setattr(db, "set_step", fail_state)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, f"set-step-{failed_state}", {"x": 1}, prepare
+    )
+    assert result.ok
+    assert result.entity_id == 301
+    assert result.verification is Verification.PENDING
+    assert api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_complete_reserved_base_exception_becomes_unknown_result(tmp_path, monkeypatch):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner, "_complete_reserved", cancelled)
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT,
+        "base-exception-reserved",
+        {"x": 1},
+        lambda identity, ref: asyncio.sleep(0, result=build_plan(api)),
+    )
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_unknown_error_includes_last_known_entity_id(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    second_step = build_step(api, "complete")
+
+    async def fail_second(endpoint, body):
+        api.posts += 1
+        if body.get("step") == "complete":
+            raise UpstreamUncertain()
+        return WriteResult(777, 1)
+
+    api.write = fail_second
+
+    async def prepare(identity, ref):
+        first = build_step(api, "evidence")
+        second = Step(
+            second_step.name,
+            second_step.endpoint,
+            {"step": "complete"},
+            second_step.verify,
+            second_step.reconcile,
+        )
+        return Plan("task", Scope(0), [first, second])
+
+    result = await runner.mutate(ToolName.COMPLETE_TASK, "known-id-unknown", {"x": 1}, prepare)
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert "Known entity ID: 777" in result.error.message
+    await runner.shutdown()
     await db.close()
 
 
@@ -667,7 +848,7 @@ async def test_result_persistence_failure_is_recoverable_without_post(tmp_path, 
 @pytest.mark.anyio
 async def test_last_written_entity_does_not_invent_id_zero(tmp_path):
     runner, db = await make_runner(tmp_path, API())
-    from miautrix_itflow_mcp.runner import _last_written_entity
+    from miautrix_itflow_mcp.runner import _unknown_after
 
     await db.reserve(
         "fake-orchestrator",
@@ -683,7 +864,8 @@ async def test_last_written_entity_does_not_invent_id_zero(tmp_path):
         },
     )
     await db.set_step("fake-orchestrator", "zero-id", "create", "written", 0, {})
-    assert await _last_written_entity(db, "fake-orchestrator", "zero-id") is None
+    error = await _unknown_after(db, "fake-orchestrator", "zero-id")
+    assert "Known entity ID" not in error.message
     await runner.shutdown()
     await db.close()
 

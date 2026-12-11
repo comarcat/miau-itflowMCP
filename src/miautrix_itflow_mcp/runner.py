@@ -14,7 +14,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from .errors import AppError, ErrorCode, UpstreamRejected, UpstreamUncertain
-from .models import Identity, Scope, ToolName, ToolResult, Verification
+from .models import (
+    MAX_WARNING_LENGTH,
+    MAX_WARNINGS,
+    Identity,
+    Scope,
+    ToolName,
+    ToolResult,
+    Verification,
+)
 from .ports import (
     IdentityProvider,
     ITFlowApi,
@@ -25,9 +33,17 @@ from .ports import (
     VerifiedEntity,
 )
 from .storage import Database
+from .storage.database import load_warnings
 from .text import operation_ref
 
 _LOG = logging.getLogger(__name__)
+
+WARNING_UNREAD = "The write was accepted but could not be re-read; check it in ITFlow."
+"""Fixed warning when ``verify`` raised after a successful POST."""
+WARNING_UNRECORDED = (
+    "The write was accepted but its outcome could not be fully recorded; check it in ITFlow."
+)
+"""Fixed warning when the runner could not store the result of a confirmed write."""
 
 
 class OperationRunner:
@@ -80,6 +96,7 @@ class OperationRunner:
                     entity_type=outcome.entity_type,
                     entity_id=outcome.entity_id,
                     data=outcome.data,
+                    warnings=_clean(outcome.warnings),
                 )
             elif outcome.kind is ReadKind.LISTING:
                 if outcome.parent is not None:
@@ -95,9 +112,15 @@ class OperationRunner:
                             if self.policy.allows(identity, item.scope)
                         ]
                     },
+                    warnings=_clean(outcome.warnings),
                 )
             elif tool is ToolName.ITFLOW_HEALTH:
-                result = ToolResult(ok=True, entity_type=outcome.entity_type, data=outcome.data)
+                result = ToolResult(
+                    ok=True,
+                    entity_type=outcome.entity_type,
+                    data=outcome.data,
+                    warnings=_clean(outcome.warnings),
+                )
             else:
                 raise AppError(ErrorCode.INTERNAL, "An unscoped result is invalid for this tool.")
             return result
@@ -135,6 +158,7 @@ class OperationRunner:
         payload_hash: str | None = None
         scope: Scope | None = None
         owned_task: asyncio.Task[ToolResult] | None = None
+        stored_warnings: tuple[str, ...] = ()
         try:
             identity = self.identities.current()
             self.policy.authorize_tool(identity, tool)
@@ -175,6 +199,7 @@ class OperationRunner:
                         ErrorCode.OPERATION_IN_PROGRESS, "This operation is already in progress."
                     )
                 if state == "failed" and not bool(prior["retryable"]):
+                    stored_warnings = load_warnings(prior.get("warnings_json"))
                     raise _stored_error(prior)
 
             ref = operation_ref(identity, operation_id)
@@ -227,7 +252,7 @@ class OperationRunner:
                     started,
                     scope,
                 )
-            return ToolResult.failure(exc, operation_id)
+            return ToolResult.failure(exc, operation_id, stored_warnings)
         except (TypeError, ValueError):
             error = AppError(ErrorCode.INVALID_INPUT, "Payload must contain JSON values only.")
             await self._audit_later(
@@ -290,6 +315,23 @@ class OperationRunner:
                 _scope_dict(plan.scope),
                 audit,
             )
+        if self._closing:
+            error = AppError(
+                ErrorCode.OPERATION_IN_PROGRESS,
+                "The operation runner is shutting down; retry this operation later.",
+                retryable=True,
+            )
+            if acquired == "acquired" and audit_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.database.set_status(identity.name, operation_id, "unknown")
+                await self._finish_reserved_audit(
+                    audit_id, "unknown", error, plan.scope, None, started, plan.entity_type
+                )
+            else:
+                await self._audit_later(
+                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                )
+            return ToolResult.failure(error, operation_id)
         if acquired == "busy":
             error = AppError(
                 ErrorCode.OPERATION_IN_PROGRESS, "This operation is already in progress."
@@ -373,10 +415,16 @@ class OperationRunner:
         final_entity_id: int | None = None
         status = "succeeded"
         error: AppError | None = None
-        write_confirmed = False
+        # The entity of the LAST step once its write is confirmed, else None. An error after
+        # that can only be about recording it, so ok=True (pending) is truthful, and only
+        # this entity may be returned. An error with an earlier step confirmed leaves later
+        # steps unknown, which is never ok, and an earlier step's entity is never used.
+        confirmed: VerifiedEntity | None = None
+        warnings: tuple[str, ...] = ()
         try:
             if plan.already_satisfied is not None:
                 verification = Verification.NOT_APPLICABLE
+                warnings = _clean(plan.already_satisfied.warnings)
             elif plan.already_satisfied is None:
                 for step in plan.steps:
                     step_state = await self.database.step_status(
@@ -386,6 +434,10 @@ class OperationRunner:
                         final = await _stored_step_entity(
                             self.database, identity.name, operation_id, step.name
                         )
+                        if final is not None:
+                            warnings = _clean((*warnings, *final.warnings))
+                            if not final.verified:
+                                verification = Verification.PENDING
                         continue
                     if step_state in {"unknown", "attempting", "written"}:
                         try:
@@ -397,20 +449,18 @@ class OperationRunner:
                                     "Several candidates match; human review is required. "
                                     "Do not retry with a new operation ID.",
                                 ) from None
-                            raise _unknown_error(
-                                await _last_written_entity(
-                                    self.database, identity.name, operation_id
-                                )
+                            raise await _unknown_after(
+                                self.database, identity.name, operation_id
                             ) from None
                         except Exception:
                             found = None
                         if found is None:
-                            known = await _last_written_entity(
-                                self.database, identity.name, operation_id
-                            )
-                            raise _unknown_error(known)
+                            raise await _unknown_after(self.database, identity.name, operation_id)
                         final = found
-                        write_confirmed = True
+                        confirmed = found if step is plan.steps[-1] else None
+                        warnings = _clean((*warnings, *found.warnings))
+                        if not found.verified:
+                            verification = Verification.PENDING
                         await self.database.set_step(
                             identity.name,
                             operation_id,
@@ -419,6 +469,8 @@ class OperationRunner:
                             found.entity_id,
                             found.data,
                             project_id=found.entity_id if tool is ToolName.CREATE_PROJECT else None,
+                            verified=found.verified,
+                            warnings=_clean(found.warnings),
                         )
                         continue
                     # No row or an explicit upstream rejection has no known side effect.
@@ -438,6 +490,7 @@ class OperationRunner:
                             error_code=exc.code.value,
                             error_message=exc.message,
                             retryable=int(exc.retryable),
+                            warnings_json=_dump_warnings(warnings),
                         )
                         raise
                     except UpstreamUncertain as exc:
@@ -447,7 +500,9 @@ class OperationRunner:
                             )
                         with contextlib.suppress(Exception):
                             await self.database.set_status(identity.name, operation_id, "unknown")
-                        raise _unknown_error() from exc
+                        raise await _unknown_after(
+                            self.database, identity.name, operation_id
+                        ) from exc
                     except BaseException:
                         with contextlib.suppress(Exception):
                             await self.database.set_step(
@@ -457,10 +512,11 @@ class OperationRunner:
                             await self.database.set_status(identity.name, operation_id, "unknown")
                         raise _unknown_error() from None
 
-                    write_confirmed = True
+                    is_last = step is plan.steps[-1]
                     inserted_id = written.insert_id
                     result_id = inserted_id or _result_entity_id(step.body)
                     hinted = VerifiedEntity(result_id, {}) if result_id is not None else None
+                    confirmed = hinted if is_last else None
                     try:
                         await self.database.set_step(
                             identity.name,
@@ -472,19 +528,27 @@ class OperationRunner:
                             project_id=inserted_id
                             if tool is ToolName.CREATE_PROJECT and inserted_id
                             else None,
+                            verified=False,
                         )
                     except Exception:
                         verification = Verification.PENDING
                         final = VerifiedEntity(result_id, {}) if result_id else None
-                        raise _unknown_error(final) from None
+                        raise _unknown_error(final, step.name) from None
+                    step_warnings: tuple[str, ...]
                     try:
                         final = await step.verify(written)
-                    except AppError:
-                        verification = Verification.PENDING
-                        final = hinted
                     except Exception:
-                        verification = Verification.PENDING
+                        # Any failure to re-read: the write is confirmed and never repeated.
                         final = hinted
+                        step_verified = False
+                        step_warnings = (WARNING_UNREAD,)
+                    else:
+                        step_verified = final.verified
+                        step_warnings = _clean(final.warnings)
+                    confirmed = final if is_last else None
+                    warnings = _clean((*warnings, *step_warnings))
+                    if not step_verified:
+                        verification = Verification.PENDING
                     if final is not None:
                         try:
                             await self.database.set_step(
@@ -494,12 +558,12 @@ class OperationRunner:
                                 "succeeded",
                                 final.entity_id,
                                 final.data,
+                                verified=step_verified,
+                                warnings=step_warnings,
                             )
                         except Exception:
                             verification = Verification.PENDING
-                            raise _unknown_error(final) from None
-            if final is None:
-                final = await _last_written_entity(self.database, identity.name, operation_id)
+                            raise _unknown_error(final, step.name) from None
             if final is None:
                 raise AppError(ErrorCode.OUTCOME_UNKNOWN, "The write outcome remains unknown.")
             final_entity_id = final.entity_id
@@ -512,10 +576,11 @@ class OperationRunner:
                     entity_type=plan.entity_type,
                     entity_id=final.entity_id,
                     verification=verification.value,
+                    warnings_json=_dump_warnings(warnings),
                 )
             except Exception:
                 verification = Verification.PENDING
-                raise _unknown_error(final) from None
+                raise _unknown_error(final, plan.steps[-1].name if plan.steps else None) from None
             return ToolResult(
                 ok=True,
                 operation_id=operation_id,
@@ -523,6 +588,7 @@ class OperationRunner:
                 entity_id=final.entity_id,
                 data=final.data,
                 verification=verification,
+                warnings=warnings,
             )
         except AppError as exc:
             error = exc
@@ -535,12 +601,11 @@ class OperationRunner:
                     error_code=exc.code.value,
                     error_message=exc.message,
                     retryable=int(exc.retryable),
+                    warnings_json=_dump_warnings(warnings),
                 )
-            if status == "unknown" and write_confirmed:
-                known = final or await _last_written_entity(
-                    self.database, identity.name, operation_id
-                )
-                if known is not None and verification is Verification.PENDING:
+            if status == "unknown" and confirmed is not None:
+                known: VerifiedEntity = confirmed
+                if verification is Verification.PENDING:
                     final_entity_id = known.entity_id
                     return ToolResult(
                         ok=True,
@@ -549,25 +614,26 @@ class OperationRunner:
                         entity_id=known.entity_id,
                         data=known.data,
                         verification=Verification.PENDING,
+                        warnings=_clean((*warnings, *known.warnings, WARNING_UNRECORDED)),
                     )
-            return ToolResult.failure(exc, operation_id)
+            return ToolResult.failure(exc, operation_id, warnings)
         except BaseException:
             status = "unknown"
             with contextlib.suppress(Exception):
                 await self.database.set_status(identity.name, operation_id, status)
-            known = final or await _last_written_entity(self.database, identity.name, operation_id)
-            if write_confirmed and known is not None:
-                final_entity_id = known.entity_id
+            if confirmed is not None:
+                final_entity_id = confirmed.entity_id
                 return ToolResult(
                     ok=True,
                     operation_id=operation_id,
                     entity_type=plan.entity_type,
-                    entity_id=known.entity_id,
-                    data=known.data,
+                    entity_id=confirmed.entity_id,
+                    data=confirmed.data,
                     verification=Verification.PENDING,
+                    warnings=_clean((*warnings, *confirmed.warnings, WARNING_UNRECORDED)),
                 )
-            error = _unknown_error(known)
-            return ToolResult.failure(error, operation_id)
+            error = await _unknown_after(self.database, identity.name, operation_id)
+            return ToolResult.failure(error, operation_id, warnings)
         finally:
             # The initial attempt audit was committed atomically with reservation.
             # This outcome entry is best effort and carries identifiers only.
@@ -589,6 +655,7 @@ class OperationRunner:
             entity_id=row["entity_id"],
             data=json.loads(row["result_json"] or "{}"),
             verification=Verification(row["verification"] or "pending"),
+            warnings=load_warnings(row.get("warnings_json")),
         )
 
     async def _audit_later(
@@ -651,25 +718,67 @@ class OperationRunner:
 
     async def shutdown(self) -> None:
         """Wait for accepted operations; leave unfinished operations recoverable."""
-        async with self._lifecycle_lock:
-            self._closing = True
-        if not self._owned:
-            if self._audits:
-                await asyncio.wait(self._audits, timeout=min(1.0, self.shutdown_timeout))
-            return
-        _, pending = await asyncio.wait(self._owned, timeout=self.shutdown_timeout)
+        self._closing = True
+        deadline = asyncio.get_running_loop().time() + self.shutdown_timeout
+        owned = set(self._owned)
+        pending: set[asyncio.Task[ToolResult]] = set()
+        if owned:
+            _, pending = await asyncio.wait(
+                owned, timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+            )
         for task in pending:
             task.cancel()
-        if pending:
-            # Cleanup has its own bounded grace; a hung SQLite worker is recovered on next start.
-            await asyncio.wait(pending, timeout=min(1.0, self.shutdown_timeout))
-        if self._audits:
-            await asyncio.wait(self._audits, timeout=min(1.0, self.shutdown_timeout))
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        if pending and remaining:
+            # Any cleanup grace is part of the shutdown deadline.
+            await asyncio.wait(pending, timeout=remaining)
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        if self._audits and remaining:
+            await asyncio.wait(self._audits, timeout=remaining)
 
     def _observe_owned(self, task: asyncio.Task[ToolResult]) -> None:
         self._owned.discard(task)
         with contextlib.suppress(BaseException):
             task.exception()
+
+
+_FIXED_WARNINGS = frozenset({WARNING_UNREAD, WARNING_UNRECORDED})
+
+
+def _clean(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Normalise warnings: drop empties, truncate by length, remove repeats, keep order.
+
+    At most ``MAX_WARNINGS`` are kept, but the runner's own fixed warnings always are: the
+    others give way to them (the earliest others are kept), so a pending result never
+    loses the notice that says why it is pending.
+
+    Only the length is limited here. That a warning carries no ITFlow text, argument value
+    or secret is the responsibility of the code that produces it.
+    """
+    kept: list[str] = []
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        if len(text) > MAX_WARNING_LENGTH:
+            text = text[: MAX_WARNING_LENGTH - 3] + "..."
+        if text not in kept:
+            kept.append(text)
+    if len(kept) <= MAX_WARNINGS:
+        return tuple(kept)
+    room = MAX_WARNINGS - sum(1 for text in kept if text in _FIXED_WARNINGS)
+    result: list[str] = []
+    for text in kept:
+        if text in _FIXED_WARNINGS:
+            result.append(text)
+        elif room > 0:
+            result.append(text)
+            room -= 1
+    return tuple(result)
+
+
+def _dump_warnings(warnings: tuple[str, ...]) -> str | None:
+    return json.dumps(list(warnings)) if warnings else None
 
 
 def _payload_hash(tool: ToolName, payload: Mapping[str, Any]) -> str:
@@ -784,20 +893,26 @@ async def _stored_step_entity(
     row = await database.step_result(identity, op_id, name)
     if row is None:
         return None
-    return VerifiedEntity(int(row["entity_id"] or 0), row["data"] or {})
+    return VerifiedEntity(
+        int(row["entity_id"] or 0),
+        row["data"] or {},
+        verified=row["verified"],
+        warnings=row["warnings"],
+    )
 
 
-async def _last_written_entity(
-    database: Database, identity: str, op_id: str
-) -> VerifiedEntity | None:
+async def _unknown_after(database: Database, identity: str, op_id: str) -> AppError:
+    """An ``outcome_unknown`` error that names the latest written entity and its step."""
     row = await database.last_step_result(identity, op_id)
     if row is None or not row["entity_id"]:
-        return None
-    return VerifiedEntity(int(row["entity_id"]), row["data"] or {})
+        return _unknown_error()
+    return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), row["step_name"])
 
 
-def _unknown_error(entity: VerifiedEntity | None = None) -> AppError:
-    suffix = f" Known entity ID: {entity.entity_id}." if entity and entity.entity_id else ""
+def _unknown_error(entity: VerifiedEntity | None = None, step_name: str | None = None) -> AppError:
+    """``outcome_unknown``. A known entity is always tied to the step it belongs to."""
+    where = f" (step '{step_name}')" if step_name else ""
+    suffix = f" Known entity ID: {entity.entity_id}{where}." if entity and entity.entity_id else ""
     return AppError(
         ErrorCode.OUTCOME_UNKNOWN,
         "The write outcome is unknown. Do not retry with a new operation ID; "

@@ -16,17 +16,26 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-002 | 2026-12-10 | 1.1 | Media | El límite de tiempo era por intento: una lectura podía tardar 16 veces lo configurado | Resuelto (`b2b9e36`) |
 | ERR-003 | 2026-12-10 | 1.1 | Baja | Un error interno conservaba en memoria la petición con la API key | Resuelto (`b2b9e36`) |
 | ERR-004 | 2026-12-10 | 1.2 | Alta | Una operación `unknown` podía volver a enviarse y duplicar datos | Resuelto (`502e9a8`) |
-| ERR-005 | 2026-12-10 | 1.3 | Alta | Al detener el servicio se cortaba sin cerrar la base de datos ni las operaciones en curso | En corrección |
-| ERR-006 | 2026-12-10 | 1.3 | Media | Un token puesto en la URL quedaba en el registro de accesos | En corrección |
+| ERR-005 | 2026-12-10 | 1.3 | Alta | Al detener el servicio se cortaba sin cerrar la base de datos ni las operaciones en curso | Resuelto (`d148707`) |
+| ERR-006 | 2026-12-10 | 1.3 | Media | Un token puesto en la URL quedaba en el registro de accesos | Resuelto (`d148707`) |
 | ERR-007 | 2026-12-10 | 1.4 | Alta | El simulador aceptaba peticiones que ITFlow rechaza, y ocultaba errores del MCP | Resuelto (`d7fa917`) |
 | ERR-008 | 2026-12-10 | 1.4b | Alta | El servicio instalado no podía leer su clave y el rollback automático no funcionaba | En corrección |
 | ERR-009 | 2026-12-10 | 1.2 | Alta | Tras una caída entre dos pasos, la operación no podía terminar y empujaba a duplicar la nota | Resuelto (`b746415`) |
-| ERR-010 | 2026-12-10 | 1.2 | Media | Con la base de datos ocupada, el apagado tardaba 32 s | En corrección |
-| ERR-011 | 2026-12-10 | 1.3 | Alta | Con un cliente MCP conectado, el servicio no se detenía nunca | En corrección |
+| ERR-010 | 2026-12-10 | 1.2 | Media | Con la base de datos ocupada, el apagado tardaba 32 s | Resuelto (`9dde02b`) |
+| ERR-011 | 2026-12-10 | 1.3 | Alta | Con un cliente MCP conectado, el servicio no se detenía nunca | Resuelto (`61610fb`) |
 | ERR-012 | 2026-12-10 | 1.4b | Alta | La instalación nueva no podía terminar y una actualización fallida dejaba el servicio caído | En corrección, con diseño nuevo (D-17) |
 | ERR-013 | 2026-12-10 | 0.2d | Media | Un valor vacío como `,` se aceptaba como lista de equipos permitidos | Resuelto (`e2e133c`) |
+| ERR-014 | 2026-12-10 | 1.2 | Alta | En operaciones de varios pasos se podía responder «hecho» sin saber si el último paso llegó a ITFlow | Resuelto (`d0e4777`) |
+| ERR-015 | 2026-12-10 | 2.1 | Alta | El mensaje de error revelaba que existía un proyecto de otro cliente | Resuelto (`4fd3df1`) |
+| ERR-016 | 2026-12-10 | 2.1 | Alta | Un proyecto interno mostraba tickets y totales de otros clientes | Resuelto (`4fd3df1`) |
+| ERR-017 | 2026-12-10 | 1.2 | Media | En un caso raro, una operación de varios pasos respondía «hecho» con el ID de un paso anterior | Resuelto (`d31f8f7`) |
+| ERR-018 | 2026-12-10 | 0.2e | Baja | El aviso «no se pudo registrar» podía perderse si ya había diez avisos | Resuelto (`d31f8f7`) |
+| ERR-019 | 2026-12-11 | 2.4 | Alta | Un documento podía incluir imágenes externas que se cargan al abrirlo en ITFlow | En corrección |
+| ERR-020 | 2026-12-11 | 2.2 | Alta | Avisar de un bloqueo podía enviar un correo a las personas en copia del ticket | En corrección |
+| ERR-021 | 2026-12-11 | 2.1 | Alta | La respuesta al modificar un proyecto interno mostraba tickets de otros clientes | Resuelto (`4fd3df1`) |
+| ERR-022 | 2026-12-11 | 2.1, 2.4 | Media | Al repetir una edición tras perder la respuesta, salía un conflicto falso | En corrección |
 
-Todos se detectaron en revisión antes de integrar en `main`, salvo ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, que se detectó y corrigió minutos después de integrarlo. Ninguno llegó a producción.
+Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 
 ## Plantilla
 

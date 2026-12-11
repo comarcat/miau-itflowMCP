@@ -1022,3 +1022,115 @@ async def test_round_four_no_customer_helper_catches_contactless_public_reply():
     assert not f.customer_events
     with pytest.raises(AssertionError, match="public_replies"):
         f.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_project_budget_hours_follow_project_budget_hours_php():
+    """functions/project.php:268-274: comma, two decimals, cap, zero or less stored as NULL."""
+    f = FakeITFlow()
+    f.seed_client(7)
+    async with api(f) as c:
+
+        async def stored(value):
+            created = await c.post(
+                "/api/v1/projects/create.php",
+                json={"project_name": "P", "client_id": 7, "project_budget_hours": value},
+            )
+            assert created.json()["success"] == "True", created.text
+            return f.rows["projects"][-1]["project_budget_hours"]
+
+        assert await stored("12,345") == 12.35
+        assert await stored(40) == 40.0
+        assert await stored("0.004") == 0.0  # positive, so kept, rounded to 0.00
+        assert await stored("9999999") == 999999.0
+        assert await stored("") is None
+        assert await stored("0") is None
+        for bad in ("-5", "0.00", "abc", "nan", "1e"):
+            refused = await c.post(
+                "/api/v1/projects/create.php",
+                json={"project_name": "P", "client_id": 7, "project_budget_hours": bad},
+            )
+            assert refused.json()["success"] == "False", bad
+            assert "project_budget_hours" in refused.json()["message"]
+
+
+@pytest.mark.anyio
+async def test_strip_tags_only_on_the_columns_where_php_uses_escape_sql():
+    """escapeSql (strip_tags) for names, descriptions and subjects; plain
+    mysqli_real_escape_string (tags kept) for ticket_details, ticket_reply, document_content."""
+    f = FakeITFlow()
+    f.seed_client(7)
+    ticket = f.seed_ticket(ticket_id=3, ticket_client_id=7, ticket_project_id=0)
+    async with api(f) as c:
+        project = await c.post(
+            "/api/v1/projects/create.php",
+            json={"project_name": "N<b>x</b>", "client_id": 7, "project_description": "a<br>b"},
+        )
+        assert project.json()["success"] == "True"
+        row = f.rows["projects"][-1]
+        assert (row["project_name"], row["project_description"]) == ("Nx", "ab")
+        updated = await c.post(
+            "/api/v1/tickets/update.php",
+            json={
+                "ticket_id": 3,
+                "client_id": 7,
+                "ticket_subject": "S<i>y</i>",
+                "ticket_details": "d<br>e",
+            },
+        )
+        assert updated.json()["success"] == "True"
+        assert (ticket["ticket_subject"], ticket["ticket_details"]) == ("Sy", "d<br>e<br>")
+        reply = await c.post(
+            "/api/v1/ticket_replies/create.php",
+            json={"ticket_id": 3, "client_id": 7, "ticket_reply": "r<br>s"},
+        )
+        assert reply.json()["success"] == "True"
+        assert f.rows["ticket_replies"][-1]["ticket_reply"] == "r<br>s"
+        task = await c.post(
+            "/api/v1/tasks/create.php",
+            json={"ticket_id": 3, "client_id": 7, "task_name": "t<br>u"},
+        )
+        assert task.json()["success"] == "True"
+        assert f.rows["tasks"][-1]["task_name"] == "tu"
+        document = await c.post(
+            "/api/v1/documents/create.php",
+            json={
+                "client_id": 0,
+                "document_name": "n<br>m",
+                "document_description": "d<br>e",
+                "document_content": "<p>c</p>",
+            },
+        )
+        assert document.json()["success"] == "True"
+        stored = f.rows["documents"][-1]
+        assert (stored["document_name"], stored["document_description"]) == ("nm", "de")
+        assert stored["document_content"] == "<p>c</p>"
+
+
+@pytest.mark.anyio
+async def test_every_write_to_an_existing_row_moves_its_updated_at_column():
+    """MySQL ``ON UPDATE current_timestamp()`` (db.sql): the kit's expected_updated_at checks
+    rely on the fake moving the column on each write, whatever the endpoint."""
+    stamp = "2026-01-01 00:00:00"
+    cases = [
+        ("projects/update.php", "projects", "project_updated_at", {"project_name": "New"}),
+        ("tickets/update.php", "tickets", "ticket_updated_at", {"ticket_subject": "New"}),
+        ("tickets/resolve.php", "tickets", "ticket_updated_at", {}),
+        ("tasks/update.php", "tasks", "task_updated_at", {"task_name": "New"}),
+        ("tasks/complete.php", "tasks", "task_updated_at", {}),
+        ("documents/update.php", "documents", "document_updated_at", {"document_name": "New"}),
+    ]
+    for endpoint, table, column, fields in cases:
+        fake = FakeITFlow()
+        project = fake.seed_project(project_id=1, project_client_id=17)
+        ticket = fake.seed_ticket(ticket_id=1, ticket_client_id=17, ticket_status=2)
+        task = fake.seed_task(task_id=1, task_ticket_id=1)
+        document = fake.seed_document(document_id=1, document_client_id=17)
+        row = {"projects": project, "tickets": ticket, "tasks": task, "documents": document}[table]
+        row[column] = stamp
+        keys = {"projects": "project_id", "tickets": "ticket_id", "tasks": "task_id"}
+        body = {"client_id": 17, keys.get(table, "document_id"): 1, **fields}
+        async with api(fake) as c:
+            answer = (await c.post("/api/v1/" + endpoint, json=body)).json()
+        assert answer.get("success") in (True, "True"), (endpoint, answer)
+        assert row[column] != stamp, f"{endpoint} left {column} unchanged"
