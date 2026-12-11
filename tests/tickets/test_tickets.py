@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import pytest
+from tests.toolkit import ToolKit
 
 from miautrix_itflow_mcp.errors import ErrorCode
 from miautrix_itflow_mcp.models import Verification
-from tests.toolkit import ToolKit
 
 
 @pytest.mark.anyio
@@ -147,8 +147,7 @@ async def test_A05_internal_note_and_work_log_are_private_and_exactly_timed(tmp_
         assert work.ok and work.data
         assert work.data["ticket_reply_time_worked"] == "00:23:41"
         assert all(
-            row["ticket_reply_type"] == "Internal"
-            for row in kit.fake.rows["ticket_replies"]
+            row["ticket_reply_type"] == "Internal" for row in kit.fake.rows["ticket_replies"]
         )
         assert all("MCP-REF:" in row["ticket_reply"] for row in kit.fake.rows["ticket_replies"])
         kit.fake.assert_no_customer_contact()
@@ -201,6 +200,71 @@ async def test_report_blocker_with_contact_records_note_without_status(tmp_path)
         post = next(request for request in kit.fake.requests if request["method"] == "POST")
         assert "ticket_status" not in post["body"]
         kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_unknown_contact_is_treated_as_contact_for_blocker_status(tmp_path):
+    async with ToolKit(tmp_path, role="executor", status_map={"blocked": 3}) as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701,
+            ticket_client_id=17,
+            ticket_project_id=71,
+            ticket_subject="Contact state omitted",
+        )
+        assert "ticket_contact_id" not in ticket
+        result = await kit.call(
+            "report_blocker",
+            ticket_id=ticket["ticket_id"],
+            cause="Waiting for review",
+            impact="Deployment paused",
+            next_action="Owner to review",
+            operation_id="report-blocker-contact-unknown-01",
+        )
+        assert result.ok
+        assert any("could be notified" in warning for warning in result.warnings)
+        post = next(request for request in kit.fake.requests if request["method"] == "POST")
+        assert "ticket_status" not in post["body"]
+        kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_unknown_contact_blocks_resolution(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701,
+            ticket_client_id=17,
+            ticket_project_id=71,
+            ticket_subject="Contact state omitted",
+        )
+        result = await kit.call(
+            "resolve_work_package",
+            ticket_id=ticket["ticket_id"],
+            operation_id="resolve-contact-unknown-01",
+        )
+        assert not result.ok and result.error
+        assert result.error.code is ErrorCode.PRECONDITION_FAILED
+        assert result.data and result.data["blockers"] == [{"type": "contact"}]
+        assert not any(request["method"] == "POST" for request in kit.fake.requests)
+
+
+@pytest.mark.anyio
+async def test_update_can_clear_assignee_without_pending_verification(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701,
+            ticket_client_id=17,
+            ticket_project_id=71,
+            ticket_assigned_to=1,
+        )
+        result = await kit.call(
+            "update_work_package",
+            ticket_id=ticket["ticket_id"],
+            assigned_to=0,
+            operation_id="clear-assignee-A03-01",
+        )
+        assert result.ok and result.data
+        assert result.verification is Verification.VERIFIED
+        assert result.data["ticket_assigned_to"] is None
 
 
 @pytest.mark.anyio
@@ -337,4 +401,3 @@ async def test_invalid_ticket_values_fail_before_upstream_request(tmp_path):
         assert not invalid.ok and invalid.error
         assert invalid.error.code is ErrorCode.INVALID_INPUT
         assert len(kit.fake.requests) == baseline
-
