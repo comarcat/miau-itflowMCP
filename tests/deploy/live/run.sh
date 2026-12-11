@@ -24,6 +24,7 @@ SERVICE_USER=miautrix-itflow-mcp
 BASE=/opt/miautrix-itflow-mcp
 ETC=/etc/miautrix-itflow-mcp
 STATE=/var/lib/miautrix-itflow-mcp
+DEPLOY_STATE=/var/lib/miautrix-itflow-mcp-deploy
 UNIT=/etc/systemd/system/miautrix-itflow-mcp.service
 FIXTURE=/var/www/itflow
 SOCKET_DIR=/run/mysqld
@@ -261,12 +262,39 @@ if python3 -I "$DEPLOYER" rollback; then
   exit 1
 fi
 python3 -I "$DEPLOYER" clear-interrupted
+for backup_number in {1..14}; do
+  : "$backup_number"
+  python3 -I "$DEPLOYER" backup >/dev/null
+  sleep 1
+done
+python3 -I - "$DEPLOY_STATE/rollback.json" "$BASE/current/venv/bin/python" \
+  "$BASE/current/database_helper.py" "$STATE" "$STATE/operations.sqlite3" \
+  "$SERVICE_USER" <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+record = json.loads(Path(sys.argv[1]).read_text())
+target = record["backup"]
+result = subprocess.run(
+    [
+        "runuser", "-u", sys.argv[6], "--", sys.argv[2], "-I", sys.argv[3],
+        "list", "--state-dir", sys.argv[4], "--database", sys.argv[5],
+    ],
+    check=True,
+    capture_output=True,
+    text=True,
+)
+assert target in json.loads(result.stdout)["backups"], "rollback backup was pruned"
+print(f"14 newer backups retained rollback target {target}")
+PY
 python3 -I "$DEPLOYER" rollback --yes
 [[ "$(readlink "$BASE/current")" == "$current_stable" ]]
 [[ "$(database_schema)" == "$schema_stable" ]]
 systemctl is-active --quiet miautrix-itflow-mcp.service
 python3 -I "$DEPLOYER" check
-echo "PASS schema-changing rollback restored its database backup after explicit confirmation"
+echo "PASS 14 backups retained the schema-changing rollback target"
 
 python3 -I "$SCRIPT_DIR/make-variant.py" "$BUNDLE" "$WORK/start-health-fail" health-fail
 (cd "$WORK/start-health-fail" && sha256sum -- *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
@@ -538,7 +566,18 @@ python3 -I "$DEPLOYER" status | grep -q 'certificate warning=less than 30 days r
 python3 -I "$DEPLOYER" check > "$WORK/near-expiry-check.log" 2>&1
 grep -q 'Aviso: el certificado TLS vence' "$WORK/near-expiry-check.log"
 install -m 0644 "$WORK/pki/expired.crt" "$ETC/mcp-fullchain.pem"
-python3 -I "$DEPLOYER" status | grep -q 'certificate not-after='
+install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 \
+  "$WORK/pki/expired.key" "$STATE/mcp-server-key.pem"
+if python3 -I "$DEPLOYER" status > "$WORK/expired-status.log" 2>&1; then
+  echo "status accepted an expired certificate." >&2
+  exit 1
+fi
+grep -q 'certificate not-after=' "$WORK/expired-status.log"
+grep -q 'certificate=expired' "$WORK/expired-status.log"
+if grep -q 'health=healthy' "$WORK/expired-status.log"; then
+  echo "status reported an expired TLS service healthy." >&2
+  exit 1
+fi
 if python3 -I "$DEPLOYER" check > "$WORK/expired-check.log" 2>&1; then
   echo "check accepted an expired certificate." >&2
   exit 1
@@ -555,8 +594,8 @@ mkdir -m 0755 "$WORK/kill-systemctl"
 cat > "$WORK/kill-systemctl/systemctl" <<'SH'
 #!/bin/sh
 if [ "${1:-}" = restart ]; then
-  kill -KILL "$PPID"
-  exec /usr/bin/systemctl "$@"
+  kill -KILL "$PPID" || true
+  exit 137
 fi
 exec /usr/bin/systemctl "$@"
 SH

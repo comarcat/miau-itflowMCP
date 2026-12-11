@@ -21,6 +21,7 @@ from deploy.mcp_deploy import (  # noqa: E402
     DeployError,
     Paths,
     System,
+    backup,
     isolation_paths,
     parse_env,
     parser,
@@ -284,7 +285,8 @@ def test_health_uses_public_host_for_tls_sni(
 
     def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
         calls.append(argv)
-        return subprocess.CompletedProcess(argv, 0, b"ok", b"")
+        output = b"notAfter=Dec 12 00:00:00 2027 GMT\n" if "-enddate" in argv else b"ok"
+        return subprocess.CompletedProcess(argv, 0, output, b"")
 
     monkeypatch.setattr(system, "run", fake_run)
     system.health(network)
@@ -293,6 +295,8 @@ def test_health_uses_public_host_for_tls_sni(
     assert len(curl) == 1
     assert "--resolve" in curl[0]
     assert "mcp-flow.miautrix.tech:8765:10.11.1.30" in curl[0]
+    assert "--insecure" not in curl[0]
+    assert "--cacert" in curl[0]
     assert curl[0][-1] == "https://mcp-flow.miautrix.tech:8765/healthz"
 
 
@@ -325,6 +329,100 @@ def test_service_check_uses_the_unit_environment(tmp_path: Path) -> None:
     assert environment["MCP_BIND"] == "127.0.0.2"
     assert environment["MCP_PORT"] == "8765"
     assert environment["PATH"].startswith("/usr/local/sbin:")
+
+
+def test_service_check_prints_local_confirmation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = Paths(etc=tmp_path / "etc", base=tmp_path / "opt")
+    paths.etc.mkdir()
+    (paths.etc / "server.env").write_text("ITFLOW_BASE_URL=https://example.invalid\n")
+    (paths.etc / "network.env").write_text("MCP_BIND=127.0.0.1\nMCP_PORT=8765\n")
+    system = System(paths)
+    system.run = lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, b"", b"")  # type: ignore[method-assign]
+
+    service_check(system)
+
+    assert capsys.readouterr().out == "Configuración válida; no se contactó ITFlow.\n"
+
+
+def test_backup_pruning_preserves_the_rollback_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = Paths(
+        base=tmp_path / "opt",
+        etc=tmp_path / "etc",
+        state=tmp_path / "state",
+        deploy=tmp_path / "deploy",
+    )
+    paths.deploy.mkdir()
+    (paths.deploy / "rollback.json").write_text('{"backup":"database-schema-3.sqlite3"}')
+    names = [f"database-{index:02}.sqlite3" for index in range(15)]
+    names[14] = "database-schema-3.sqlite3"
+    names.append("database-obsolete.sqlite3")
+    deleted: list[str] = []
+
+    def helper(
+        _system: System,
+        _release: Path,
+        operation: str,
+        _database: str,
+        name: str | None = None,
+        _digest: str | None = None,
+    ) -> dict[str, object]:
+        if operation == "backup":
+            return {"name": "database-current.sqlite3"}
+        if operation == "list":
+            return {"backups": names}
+        if operation == "delete":
+            assert name is not None
+            deleted.append(name)
+            return {}
+        raise AssertionError(operation)
+
+    monkeypatch.setattr("deploy.mcp_deploy.database_helper", helper)
+    result = backup(System(paths), tmp_path / "release")
+
+    assert result["name"] == "database-current.sqlite3"
+    assert "database-schema-3.sqlite3" not in deleted
+    assert deleted == ["database-obsolete.sqlite3"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="deployment symlinks are POSIX paths")
+def test_status_reports_a_missing_rollback_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = Paths(
+        base=tmp_path / "opt",
+        etc=tmp_path / "etc",
+        state=tmp_path / "state",
+        deploy=tmp_path / "deploy",
+        unit=tmp_path / "unit.service",
+    )
+    current = paths.base / "releases" / "release-0123456789abcdef"
+    previous = paths.base / "releases" / "release-fedcba9876543210"
+    current.mkdir(parents=True)
+    previous.mkdir(parents=True)
+    (paths.base / "current").symlink_to(current, target_is_directory=True)
+    paths.etc.mkdir()
+    paths.deploy.mkdir()
+    (paths.deploy / "rollback.json").write_text(
+        '{"backup":"database-schema-3.sqlite3","previous":"release-fedcba9876543210"}'
+    )
+    system = System(paths)
+    monkeypatch.setattr(system, "active", lambda: False)
+    system.run = lambda argv, **_kwargs: subprocess.CompletedProcess(  # type: ignore[method-assign]
+        argv, 0, b"/unit.service\n", b""
+    )
+    monkeypatch.setattr(
+        "deploy.mcp_deploy.database_helper", lambda *_args, **_kwargs: {"backups": []}
+    )
+
+    from deploy.mcp_deploy import status
+
+    status(system)
+
+    assert "rollback-target-backup=missing\n" in capsys.readouterr().out
 
 
 @pytest.mark.skipif(os.name == "nt", reason="release scripts use POSIX shebangs")
