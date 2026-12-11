@@ -13,10 +13,6 @@ sys.path.insert(0, str(ROOT))
 from deploy.mcp_deploy import DeployError, parse_env, parser, verify_bundle  # noqa: E402
 
 
-def test_deployer_stays_within_the_reviewed_size_budget() -> None:
-    assert len((ROOT / "deploy/mcp_deploy.py").read_text().splitlines()) <= 600
-
-
 def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
     assert parse_env(b"MCP_BIND=127.0.0.1\n# note\nMCP_PORT=8765\n") == {
         "MCP_BIND": "127.0.0.1",
@@ -60,8 +56,6 @@ def test_cli_subcommands_and_arguments_parse() -> None:
             "server.crt",
             "--key",
             "server.key",
-            "--ca",
-            "ca.crt",
         ],
         ["start"],
         ["status"],

@@ -5,29 +5,32 @@ import os
 import socket
 import sys
 
-config = os.environ.get("MCP_ITFLOW_CONFIG_FILE", "")
-uploads = os.environ.get("MCP_ITFLOW_UPLOADS_DIR", "")
-socket_dir = os.environ.get("MCP_MARIADB_SOCKET_DIR", "/run/mysqld")
+config = os.environ.get("WEB_CONFIG_FILE", "")
+uploads = os.environ.get("WEB_UPLOADS_DIR", "")
+socket_dir = os.environ.get("MARIADB_SOCKET_DIR", "")
 if not config or not uploads or not socket_dir:
     sys.stderr.write("Isolation paths are not configured.\n")
     raise SystemExit(1)
-for path in (config, uploads, socket_dir):
-    if not os.path.exists(path):
-        sys.stderr.write("A configured isolation path does not exist.\n")
-        raise SystemExit(1)
 try:
     with open(config, "rb"):
-        raise SystemExit("ITFlow config.php is readable.")
-except PermissionError:
+        sys.stderr.write("ITFlow config.php is readable.\n")
+        raise SystemExit(1)
+except (PermissionError, FileNotFoundError):
     pass
 try:
     os.listdir(uploads)
-    raise SystemExit("ITFlow uploads are listable.")
-except PermissionError:
+    sys.stderr.write("ITFlow uploads are listable.\n")
+    raise SystemExit(1)
+except (PermissionError, FileNotFoundError):
     pass
-for name in os.listdir(socket_dir):
+try:
+    names = os.listdir(socket_dir)
+except (PermissionError, FileNotFoundError):
+    names = []
+for name in names:
     path = os.path.join(socket_dir, name)
     if not os.path.exists(path):
         continue
     if not socket.socket(socket.AF_UNIX).connect_ex(path):
-        raise SystemExit("A MariaDB socket is reachable.")
+        sys.stderr.write("A MariaDB socket is reachable.\n")
+        raise SystemExit(1)

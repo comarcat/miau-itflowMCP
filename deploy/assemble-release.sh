@@ -85,7 +85,31 @@ UV_LINK_MODE=copy "$UV" run --no-project --with pip==24.3.1 python -m pip downlo
 mv "$TMP/wheelhouse" "$OUT/deploy/wheelhouse"
 cp "$ROOT/deploy/mcp_deploy.py" "$ROOT/deploy/database_helper.py" \
   "$ROOT/deploy/check-isolation.py" "$OUT/deploy/"
-cp "$ROOT/.env.example" "$OUT/deploy/server.env.example"
+cat > "$OUT/deploy/server.env.example" <<'ENV'
+ITFLOW_BASE_URL=https://itflow.example.invalid
+ITFLOW_API_KEY_FILE=/etc/miautrix-itflow-mcp/itflow-api-key
+ITFLOW_CA_FILE=
+ITFLOW_TIMEOUT_SECONDS=20
+ITFLOW_APPROVER_USER_ID=
+ITFLOW_STATUS_MAP=
+MCP_IDENTITIES_FILE=/etc/miautrix-itflow-mcp/identities.toml
+MCP_STDIO_IDENTITY=
+MCP_ALLOWED_CLIENT_IDS=0
+MCP_ALLOWED_PROJECT_IDS=
+MCP_READ_ONLY=true
+MCP_DB_PATH=/var/lib/miautrix-itflow-mcp/operations.sqlite3
+MCP_TRANSPORT=http
+MCP_BIND=127.0.0.1
+MCP_PORT=8765
+MCP_ALLOWED_HOSTS=127.0.0.1:*,localhost:*,[::1]:*
+MCP_ALLOWED_ORIGINS=
+MCP_ALLOWED_SOURCES=
+MCP_TLS_CERT_FILE=
+MCP_TLS_KEY_FILE=
+WEB_CONFIG_FILE=/var/www/itflow/config.php
+WEB_UPLOADS_DIR=/var/www/itflow/uploads
+MARIADB_SOCKET_DIR=/run/mysqld
+ENV
 cat > "$OUT/deploy/unit.service" <<'UNIT'
 [Unit]
 Description=Miautrix ITFlow MCP
@@ -99,7 +123,7 @@ User=miautrix-itflow-mcp
 Group=miautrix-itflow-mcp
 EnvironmentFile=-/etc/miautrix-itflow-mcp/server.env
 EnvironmentFile=-/etc/miautrix-itflow-mcp/network.env
-ExecStartPre=/opt/miautrix-itflow-mcp/current/check-isolation.py
+ExecStartPre=/usr/local/lib/miautrix-itflow-mcp/check-isolation.py
 ExecStart=/opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp run
 Restart=on-failure
 RestartSec=5

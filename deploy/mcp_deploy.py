@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import importlib
 import ipaddress
+import json
 import os
 import platform
 import re
@@ -26,6 +27,7 @@ ETC = Path("/etc/miautrix-itflow-mcp")
 STATE = Path("/var/lib/miautrix-itflow-mcp")
 DEPLOY = Path("/var/lib/miautrix-itflow-mcp-deploy")
 UNIT = Path("/etc/systemd/system/miautrix-itflow-mcp.service")
+ISOLATION = Path("/usr/local/lib/miautrix-itflow-mcp/check-isolation.py")
 SERVICE = "miautrix-itflow-mcp.service"
 USER = "miautrix-itflow-mcp"
 
@@ -41,6 +43,7 @@ class Paths:
     state: Path = STATE
     deploy: Path = DEPLOY
     unit: Path = UNIT
+    isolation: Path = ISOLATION
 
 
 class System:
@@ -134,6 +137,9 @@ class System:
     def user_exists(self) -> bool:
         return self.run(["getent", "passwd", USER], check=False).returncode == 0
 
+    def owner(self, path: Path, user: str = USER, group: str = USER) -> None:
+        self.run(["chown", f"{user}:{group}", str(path)])
+
     def machine(self) -> str:
         return platform.machine()
 
@@ -155,11 +161,6 @@ class System:
             f"{'https' if tls else 'http'}://{f'[{host}]' if ':' in host else host}:{port}/healthz"
         )
         args = ["curl", "--fail", "--silent", "--max-time", "2"]
-        if tls:
-            ca = Path(env.get("MCP_TLS_CA_FILE", ""))
-            if not ca.is_file():
-                raise DeployError("Falta la CA configurada para comprobar TLS.")
-            args += ["--cacert", str(ca)]
         args.append(url)
         until = time.monotonic() + 30
         while time.monotonic() < until:
@@ -193,18 +194,29 @@ def verify_bundle(directory: Path) -> str:
     listed: set[str] = set()
     for line in checksum.read_text().splitlines():
         digest, sep, name = line.partition("  ")
-        if not sep or not re.fullmatch(r"[0-9a-f]{64}", digest) or Path(name).name != name:
+        relative = Path(name)
+        if (
+            not sep
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or relative.is_absolute()
+            or ".." in relative.parts
+            or relative.as_posix() != name
+        ):
             raise DeployError("SHA256SUMS tiene una línea inválida.")
-        item = directory / name
+        item = directory / relative
         if (
             name in listed
+            or item.is_symlink()
             or not item.is_file()
             or hashlib.sha256(item.read_bytes()).hexdigest() != digest
         ):
             raise DeployError(f"Checksum ausente o incorrecto: {name}.")
         listed.add(name)
-    actual = {p.name for p in directory.iterdir() if p.is_file() and p.name != "SHA256SUMS"}
-    actual |= {f"wheelhouse/{p.name}" for p in (directory / "wheelhouse").glob("*.whl")}
+    actual = {
+        p.relative_to(directory).as_posix()
+        for p in directory.rglob("*")
+        if p.is_file() and p != checksum
+    }
     if listed != actual:
         raise DeployError("El bundle contiene archivos omitidos o no listados.")
     return hashlib.sha256(checksum.read_bytes()).hexdigest()[:16]
@@ -228,8 +240,9 @@ def release_name(bundle: Path, digest: str) -> str:
 def activate(system: System, release: Path) -> None:
     if not release.is_dir() or release.parent != system.p.base / "releases":
         raise DeployError("La versión no existe dentro del directorio releases.")
-    system.run(["systemctl", "stop", SERVICE], check=False)
+    system.run(["systemctl", "stop", SERVICE])
     system.replace_link(system.p.base / "current", release)
+    system.write(system.p.isolation, system.read(release / "check-isolation.py"), 0o755)
     system.write(system.p.unit, system.read(release / "unit.service"))
     system.run(["systemd-analyze", "verify", str(system.p.unit)])
     system.run(["systemctl", "daemon-reload"])
@@ -281,6 +294,8 @@ def install(system: System, bundle: Path) -> None:
     require_root(system)
     digest = verify_bundle(bundle)
     release = release_name(bundle, digest)
+    server_env_path = system.p.etc / "server.env"
+    server_env = system.read(server_env_path) or system.read(bundle / "server.env.example")
     dest = system.p.base / "releases" / release
     if not system.user_exists():
         system.run(
@@ -302,6 +317,7 @@ def install(system: System, bundle: Path) -> None:
     ):
         path.mkdir(parents=True, exist_ok=True)
         system.mode(path, mode)
+    system.owner(system.p.state)
     if dest.exists():
         if (dest / "DIGEST").read_text().strip() != digest:
             raise DeployError("El nombre de versión ya existe con otro contenido.")
@@ -336,16 +352,19 @@ def install(system: System, bundle: Path) -> None:
             for name in ("check-isolation.py", "database_helper.py", "unit.service", "TARGET"):
                 shutil.copy2(payload / name, temp / name)
             (temp / "DIGEST").write_text(digest + "\n")
+            system.remove(payload)
+            system.mode(temp, 0o755)
             temp.rename(dest)
         except BaseException:
             system.remove(temp)
             raise
     if not (system.p.etc / "server.env").exists():
-        system.write(system.p.etc / "server.env", system.read(bundle / "server.env.example"), 0o600)
+        system.write(server_env_path, server_env, 0o600)
     if not (system.p.etc / "network.env").exists():
         system.write(system.p.etc / "network.env", b"MCP_BIND=127.0.0.1\nMCP_PORT=8765\n", 0o600)
     if not (system.p.base / "current").exists():
         system.replace_link(system.p.base / "current", dest)
+        system.write(system.p.isolation, system.read(dest / "check-isolation.py"), 0o755)
         system.write(system.p.unit, system.read(dest / "unit.service"))
         system.run(["systemd-analyze", "verify", str(system.p.unit)])
         system.run(["systemctl", "daemon-reload"])
@@ -368,12 +387,12 @@ def set_network(system: System, args: argparse.Namespace) -> None:
             "MCP_BIND": str(address),
             "MCP_PORT": "8765",
             "MCP_ALLOWED_SOURCES": sources,
+            "MCP_ALLOWED_HOSTS": f"{address}:*",
             "MCP_TLS_CERT_FILE": args.cert,
             "MCP_TLS_KEY_FILE": args.key,
-            "MCP_TLS_CA_FILE": args.ca,
         }
-        if not all((args.cert, args.key, args.ca)):
-            raise DeployError("TLS exige certificado de servidor, clave y CA.")
+        if not all((args.cert, args.key)):
+            raise DeployError("TLS exige certificado servidor y clave.")
     content = ("".join(f"{k}={v}\n" for k, v in values.items())).encode()
     try:
         system.write(path, content, 0o600)
@@ -388,72 +407,196 @@ def set_network(system: System, args: argparse.Namespace) -> None:
         raise
 
 
+def database_helper(
+    system: System,
+    release: Path,
+    operation: str,
+    database: str,
+    name: str | None = None,
+    digest: str | None = None,
+) -> dict[str, object]:
+    argv = [
+        "runuser",
+        "-u",
+        USER,
+        "--",
+        str(release / "venv/bin/python"),
+        "-I",
+        str(release / "database_helper.py"),
+        operation,
+        "--state-dir",
+        str(system.p.state),
+        "--database",
+        database,
+    ]
+    if name is not None:
+        argv.extend(["--name", name])
+    if digest is not None:
+        argv.extend(["--sha256", digest])
+    output = system.run(argv).stdout
+    value = json.loads(output)
+    if not isinstance(value, dict):
+        raise DeployError("El ayudante SQLite devolvió metadatos incorrectos.")
+    return value
+
+
+def database_path(system: System) -> str:
+    env = parse_env(system.read(system.p.etc / "server.env"))
+    return env.get("MCP_DB_PATH", str(system.p.state / "operations.sqlite3"))
+
+
+def recovery_failure(system: System, operation: str, errors: list[str]) -> DeployError:
+    release = (
+        system.run(["readlink", str(system.p.base / "current")], check=False)
+        .stdout.decode()
+        .strip()
+        or "missing"
+    )
+    service = "active" if system.active() else "stopped"
+    pid = (
+        system.run(["systemctl", "show", "--property=MainPID", "--value", SERVICE], check=False)
+        .stdout.decode()
+        .strip()
+    )
+    process = "none"
+    if pid.isdigit() and int(pid):
+        process = system.run(["readlink", f"/proc/{pid}/exe"], check=False).stdout.decode().strip()
+    db_state = (
+        "desconocido; el backup requiere restauración manual"
+        if any("SQLite" in error for error in errors)
+        else "restaurada al backup anterior"
+    )
+    command = f"sudo python3 -I {sys.argv[0]} status"
+    details = "; ".join(errors)
+    return DeployError(
+        f"{operation}: recuperación incompleta ({details}). current apunta a {release}; "
+        f"el servicio está {service} y el proceso es {process}; "
+        f"la base {database_path(system)} está {db_state}. "
+        f"No inicie el MCP. Siguiente comando: {command}. Después restaure el snapshot del LXC."
+    )
+
+
+def backup(system: System, release: Path | None = None) -> dict[str, object]:
+    selected = release or (system.p.base / "current").resolve()
+    name = f"database-{system.now()}.sqlite3"
+    result = database_helper(system, selected, "backup", database_path(system), name)
+    listing = database_helper(system, selected, "list", database_path(system))
+    copies = listing.get("backups")
+    if not isinstance(copies, list) or any(not isinstance(item, str) for item in copies):
+        raise DeployError("El ayudante SQLite devolvió una lista de copias inválida.")
+    for extra in copies[14:]:
+        database_helper(system, selected, "delete", database_path(system), extra)
+    return result
+
+
+def restore_database(system: System, release: Path, name: str, digest: str) -> None:
+    database_helper(system, release, "restore", database_path(system), name, digest)
+
+
 def upgrade(system: System, bundle: Path) -> None:
     require_root(system)
     was_active = system.active()
     current = (system.p.base / "current").resolve()
+    if not current.is_dir():
+        raise DeployError("No hay una instalación actual para actualizar.")
     install(system, bundle)
-    latest = max((system.p.base / "releases").iterdir(), key=lambda p: p.stat().st_mtime)
-    backup(system, current)
+    new = system.p.base / "releases" / release_name(bundle, verify_bundle(bundle))
+    if new == current:
+        sys.stdout.write("La misma versión ya está activa.\n")
+        return
+    database = backup(system, current)
+    metadata = {
+        "previous": current.name,
+        "backup": database.get("name"),
+        "schema": database.get("schema"),
+        "sha256": database.get("sha256"),
+    }
     try:
-        activate(system, latest)
+        activate(system, new)
+        system.write(system.p.deploy / "rollback.json", json.dumps(metadata).encode(), 0o600)
         if not was_active:
             system.run(["systemctl", "stop", SERVICE])
-    except BaseException:
-        activate(system, current)
-        if not was_active:
-            system.run(["systemctl", "stop", SERVICE], check=False)
+    except BaseException as exc:
+        errors: list[str] = []
+        try:
+            system.run(["systemctl", "stop", SERVICE])
+        except BaseException as restore_error:
+            if system.active():
+                errors.append(
+                    f"SQLite no se restauró porque el servicio no se detuvo: {restore_error}"
+                )
+        if not errors:
+            try:
+                backup_name, backup_hash = metadata["backup"], metadata["sha256"]
+                if isinstance(backup_name, str) and isinstance(backup_hash, str):
+                    restore_database(system, current, backup_name, backup_hash)
+            except BaseException as restore_error:
+                errors.append(f"SQLite: {restore_error}")
+        try:
+            activate(system, current)
+            if not was_active:
+                system.run(["systemctl", "stop", SERVICE])
+        except BaseException as activate_error:
+            errors.append(f"release: {activate_error}")
+        if errors:
+            raise recovery_failure(system, f"Falló la actualización ({exc})", errors) from exc
         raise
-
-
-def backup(system: System, release: Path | None = None) -> Path:
-    name = f"database-{system.now()}.sqlite3"
-    selected = release or (system.p.base / "current").resolve()
-    helper = selected / "database_helper.py"
-    db = parse_env(system.read(system.p.etc / "server.env")).get(
-        "MCP_DB_PATH", str(system.p.state / "operations.sqlite3")
-    )
-    system.run(
-        [
-            "runuser",
-            "-u",
-            USER,
-            "--",
-            str(selected / "venv/bin/python"),
-            "-I",
-            str(helper),
-            "backup",
-            "--state-dir",
-            str(system.p.state),
-            "--database",
-            db,
-            "--name",
-            name,
-        ]
-    )
-    copies = sorted(
-        (system.p.state / "backups").glob("database-*.sqlite3"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for extra in copies[14:]:
-        system.remove(extra)
-    return system.p.state / "backups" / name
 
 
 def rollback(system: System, yes: bool) -> None:
     require_root(system)
-    releases = sorted(
-        (system.p.base / "releases").iterdir(), key=lambda p: p.stat().st_mtime, reverse=True
-    )
     current = (system.p.base / "current").resolve()
-    previous = next((p for p in releases if p != current), None)
-    if previous is None:
-        raise DeployError("No hay versión anterior.")
-    sys.stdout.write("La restauración puede perder operaciones nuevas y sus claves de duplicado.\n")
-    if not yes:
-        raise DeployError("Revise el aviso y repita con --yes.")
-    activate(system, previous)
+    saved = system.read(system.p.deploy / "rollback.json")
+    if not saved:
+        raise DeployError("No hay actualización previa registrada.")
+    metadata = json.loads(saved)
+    target_name = metadata.get("previous")
+    if not isinstance(target_name, str) or not re.fullmatch(r"release-[0-9a-f]{16}", target_name):
+        raise DeployError("Metadatos de rollback inválidos.")
+    previous = system.p.base / "releases" / target_name
+    current_schema = database_helper(system, current, "schema", database_path(system)).get("schema")
+    restore = current_schema != metadata.get("schema")
+    if restore:
+        sys.stdout.write("Se perderán las operaciones desde el backup y sus claves de duplicado.\n")
+        if not yes:
+            raise DeployError("Confirme con --yes tras revisar las operaciones que se perderán.")
+    was_active = system.active()
+    current_backup = backup(system, current) if restore else None
+    try:
+        if restore:
+            name, digest = metadata.get("backup"), metadata.get("sha256")
+            if not isinstance(name, str) or not isinstance(digest, str):
+                raise DeployError("No existe un backup válido para este rollback.")
+            restore_database(system, current, name, digest)
+        activate(system, previous)
+        if not was_active:
+            system.run(["systemctl", "stop", SERVICE])
+    except BaseException as exc:
+        errors: list[str] = []
+        if current_backup is not None:
+            try:
+                system.run(["systemctl", "stop", SERVICE])
+            except BaseException as stop_error:
+                if system.active():
+                    errors.append(
+                        f"SQLite no se restauró porque el servicio no se detuvo: {stop_error}"
+                    )
+            if not errors:
+                try:
+                    name, digest = current_backup.get("name"), current_backup.get("sha256")
+                    if isinstance(name, str) and isinstance(digest, str):
+                        restore_database(system, current, name, digest)
+                except BaseException as db_error:
+                    errors.append(f"SQLite: {db_error}")
+        try:
+            activate(system, current)
+            if not was_active:
+                system.run(["systemctl", "stop", SERVICE])
+        except BaseException as activation_error:
+            errors.append(f"release: {activation_error}")
+        if errors:
+            raise recovery_failure(system, f"Falló rollback ({exc})", errors) from exc
+        raise
 
 
 def status(system: System) -> None:
@@ -472,6 +615,47 @@ def status(system: System) -> None:
     )
     marker = system.read(system.marker())
     sys.stdout.write(f"interrupted={marker.decode().strip() if marker else 'no'}\n")
+
+
+def start_service(system: System) -> None:
+    system.run([str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"])
+    system.run(["systemctl", "start", SERVICE])
+    system.health(system.p.etc / "network.env")
+    system.run(["systemctl", "enable", SERVICE])
+
+
+def uninstall(system: System, yes: bool) -> None:
+    if not yes:
+        raise DeployError("Repita con --yes tras revisar el runbook.")
+    system.run(["systemctl", "disable", "--now", SERVICE], check=False)
+    system.remove(system.p.unit)
+    system.run(["systemctl", "daemon-reload"])
+    system.remove(system.p.base)
+    system.run(["userdel", USER], check=False)
+    sys.stdout.write(f"Conserve {system.p.etc}, {system.p.state} y {system.p.deploy}.\n")
+
+
+def dispatch(system: System, args: argparse.Namespace) -> None:
+    if args.command == "preflight":
+        preflight(system)
+    elif args.command == "install":
+        install(system, args.bundle)
+    elif args.command == "upgrade":
+        upgrade(system, args.bundle)
+    elif args.command == "set-network":
+        set_network(system, args)
+    elif args.command == "rollback":
+        rollback(system, args.yes)
+    elif args.command == "status":
+        status(system)
+    elif args.command == "backup":
+        sys.stdout.write(f"{backup(system)}\n")
+    elif args.command == "check":
+        system.run([str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"])
+    elif args.command == "start":
+        start_service(system)
+    elif args.command == "uninstall":
+        uninstall(system, args.yes)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -495,7 +679,6 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--allowed-sources")
     p.add_argument("--cert")
     p.add_argument("--key")
-    p.add_argument("--ca")
     return root
 
 
@@ -546,48 +729,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "Operación interrumpida; revise status y ejecute clear-interrupted."
                     )
                 system.mark(args.command)
-            try:
-                if args.command == "preflight":
-                    preflight(system)
-                elif args.command == "install":
-                    install(system, args.bundle)
-                elif args.command == "upgrade":
-                    upgrade(system, args.bundle)
-                elif args.command == "set-network":
-                    set_network(system, args)
-                elif args.command == "rollback":
-                    rollback(system, args.yes)
-                elif args.command == "status":
-                    status(system)
-                elif args.command == "backup":
-                    sys.stdout.write(f"{backup(system)}\n")
-                elif args.command == "check":
-                    system.run(
-                        [str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"]
-                    )
-                elif args.command == "start":
-                    preflight(system)
-                    system.run(
-                        [str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"]
-                    )
-                    system.run(["systemctl", "start", SERVICE])
-                    system.health(system.p.etc / "network.env")
-                    system.run(["systemctl", "enable", SERVICE])
-                elif args.command == "uninstall":
-                    if not args.yes:
-                        raise DeployError("Repita con --yes tras revisar el runbook.")
-                    system.run(["systemctl", "disable", "--now", SERVICE], check=False)
-                    system.remove(system.p.unit)
-                    system.run(["systemctl", "daemon-reload"])
-                    system.remove(system.p.base)
-                    system.run(["userdel", USER], check=False)
-                    sys.stdout.write(
-                        f"Conserve {system.p.etc}, {system.p.state} y {system.p.deploy}.\n"
-                    )
-                if mutating:
-                    system.clear_marker()
-            except BaseException:
-                raise
+            dispatch(system, args)
+            if mutating:
+                system.clear_marker()
         return 0
     except (DeployError, OSError, ValueError, KeyboardInterrupt) as exc:
         sys.stderr.write(f"mcp_deploy: {exc}\n")
