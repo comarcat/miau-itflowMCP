@@ -190,6 +190,18 @@ class System:
         except OSError as exc:
             raise DeployError("A supplied deployment input file cannot be read.") from exc
 
+    def external_file_exists(self, path: Path) -> bool:
+        return path.is_file()
+
+    def external_dir_exists(self, path: Path) -> bool:
+        return path.is_dir()
+
+    def resolve_external(self, path: Path) -> Path:
+        return path.resolve()
+
+    def external_files(self, directory: Path, pattern: str) -> list[Path]:
+        return list(directory.glob(pattern))
+
     def path_exists(self, path: Path) -> bool:
         return path.exists()
 
@@ -576,8 +588,8 @@ def _database_path(system: System, path: Path) -> Path:
 def _resolved_release(paths: Paths, system: System, name: str) -> Path:
     _check_release_name(name)
     releases = paths.resolve(paths.base / "releases")
-    release = (releases / name).resolve(strict=True)
-    if release.parent != releases or not release.is_dir():
+    release = system.resolved(releases / name, strict=True)
+    if release.parent != releases or not system.is_dir(release):
         raise DeployError("Release path escapes releases directory.")
     return paths.base / "releases" / name
 
@@ -638,35 +650,39 @@ def _snapshot_action(
     )
 
 
-def _load_bundle(bundle: Path) -> tuple[list[Path], Path]:
+def _load_bundle(system: System, bundle: Path) -> tuple[list[Path], Path]:
     sums = bundle / "SHA256SUMS"
-    if not sums.is_file():
+    if not system.external_file_exists(sums):
         raise DeployError("Bundle SHA256SUMS is missing.")
-    for line in sums.read_text(encoding="utf-8").splitlines():
+    for line in system.read_external(sums).decode("utf-8").splitlines():
         digest, _, name = line.partition("  ")
-        candidate = (bundle / name).resolve()
-        if candidate.parent != bundle.resolve() and bundle.resolve() not in candidate.parents:
+        candidate = system.resolve_external(bundle / name)
+        bundle_resolved = system.resolve_external(bundle)
+        if candidate.parent != bundle_resolved and bundle_resolved not in candidate.parents:
             raise DeployError("Bundle checksum path escapes its directory.")
-        if not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
+        if (
+            not system.external_file_exists(candidate)
+            or hashlib.sha256(system.read_external(candidate)).hexdigest() != digest
+        ):
             raise DeployError(f"Bundle checksum failed for {name}.")
-    wheels = list(bundle.glob("*.whl"))
+    wheels = system.external_files(bundle, "*.whl")
     requirements = bundle / "requirements.txt"
     helper = bundle / "database_helper.py"
     if (
         len(wheels) != 1
-        or not requirements.is_file()
-        or not helper.is_file()
-        or not (bundle / "wheelhouse").is_dir()
+        or not system.external_file_exists(requirements)
+        or not system.external_file_exists(helper)
+        or not system.external_dir_exists(bundle / "wheelhouse")
     ):
         raise DeployError(
             "Bundle requires one application wheel, requirements.txt and wheelhouse/."
         )
     target_file = bundle / "TARGET"
-    if not target_file.is_file():
+    if not system.external_file_exists(target_file):
         raise DeployError("Bundle TARGET manifest is missing.")
     target = dict(
         line.split("=", 1)
-        for line in target_file.read_text(encoding="utf-8").splitlines()
+        for line in system.read_external(target_file).decode("utf-8").splitlines()
         if "=" in line
     )
     machine = platform.machine()
@@ -734,7 +750,7 @@ WantedBy=multi-user.target
 
 def _actions_for_install(system: System, bundle: Path, release: str) -> list[Action]:
     paths = system.paths
-    wheels, requirements = _load_bundle(bundle)
+    wheels, requirements = _load_bundle(system, bundle)
     release_path = paths.base / "releases" / release
     state_paths = [
         paths.base / "current",
@@ -970,7 +986,7 @@ def _service_action(system: System, was_active: bool, command: str) -> Action:
 def _install(system: System, args: argparse.Namespace) -> None:
     _preflight(system, args, require_root=True)
     bundle = Path(args.bundle).resolve()
-    _load_bundle(bundle)
+    _load_bundle(system, bundle)
     release = args.release or system.release_timestamp()
     _check_release_name(release)
     current = system.paths.resolve(system.paths.base / "current")
@@ -1227,7 +1243,7 @@ def _check_cli(system: System) -> None:
 def _upgrade(system: System, args: argparse.Namespace) -> None:
     _preflight(system, args, require_root=True)
     bundle = Path(args.bundle).resolve()
-    _load_bundle(bundle)
+    _load_bundle(system, bundle)
     current_target = system.paths.resolve(system.paths.base / "current")
     if not current_target.is_symlink():
         raise DeployError("No current release to upgrade.")
@@ -1282,7 +1298,7 @@ def _upgrade_actions(
     env: Mapping[str, str],
 ) -> list[Action]:
     paths = system.paths
-    wheels, requirements = _load_bundle(bundle)
+    wheels, requirements = _load_bundle(system, bundle)
     state = [
         paths.base / "current",
         paths.unit,
