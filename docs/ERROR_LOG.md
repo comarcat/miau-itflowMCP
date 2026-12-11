@@ -43,8 +43,10 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-029 | 2026-12-11 | 3.1b | Media | Con la lista de avisos llena, el aviso de «no se pudo auditar» desaparecía de la respuesta | Resuelto (`ff6914e`) |
 | ERR-030 | 2026-12-11 | 3.1b | Baja | Una auditoría pendiente de confirmar se describía como auditoría fallida | Resuelto (`ff6914e`) |
 | ERR-031 | 2026-12-11 | 1.3 | Baja | `test_health_expiry_marks_unfinished_probes_not_checked` fallaba una de cada tres veces con la máquina cargada: medía 0,04 s contra un plazo de 0,05 s. Defecto de la prueba, no del producto | Resuelto (márgenes ampliados; 8 ejecuciones seguidas en verde) |
+| ERR-032 | 2026-12-11 | 3.1c | Baja | Con el oyente en un puerto distinto de 8765, un `initialize` de MCP responde 421: `config.py` añade sola la forma `mcp-flow.miautrix.tech:8765` del nombre, no la del puerto configurado. Medido por el revisor en el puerto 8876 | Aceptado y acotado: el despliegue documentado usa 8765. Si alguna vez se cambia el puerto, hay que derivar la entrada de `MCP_PORT` |
 
 Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
+
 
 ## Plantilla
 
@@ -61,5 +63,3 @@ Todos se detectaron en revisión antes de integrar en `main`: las excepciones so
 - **Verificación:** prueba que demuestra la solución
 - **Prevención:** test o regla añadida
 ```
-
-| ERR-032 | 2026-12-11 | 1.3c | Baja | En un puerto distinto de 8765, MCP initialize devuelve HTTP 421 porque MCP_ALLOWED_HOSTS no incorpora automáticamente ese puerto | Aceptado y acotado: el despliegue documentado usa 8765 |
