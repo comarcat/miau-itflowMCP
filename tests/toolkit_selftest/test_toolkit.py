@@ -458,7 +458,19 @@ def _budget_case(kit: ToolKit) -> MutationCase:
         lambda fake: fake.seed_project(project_id=71, project_client_id=17, project_budget_hours=8),
         lambda fake, _s: sum(r.get("project_budget_hours") == 12.5 for r in fake.rows["projects"]),
         step_endpoints=("projects/update.php",),
-        not_applicable=dict.fromkeys(("scope_checks", "refusals", "body_keys", "client_id", "ref_steps", "satisfied_arguments", "coerced_arguments", "hidden_states"), "only the verify_fields check is exercised here"),
+        not_applicable=dict.fromkeys(
+            (
+                "scope_checks",
+                "refusals",
+                "body_keys",
+                "client_id",
+                "ref_steps",
+                "satisfied_arguments",
+                "coerced_arguments",
+                "hidden_states",
+            ),
+            "only the verify_fields check is exercised here",
+        ),
         kit=kit,
     )
 
