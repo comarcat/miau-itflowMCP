@@ -149,6 +149,7 @@ echo "PASS service-user check rejects invalid configuration and accepts valid co
 
 python3 -I "$DEPLOYER" start
 systemctl is-active --quiet miautrix-itflow-mcp.service
+[[ "$(systemctl is-enabled miautrix-itflow-mcp.service)" == "enabled" ]]
 curl --fail --silent --show-error http://127.0.0.1:8765/healthz >/dev/null
 service_pid="$(systemctl show --property=MainPID --value miautrix-itflow-mcp.service)"
 [[ -n "$service_pid" && -e "/proc/$service_pid" ]]

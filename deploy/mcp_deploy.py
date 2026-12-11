@@ -169,6 +169,44 @@ class System:
     def active(self) -> bool:
         return self.run(["systemctl", "is-active", "--quiet", SERVICE], check=False).returncode == 0
 
+    def stop_and_drain(self, database: str) -> None:
+        pid_text = (
+            self.run(["systemctl", "show", "--property=MainPID", "--value", SERVICE], check=False)
+            .stdout.decode()
+            .strip()
+        )
+        pid = int(pid_text) if pid_text.isdigit() else 0
+        self.run(["systemctl", "stop", SERVICE])
+        deadline = time.monotonic() + 45
+        while pid and time.monotonic() < deadline:
+            if self.run(["kill", "-0", str(pid)], check=False).returncode:
+                break
+            time.sleep(0.1)
+        if pid and self.run(["kill", "-0", str(pid)], check=False).returncode == 0:
+            raise DeployError(f"El proceso MCP {pid} no terminó tras detener el servicio.")
+        # A stopped service must not retain the database or its WAL sidecars.
+        script = (
+            "import os,sys\n"
+            "targets={os.path.realpath(sys.argv[1]+s) for s in ('','-wal','-shm')}\n"
+            "found=[]\n"
+            "for proc in os.scandir('/proc'):\n"
+            " if not proc.name.isdigit(): continue\n"
+            " try: descriptors=os.scandir('/proc/'+proc.name+'/fd')\n"
+            " except (FileNotFoundError,PermissionError): continue\n"
+            " with descriptors:\n"
+            "  for descriptor in descriptors:\n"
+            "   path='/proc/'+proc.name+'/fd/'+descriptor.name\n"
+            "   try: target=os.path.realpath(path)\n"
+            "   except OSError: continue\n"
+            "   if target in targets: found.append(proc.name+'/'+descriptor.name)\n"
+            "print('\\n'.join(found))"
+        )
+        open_fds = (
+            self.run(["python3", "-c", script, database], check=False).stdout.decode().strip()
+        )
+        if open_fds:
+            raise DeployError(f"La base SQLite aún está abierta por: {open_fds}.")
+
     def health(self, env_file: Path | None = None) -> None:
         env = parse_env(self.read(env_file)) if env_file else {}
         host = env.get("MCP_BIND", "127.0.0.1")
@@ -267,14 +305,27 @@ def activate(system: System, release: Path) -> None:
     if not release.is_dir() or release.parent != system.p.base / "releases":
         raise DeployError("La versión no existe dentro del directorio releases.")
     reset_failed_if_needed(system)
-    system.run(["systemctl", "stop", SERVICE])
+    system.stop_and_drain(database_path(system))
     system.replace_link(system.p.base / "current", release)
     system.write(system.p.isolation, system.read(release / "check-isolation.py"), 0o755)
     system.write(system.p.unit, release_unit(system, release))
     system.run(["systemd-analyze", "verify", str(system.p.unit)])
     system.run(["systemctl", "daemon-reload"])
-    system.run(["systemctl", "start", SERVICE])
-    system.health(system.p.etc / "network.env")
+    try:
+        system.run(["systemctl", "start", SERVICE])
+        system.health(system.p.etc / "network.env")
+        system.run(["systemctl", "enable", SERVICE])
+    except BaseException as exc:
+        try:
+            system.stop_and_drain(database_path(system))
+        except BaseException as stop_error:
+            sys.stderr.write(f"No se pudo detener el proceso tras fallar start: {stop_error}\n")
+        journal = system.run(
+            ["journalctl", "-u", SERVICE, "-n", "20", "--no-pager"], check=False
+        ).stdout.decode(errors="replace")
+        if journal:
+            sys.stderr.write("Últimas 20 líneas del servicio:\n" + journal)
+        raise exc
 
 
 def isolation_paths(system: System, raw: bytes | None = None) -> tuple[str, str, str]:
@@ -459,12 +510,20 @@ def install(system: System, bundle: Path) -> None:
         system.write(server_env_path, server_env, 0o600)
     if not (system.p.etc / "network.env").exists():
         system.write(system.p.etc / "network.env", b"MCP_BIND=127.0.0.1\nMCP_PORT=8765\n", 0o600)
-    if not (system.p.base / "current").exists():
+    current = system.p.base / "current"
+    if not current.exists():
         system.replace_link(system.p.base / "current", dest)
         system.write(system.p.isolation, system.read(dest / "check-isolation.py"), 0o755)
         system.write(system.p.unit, release_unit(system, dest))
         system.run(["systemd-analyze", "verify", str(system.p.unit)])
         system.run(["systemctl", "daemon-reload"])
+    else:
+        selected = current.resolve()
+        if selected == dest and not system.p.unit.exists():
+            system.write(system.p.isolation, system.read(dest / "check-isolation.py"), 0o755)
+            system.write(system.p.unit, release_unit(system, dest))
+            system.run(["systemd-analyze", "verify", str(system.p.unit)])
+            system.run(["systemctl", "daemon-reload"])
     sys.stdout.write(f"Instalación preparada en {dest}. Revise la configuración y ejecute start.\n")
 
 
@@ -692,27 +751,35 @@ def upgrade(system: System, bundle: Path) -> None:
     if new == current:
         sys.stdout.write("La misma versión ya está activa.\n")
         return
-    database = backup(system, current)
+    if was_active:
+        system.stop_and_drain(database_path(system))
+    try:
+        database = backup(system, current)
+    except BaseException:
+        if was_active:
+            activate(system, current)
+        raise
     metadata = {
         "previous": current.name,
         "backup": database.get("name"),
         "schema": database.get("schema"),
         "sha256": database.get("sha256"),
+        "was_active": was_active,
+        "phase": "prepared",
     }
     try:
+        system.write(system.p.deploy / "rollback.json", json.dumps(metadata).encode(), 0o600)
         activate(system, new)
+        metadata["phase"] = "activated"
         system.write(system.p.deploy / "rollback.json", json.dumps(metadata).encode(), 0o600)
         if not was_active:
-            system.run(["systemctl", "stop", SERVICE])
+            system.stop_and_drain(database_path(system))
     except BaseException as exc:
         errors: list[str] = []
         try:
-            system.run(["systemctl", "stop", SERVICE])
+            system.stop_and_drain(database_path(system))
         except BaseException as restore_error:
-            if system.active():
-                errors.append(
-                    f"SQLite no se restauró porque el servicio no se detuvo: {restore_error}"
-                )
+            errors.append(f"SQLite no se restauró porque el servicio no se detuvo: {restore_error}")
         if not errors:
             try:
                 backup_name, backup_hash = metadata["backup"], metadata["sha256"]
@@ -723,7 +790,7 @@ def upgrade(system: System, bundle: Path) -> None:
         try:
             activate(system, current)
             if not was_active:
-                system.run(["systemctl", "stop", SERVICE])
+                system.stop_and_drain(database_path(system))
         except BaseException as activate_error:
             errors.append(f"release: {activate_error}")
         if errors:
@@ -731,8 +798,7 @@ def upgrade(system: System, bundle: Path) -> None:
         raise
 
 
-def rollback(system: System, yes: bool) -> None:
-    require_root(system)
+def rollback_plan(system: System, yes: bool) -> tuple[Path, dict[str, object], bool]:
     current = (system.p.base / "current").resolve()
     saved = system.read(system.p.deploy / "rollback.json")
     if not saved:
@@ -742,44 +808,55 @@ def rollback(system: System, yes: bool) -> None:
     if not isinstance(target_name, str) or not re.fullmatch(r"release-[0-9a-f]{16}", target_name):
         raise DeployError("Metadatos de rollback inválidos.")
     previous = system.p.base / "releases" / target_name
+    if not previous.is_dir() or previous.parent != system.p.base / "releases":
+        raise DeployError("La versión anterior no existe dentro de releases.")
     current_schema = database_helper(system, current, "schema", database_path(system)).get("schema")
     restore = current_schema != metadata.get("schema")
     if restore:
         sys.stdout.write("Se perderán las operaciones desde el backup y sus claves de duplicado.\n")
         if not yes:
             raise DeployError("Confirme con --yes tras revisar las operaciones que se perderán.")
+        name, digest = metadata.get("backup"), metadata.get("sha256")
+        if not isinstance(name, str) or not isinstance(digest, str):
+            raise DeployError("No existe un backup válido para este rollback.")
+    return previous, metadata, restore
+
+
+def rollback(system: System, yes: bool) -> None:
+    require_root(system)
+    previous, metadata, restore = rollback_plan(system, yes)
+    current = (system.p.base / "current").resolve()
     was_active = system.active()
-    current_backup = backup(system, current) if restore else None
+    current_backup: dict[str, object] | None = None
+    system.mark("rollback")
     try:
+        system.stop_and_drain(database_path(system))
         if restore:
             name, digest = metadata.get("backup"), metadata.get("sha256")
             if not isinstance(name, str) or not isinstance(digest, str):
                 raise DeployError("No existe un backup válido para este rollback.")
+            current_backup = backup(system, current)
             restore_database(system, current, name, digest)
         activate(system, previous)
         if not was_active:
-            system.run(["systemctl", "stop", SERVICE])
+            system.stop_and_drain(database_path(system))
     except BaseException as exc:
         errors: list[str] = []
-        if current_backup is not None:
+        try:
+            system.stop_and_drain(database_path(system))
+        except BaseException as stop_error:
+            errors.append(f"SQLite no se restauró porque el servicio no se detuvo: {stop_error}")
+        if current_backup is not None and not errors:
             try:
-                system.run(["systemctl", "stop", SERVICE])
-            except BaseException as stop_error:
-                if system.active():
-                    errors.append(
-                        f"SQLite no se restauró porque el servicio no se detuvo: {stop_error}"
-                    )
-            if not errors:
-                try:
-                    name, digest = current_backup.get("name"), current_backup.get("sha256")
-                    if isinstance(name, str) and isinstance(digest, str):
-                        restore_database(system, current, name, digest)
-                except BaseException as db_error:
-                    errors.append(f"SQLite: {db_error}")
+                name, digest = current_backup.get("name"), current_backup.get("sha256")
+                if isinstance(name, str) and isinstance(digest, str):
+                    restore_database(system, current, name, digest)
+            except BaseException as db_error:
+                errors.append(f"SQLite: {db_error}")
         try:
             activate(system, current)
             if not was_active:
-                system.run(["systemctl", "stop", SERVICE])
+                system.stop_and_drain(database_path(system))
         except BaseException as activation_error:
             errors.append(f"release: {activation_error}")
         if errors:
@@ -850,9 +927,21 @@ def status(system: System) -> None:
 def start_service(system: System) -> None:
     service_check(system)
     reset_failed_if_needed(system)
-    system.run(["systemctl", "start", SERVICE])
-    system.health(system.p.etc / "network.env")
-    system.run(["systemctl", "enable", SERVICE])
+    try:
+        system.run(["systemctl", "start", SERVICE])
+        system.health(system.p.etc / "network.env")
+        system.run(["systemctl", "enable", SERVICE])
+    except BaseException as exc:
+        try:
+            system.stop_and_drain(database_path(system))
+        except BaseException as stop_error:
+            sys.stderr.write(f"No se pudo detener el proceso tras fallar start: {stop_error}\n")
+        journal = system.run(
+            ["journalctl", "-u", SERVICE, "-n", "20", "--no-pager"], check=False
+        ).stdout.decode(errors="replace")
+        if journal:
+            sys.stderr.write("Últimas 20 líneas del servicio:\n" + journal)
+        raise exc
 
 
 def uninstall(system: System, yes: bool) -> None:
@@ -976,7 +1065,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise DeployError("Indique una IP privada para MCP_BIND.")
                     validate_bind_address(system, address)
                     validate_tls_material(system, args.bind, args.cert, args.key)
-                system.mark(args.command)
+                if args.command != "rollback":
+                    system.mark(args.command)
             dispatch(system, args)
             if mutating:
                 system.clear_marker()
