@@ -23,7 +23,7 @@ La key de ITFlow (con permisos del owner), los datos de clientes, la integridad 
 | S-04 | Duplicados por reintento | Reserva previa, sin reintento de POST, estado `unknown` |
 | S-05 | Fuga de la key | Archivo con permisos 0600; nunca en URL, logs, errores ni `repr` |
 | S-06 | Fuga de enlaces de acceso a tickets | Entidades con campos permitidos; `ticket_url` y `ticket_url_key` no salen |
-| S-07 | Correo o SMS a un cliente | Notas `Internal`, sin `ticket_notify`, estados en allowlist y bloqueo si hay contacto |
+| S-07 | Correo o SMS a un cliente | Notas `Internal`, sin `ticket_notify`, estados en allowlist y solo en tickets internos sin contacto ni personas en copia (C-16) |
 | S-08 | Inyección de instrucciones en tickets | Permisos fuera del modelo y contenido marcado como no confiable |
 | S-09 | HTML malicioso guardado en ITFlow | Escape de todo texto enviado |
 | S-10 | DNS rebinding o petición desde un navegador | Loopback por defecto; fuera de loopback solo una dirección privada concreta con TLS, y validación de `Host` (explícito, sin comodines en el host) y `Origin` |
@@ -31,6 +31,7 @@ La key de ITFlow (con permisos del owner), los datos de clientes, la integridad 
 | S-12 | Uso accidental en producción | `MCP_READ_ONLY=true` por defecto |
 | S-13 | Lectura del token Bearer en la LAN | Fuera de loopback el MCP no arranca sin TLS (`MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`); `0.0.0.0`, `::` y direcciones públicas se rechazan; la clave TLS exige permisos 0600 |
 | S-14 | Conexión desde un equipo de la LAN no previsto | Fuera de loopback, `MCP_ALLOWED_SOURCES` obligatorio (redes privadas estrictas, no más anchas que /16 o /48); el servidor filtra por la dirección real del par, antes de autenticar, sin confiar en `X-Forwarded-For`; no se usa firewall del host (D-17). El token y TLS siguen siendo obligatorios |
+| S-15 | Un documento carga direcciones externas al abrirlo en ITFlow | Se rechazan imágenes, HTML con atributos y enlaces con esquemas distintos de http, https o mailto, también dentro de bloques de código: ITFlow permitiría las imágenes y estilos remotos. Es estricto a propósito y rechaza algunos ejemplos técnicos normales |
 
 ## Auditoría
 

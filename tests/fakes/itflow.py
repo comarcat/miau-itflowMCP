@@ -1489,7 +1489,8 @@ class FakeITFlow:
         # documents/create.php:20 inserts document_client_id; client documents show in portal.
         name = str(b.get("document_name", ""))
         content = str(b.get("document_markdown", b.get("document_content", "")))
-        if not name.strip() or not content.strip():
+        # documents/create.php:17 uses PHP empty($name), where the string "0" is empty.
+        if not name.strip() or name.strip() == "0" or not content.strip():
             return self._fail(CREATE_FAILURE)
         cid = _intval(b.get("client_id", 0))
         row = self._insert(
@@ -1637,7 +1638,8 @@ def _project_budget_hours(posted: str) -> float | None:
 def _escape_sql(value: Any) -> str:
     """functions/sanitize.php:22-40 strips tags and trims scalar input."""
     text = str(value) if isinstance(value, (str, int, float, bool)) else ""
-    return re.sub(r"<[^>]*>", "", text).strip()
+    # PHP strip_tags treats < followed by a non-space as a tag start even without >.
+    return re.sub(r"<[^>\s][^>]*>?", "", text).strip()
 
 
 def _markdown_html(value: str) -> str:

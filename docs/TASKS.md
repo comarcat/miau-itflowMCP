@@ -23,7 +23,7 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | done |
 | 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
 | 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | done |
-| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | in_progress |
+| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | done |
 | 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | planned |
 | 3.2 | Instalación LXC y smoke tests | Codex | 3.1 | planned |
 | 3.3 | UAT en proyecto piloto y autorización de producción | Owner | 3.2 | planned |
@@ -135,8 +135,8 @@ Cubre A03, A05 y A06.
 Cubre A03, A07 y A14.
 
 ### 2.4 Documentos — Codex D
-- [ ] `list_documents`, `create_document`, `update_document`
-- [ ] Filtro por cliente y proyecto, y verificación de visibilidad
+- [x] `list_documents`, `create_document`, `update_document`
+- [x] Filtro por cliente y proyecto, y verificación de visibilidad
 
 Cubre A08 y A18.
 
