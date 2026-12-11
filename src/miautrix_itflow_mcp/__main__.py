@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import logging
 import os
 import secrets
@@ -38,6 +39,20 @@ STDIO_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 10
 class _SignalState:
     def __init__(self) -> None:
         self.received: int | None = None
+
+
+def _bind_literal(bind: str) -> str:
+    """Replace localhost with a loopback IP so bind checks never depend on DNS."""
+    if bind.lower() == "localhost":
+        return "127.0.0.1"
+    return bind.strip("[]")
+
+
+def _bind_is_loopback(bind: str) -> bool:
+    try:
+        return ipaddress.ip_address(_bind_literal(bind)).is_loopback
+    except ValueError:
+        return False
 
 
 def _handled_signals() -> tuple[signal.Signals, ...]:
@@ -146,7 +161,13 @@ def _load_tls_context(settings: Settings) -> ssl.SSLContext | None:
             ErrorCode.INVALID_INPUT,
             "MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE must be configured together.",
         )
+    exposed = not _bind_is_loopback(getattr(settings, "bind", "127.0.0.1"))
     if settings.tls_cert_file is None or settings.tls_key_file is None:
+        if exposed:
+            raise AppError(
+                ErrorCode.INVALID_INPUT,
+                "A network listener requires MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE.",
+            )
         return None
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -175,6 +196,13 @@ def _create_http_server(
 
     from .server import create_http_app
 
+    exposed = not _bind_is_loopback(settings.bind)
+    if exposed and tls_context is None:
+        raise AppError(
+            ErrorCode.INVALID_INPUT,
+            "A network listener requires MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE.",
+        )
+
     class SignalSafeServer(uvicorn.Server):
         @contextmanager
         def capture_signals(self) -> Iterator[None]:
@@ -188,7 +216,7 @@ def _create_http_server(
 
     config = uvicorn.Config(
         create_http_app(mcp, settings),
-        host=settings.bind,
+        host=_bind_literal(settings.bind),
         port=settings.port,
         log_level="info",
         access_log=False,

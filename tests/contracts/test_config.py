@@ -47,6 +47,7 @@ def write(path: Path, content: str) -> Path:
 def env(tmp_path: Path) -> dict[str, str]:
     return {
         "ITFLOW_BASE_URL": "https://itflow.example.com/",
+        "ITFLOW_HOST_HEADER": "flow.miautrix.tech",
         "ITFLOW_API_KEY": API_KEY,
         "MCP_IDENTITIES_FILE": str(write(tmp_path / "identities.toml", IDENTITIES)),
         "MCP_STDIO_IDENTITY": "reader-1",
@@ -128,17 +129,38 @@ def test_base_url_must_be_https_or_loopback_http(env: dict[str, str], url: str) 
 
 
 @pytest.mark.parametrize(
-    "url", ["http://127.0.0.1:8080", "http://localhost", "http://[::1]:9000/itflow"]
+    ("url", "expected"),
+    [
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ("http://localhost", "http://127.0.0.1"),
+        ("https://localhost:8443/itflow/", "https://127.0.0.1:8443/itflow"),
+        ("http://[::1]:9000/itflow", "http://[::1]:9000/itflow"),
+    ],
 )
-def test_http_is_accepted_on_loopback(env: dict[str, str], url: str) -> None:
+def test_http_is_accepted_on_loopback(env: dict[str, str], url: str, expected: str) -> None:
+    env["ITFLOW_HOST_HEADER"] = "flow.miautrix.tech"
     env["ITFLOW_BASE_URL"] = url
-    assert load_settings(env).itflow_base_url == url
+    assert load_settings(env).itflow_base_url == expected
 
 
 def test_url_with_credentials_is_rejected_without_echo(env: dict[str, str]) -> None:
     env["ITFLOW_BASE_URL"] = "https://admin:HUNTER2@itflow.example.com"
     text = problems_of(env)
     assert "ITFLOW_BASE_URL" in text and "HUNTER2" not in text
+
+
+@pytest.mark.parametrize("url", ["http://example.com", "http://10.0.0.1", "http://[fd00::1]"])
+def test_non_loopback_http_is_rejected(env: dict[str, str], url: str) -> None:
+    env["ITFLOW_BASE_URL"] = url
+    assert "only allowed for loopback" in problems_of(env)
+
+
+def test_loopback_http_requires_valid_host_header(env: dict[str, str]) -> None:
+    env["ITFLOW_BASE_URL"] = "http://127.0.0.1"
+    del env["ITFLOW_HOST_HEADER"]
+    assert "required when ITFLOW_BASE_URL is loopback" in problems_of(env)
+    env["ITFLOW_HOST_HEADER"] = "bad/name"
+    assert "must be a hostname" in problems_of(env)
 
 
 @pytest.mark.parametrize(
@@ -180,7 +202,7 @@ def lan_env(env: dict[str, str], tmp_path: Path, bind: str) -> dict[str, str]:
         MCP_BIND=bind,
         MCP_TLS_CERT_FILE=str(write(tmp_path / "cert.pem", "FAKE-CERT")),
         MCP_TLS_KEY_FILE=str(write(tmp_path / "key.pem", "FAKE-KEY")),
-        MCP_ALLOWED_HOSTS="10.0.0.5:8765,mcp.lan.example:*",
+        MCP_ALLOWED_HOSTS="mcp-flow.miautrix.tech,10.0.0.5:8765,mcp.lan.example:*",
         MCP_ALLOWED_SOURCES="10.0.0.0/24",
     )
     return env
@@ -196,7 +218,18 @@ def test_private_bind_with_tls_and_hosts_is_accepted(
     assert loaded.bind == bind.strip("[]")
     assert loaded.tls_cert_file == tmp_path / "cert.pem"
     assert loaded.tls_key_file == tmp_path / "key.pem"
-    assert loaded.allowed_hosts == ("10.0.0.5:8765", "mcp.lan.example:*")
+    assert loaded.allowed_hosts == (
+        "mcp-flow.miautrix.tech",
+        "10.0.0.5:8765",
+        "mcp.lan.example:*",
+        "mcp-flow.miautrix.tech:8765",
+    )
+
+
+def test_network_bind_requires_public_mcp_hostname(env: dict[str, str], tmp_path: Path) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    lan["MCP_ALLOWED_HOSTS"] = "10.0.0.5:8765"
+    assert "must include mcp-flow.miautrix.tech" in problems_of(lan)
 
 
 def test_loopback_defaults_have_no_tls(env: dict[str, str]) -> None:
@@ -208,6 +241,11 @@ def test_loopback_bind_may_carry_tls(env: dict[str, str], tmp_path: Path) -> Non
     env["MCP_TLS_CERT_FILE"] = str(write(tmp_path / "cert.pem", "FAKE-CERT"))
     env["MCP_TLS_KEY_FILE"] = str(write(tmp_path / "key.pem", "FAKE-KEY"))
     assert load_settings(env).tls_key_file == tmp_path / "key.pem"
+
+
+def test_localhost_bind_is_normalized_to_loopback_literal(env: dict[str, str]) -> None:
+    env["MCP_BIND"] = "localhost"
+    assert load_settings(env).bind == "127.0.0.1"
 
 
 @pytest.mark.parametrize("drop", ["MCP_TLS_CERT_FILE", "MCP_TLS_KEY_FILE"])
@@ -254,8 +292,13 @@ def test_private_bind_rejects_wildcard_hosts(
 
 def test_private_bind_allows_port_wildcard(env: dict[str, str], tmp_path: Path) -> None:
     lan = lan_env(env, tmp_path, "10.0.0.5")
-    lan["MCP_ALLOWED_HOSTS"] = "10.0.0.5:*,[fd00::5]:*"
-    assert load_settings(lan).allowed_hosts == ("10.0.0.5:*", "[fd00::5]:*")
+    lan["MCP_ALLOWED_HOSTS"] = "mcp-flow.miautrix.tech,10.0.0.5:*,[fd00::5]:*"
+    assert load_settings(lan).allowed_hosts == (
+        "mcp-flow.miautrix.tech",
+        "10.0.0.5:*",
+        "[fd00::5]:*",
+        "mcp-flow.miautrix.tech:8765",
+    )
 
 
 def test_private_bind_is_validated_under_stdio_too(env: dict[str, str], tmp_path: Path) -> None:

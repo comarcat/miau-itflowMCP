@@ -103,6 +103,7 @@ class HttpxITFlowApi:
             base_url=self._base_url,
             headers={
                 "X-API-Key": self._key,
+                **({"Host": settings.itflow_host_header} if settings.itflow_host_header else {}),
                 "User-Agent": "Miautrix-ITFlow-MCP/1.0",
                 "Accept-Encoding": "identity",
             },

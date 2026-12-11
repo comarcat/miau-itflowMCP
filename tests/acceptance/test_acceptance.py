@@ -1519,6 +1519,7 @@ async def test_A15_process_restart_reconciles_write_applied_before_crash(
         env.update(
             {
                 "ITFLOW_BASE_URL": kit.settings.itflow_base_url,
+                "ITFLOW_HOST_HEADER": "flow.miautrix.tech",
                 "ITFLOW_API_KEY": fake.api_key,
                 "MCP_ALLOWED_CLIENT_IDS": "0",
                 "MCP_ALLOWED_PROJECT_IDS": "1",

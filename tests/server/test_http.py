@@ -294,11 +294,15 @@ async def test_identity_context_is_cleared_after_request() -> None:
     assert current_identity_name() is None
 
 
-def test_http_server_uses_exact_configured_bind_and_port(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("bind", "expected"),
+    [("localhost", "127.0.0.1"), ("127.0.0.1", "127.0.0.1"), ("::1", "::1")],
+)
+def test_http_server_uses_normalized_loopback_bind(monkeypatch, bind: str, expected: str) -> None:
     import miautrix_itflow_mcp.server as server_module
 
     settings = SimpleNamespace(
-        bind="127.0.0.1",
+        bind=bind,
         port=9321,
         tls_cert_file=None,
         tls_key_file=None,
@@ -307,13 +311,32 @@ def test_http_server_uses_exact_configured_bind_and_port(monkeypatch) -> None:
         server_module, "create_http_app", lambda _mcp, _settings: lambda *_args: None
     )
     server = _create_http_server(object(), settings, tls_context=None)
-    assert server.config.host == "127.0.0.1"
+    assert server.config.host == expected
     assert server.config.port == 9321
     assert server.config.access_log is False
     assert server.config.proxy_headers is False
     from miautrix_itflow_mcp.__main__ import HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
 
     assert server.config.timeout_graceful_shutdown == HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+
+
+def test_http_server_refuses_exposed_bind_without_tls() -> None:
+    settings = SimpleNamespace(bind="10.11.1.30", port=8765, tls_cert_file=None, tls_key_file=None)
+    with pytest.raises(AppError, match="network listener requires"):
+        _create_http_server(object(), settings, tls_context=None)
+
+
+@pytest.mark.parametrize("bind", ["localhost", "127.0.0.1", "::1"])
+def test_tls_loader_accepts_loopback_with_certificate_files(tmp_path, bind: str) -> None:
+    authority = trustme.CA()
+    cert = authority.issue_cert("localhost", "127.0.0.1", "::1")
+    cert_file, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert.cert_chain_pems[0].write_to_path(cert_file)
+    cert.private_key_pem.write_to_path(key_file)
+    context = _load_tls_context(
+        SimpleNamespace(bind=bind, tls_cert_file=cert_file, tls_key_file=key_file)
+    )
+    assert context is not None
 
 
 def test_http_app_is_stateless(monkeypatch) -> None:

@@ -55,6 +55,7 @@ def _env(
     env.update(
         {
             "ITFLOW_BASE_URL": itflow_url,
+            "ITFLOW_HOST_HEADER": "flow.miautrix.tech",
             "ITFLOW_API_KEY": API_KEY,
             "ITFLOW_TIMEOUT_SECONDS": "60",
             "MCP_IDENTITIES_FILE": str(identities),
@@ -71,7 +72,7 @@ def _env(
         env.update(
             {
                 "MCP_PORT": str(port),
-                "MCP_ALLOWED_HOSTS": f"127.0.0.1:{port}",
+                "MCP_ALLOWED_HOSTS": f"mcp-flow.miautrix.tech,127.0.0.1:{port}",
                 "MCP_ALLOWED_ORIGINS": "",
                 "MCP_TLS_CERT_FILE": str(cert),
                 "MCP_TLS_KEY_FILE": str(key),

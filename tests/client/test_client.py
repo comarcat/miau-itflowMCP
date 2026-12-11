@@ -27,6 +27,7 @@ def settings() -> Settings:
     return Settings(
         itflow_base_url="https://example.invalid",
         itflow_api_key=Secret("fake-test-key"),
+        itflow_host_header="flow.miautrix.tech",
         itflow_ca_file=None,
         itflow_timeout_seconds=1,
         itflow_approver_user_id=None,
@@ -135,6 +136,7 @@ async def test_malformed_gzip_error_drops_httpx_request_from_exception_chain() -
 async def test_read_parses_data_and_exact_no_results_message() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["X-API-Key"] == "fake-test-key"
+        assert request.headers["Host"] == "flow.miautrix.tech"
         assert "fake-test-key" not in str(request.url)
         if request.url.params.get("offset", "0") == "0":
             return httpx.Response(200, json={"success": "True", "count": "1", "data": [{"id": 1}]})
@@ -151,6 +153,40 @@ async def test_read_parses_data_and_exact_no_results_message() -> None:
     async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
         assert await api.read(ReadEndpoint.CLIENTS) == [{"id": 1}]
         assert await api.read(ReadEndpoint.CLIENTS, {"offset": 1}) == []
+
+
+@pytest.mark.anyio
+async def test_localhost_configuration_connects_to_pinned_ipv4_literal() -> None:
+    configured = configured_settings(itflow_base_url="http://127.0.0.1")
+    destinations: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        destinations.append(request.url.host)
+        assert request.headers["Host"] == "flow.miautrix.tech"
+        return httpx.Response(200, json={"success": True, "count": 0, "data": []})
+
+    async with HttpxITFlowApi(configured, transport=transport_for(handler)) as api:
+        assert "127.0.0.1" in api._base_url
+        assert "localhost" not in api._base_url
+        await api.read(ReadEndpoint.CLIENTS)
+    assert destinations == ["127.0.0.1"]
+
+
+@pytest.mark.anyio
+async def test_read_does_not_follow_redirect_to_public_host() -> None:
+    requested: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(
+            301, headers={"location": "https://flow.miautrix.tech/api/v1/clients/read.php"}
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read(ReadEndpoint.CLIENTS)
+    assert caught.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert len(requested) == 1
 
 
 @pytest.mark.anyio
@@ -734,6 +770,8 @@ async def test_write_excludes_key_fields_and_html_challenge_is_uncertain() -> No
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal seen_body
+        assert request.headers["Host"] == "flow.miautrix.tech"
+        assert request.headers["Host"] == "flow.miautrix.tech"
         seen_body = json.loads(request.content)
         return httpx.Response(
             200,
