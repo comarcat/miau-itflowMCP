@@ -15,3 +15,4 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - Cliente HTTP de ITFlow: una sola petición por escritura, reintentos solo en lecturas, tope de tiempo total y paginación segura (1.1).
 - Finales de línea LF en todo el repositorio, para que los scripts funcionen en Linux (0.2c).
 - `MCP_ALLOWED_SOURCES`: filtro de direcciones de origen, obligatorio fuera de loopback; `MCP_BIND` rechaza IPv4 entre corchetes y guarda el IPv6 sin ellos; nuevo S-14 y decisión D-17 (0.2d).
+- Identidad, permisos, registro de operaciones sin duplicados, recuperación tras caídas y auditoría (1.2).

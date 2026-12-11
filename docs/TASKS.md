@@ -15,7 +15,7 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 0.1 | Auditoría upstream, versión ITFlow, endpoints, ADR | Arquitecto | — | done |
 | 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | done |
 | 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | done |
-| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | in_progress |
+| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | done |
 | 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress |
 | 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | in_progress |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
@@ -77,19 +77,21 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 Pendiente menor: tres pruebas (tope total en POST, tope total con fallos rápidos y límite superior de enteros). El comportamiento ya se comprobó a mano; se añaden en 2.1.
 
 ### 1.2 Identidad, policy, auditoría, idempotencia — Codex B
-- [ ] Identidad autenticada; nunca tomada de los argumentos
-- [ ] Allowlist de clientes y proyectos, y permisos por rol
-- [ ] SQLite con migraciones: `pending`, `succeeded`, `failed`, `unknown`
-- [ ] Reserva transaccional antes del POST y rechazo si cambia el hash
-- [ ] Auditoría con redacción de texto sensible
-- [ ] Recuperación de operaciones pendientes tras reinicio
+- [x] Identidad autenticada; nunca tomada de los argumentos
+- [x] Allowlist de clientes y proyectos, y permisos por rol
+- [x] SQLite con migraciones: `pending`, `succeeded`, `failed`, `unknown`
+- [x] Reserva transaccional antes del POST y rechazo si cambia el hash
+- [x] Auditoría con redacción de texto sensible
+- [x] Recuperación de operaciones pendientes tras reinicio
 
-**Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17.
+**Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17. Revisado por Sonnet en tres rondas; commit `b746415`.
+
+En curso una ronda corta: tope del apagado cuando SQLite está ocupado y pruebas pendientes.
 
 ### 1.3 Estructura MCP — Codex C
 - [ ] Servidor con SDK oficial, stdio y Streamable HTTP
 - [ ] Autenticación y validación de origen en HTTP; bind a localhost por defecto
-- [ ] TLS para el uso en la LAN (D-16)
+- [ ] TLS y filtro de equipos permitidos para el uso en la LAN (D-16, D-17)
 - [ ] `itflow_health`
 - [ ] `pyproject.toml`, lockfile, `.env.example` y wheel
 
@@ -103,7 +105,7 @@ Pendiente menor: tres pruebas (tope total en POST, tope total con fallos rápido
 
 ### 1.4b Operación y UAT — Codex E
 - [ ] Instalador idempotente, unit systemd, actualización y rollback
-- [ ] Certificado y filtro de equipos permitidos para la LAN (D-16)
+- [ ] Certificado para la LAN (D-16); el filtro de equipos lo aplica el MCP (D-17)
 - [ ] Runbook para el owner
 - [ ] `docs/UAT.md` con los casos A01–A18, en el orden de D-08
 
