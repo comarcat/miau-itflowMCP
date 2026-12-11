@@ -129,12 +129,18 @@ def test_base_url_must_be_https_or_loopback_http(env: dict[str, str], url: str) 
 
 
 @pytest.mark.parametrize(
-    "url", ["http://127.0.0.1:8080", "http://localhost", "http://[::1]:9000/itflow"]
+    ("url", "expected"),
+    [
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ("http://localhost", "http://127.0.0.1"),
+        ("https://localhost:8443/itflow/", "https://127.0.0.1:8443/itflow"),
+        ("http://[::1]:9000/itflow", "http://[::1]:9000/itflow"),
+    ],
 )
-def test_http_is_accepted_on_loopback(env: dict[str, str], url: str) -> None:
+def test_http_is_accepted_on_loopback(env: dict[str, str], url: str, expected: str) -> None:
     env["ITFLOW_HOST_HEADER"] = "flow.miautrix.tech"
     env["ITFLOW_BASE_URL"] = url
-    assert load_settings(env).itflow_base_url == url
+    assert load_settings(env).itflow_base_url == expected
 
 
 def test_url_with_credentials_is_rejected_without_echo(env: dict[str, str]) -> None:

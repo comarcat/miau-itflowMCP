@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from .models import Identity, Role
 
@@ -459,7 +459,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         elif parts.scheme == "http" and not _is_loopback(host):
             problems.add("ITFLOW_BASE_URL: http is only allowed for loopback hosts; use https.")
         else:
-            base_url = raw_url.rstrip("/")
+            if host.lower() == "localhost":
+                port = f":{parts.port}" if parts.port is not None else ""
+                base_url = urlunsplit(
+                    (parts.scheme, f"127.0.0.1{port}", parts.path.rstrip("/"), "", "")
+                )
+            else:
+                base_url = raw_url.rstrip("/")
     if host_header and not re.fullmatch(
         r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
         r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*",

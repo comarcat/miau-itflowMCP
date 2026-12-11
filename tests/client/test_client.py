@@ -156,6 +156,23 @@ async def test_read_parses_data_and_exact_no_results_message() -> None:
 
 
 @pytest.mark.anyio
+async def test_localhost_configuration_connects_to_pinned_ipv4_literal() -> None:
+    configured = configured_settings(itflow_base_url="http://127.0.0.1")
+    destinations: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        destinations.append(request.url.host)
+        assert request.headers["Host"] == "flow.miautrix.tech"
+        return httpx.Response(200, json={"success": True, "count": 0, "data": []})
+
+    async with HttpxITFlowApi(configured, transport=transport_for(handler)) as api:
+        assert "127.0.0.1" in api._base_url
+        assert "localhost" not in api._base_url
+        await api.read(ReadEndpoint.CLIENTS)
+    assert destinations == ["127.0.0.1"]
+
+
+@pytest.mark.anyio
 async def test_read_does_not_follow_redirect_to_public_host() -> None:
     requested: list[str] = []
 
