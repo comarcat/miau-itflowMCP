@@ -28,7 +28,7 @@ Las lecturas siguen el mismo camino sin reserva ni POST. Ninguna herramienta lla
 | `server.py`, `__main__.py`, `tools/__init__.py`, `tools/health.py` | Servidor MCP y arranque | 1.3 Codex C |
 | `tools/projects.py` | Proyectos y clientes | 2.1 Codex A |
 | `tools/tickets.py` | Tickets y notas | 2.2 Codex B |
-| `tools/tasks.py` | Tareas y gates | 2.3 Codex C |
+| `tools/tasks.py` | Tareas y gates | 2.3 Codex A |
 | `tools/documents.py` | Documentos | 2.4 Codex D |
 | `tests/fakes/`, `deploy/`, `docs/UAT.md`, `docs/RUNBOOK.md` | Simulador, despliegue, UAT | 1.4 Codex D |
 
