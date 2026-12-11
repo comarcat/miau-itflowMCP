@@ -90,6 +90,32 @@ async def test_unknown_reclaim_is_compare_and_set(tmp_path) -> None:
 
 
 @pytest.mark.anyio
+async def test_startup_marks_reserved_without_attempt_as_retryable(tmp_path) -> None:
+    path = tmp_path / "reserved-before-attempt.sqlite"
+    db = Database(path)
+    await db.start()
+    await db.reserve(
+        "fake-reader",
+        "op-no-attempt",
+        "create_project",
+        "a" * 64,
+        {"client_id": 0, "project_id": None, "ticket_id": None},
+        _audit(),
+    )
+    await db.close()
+
+    reopened = Database(path)
+    await reopened.start()
+    recovered = await reopened.lookup("fake-reader", "op-no-attempt")
+    assert recovered is not None
+    assert recovered["status"] == "failed"
+    assert recovered["retryable"] == 1
+    assert "same operation ID" in recovered["error_message"]
+    assert await reopened.step_status("fake-reader", "op-no-attempt", "project") is None
+    await reopened.close()
+
+
+@pytest.mark.anyio
 async def test_refuses_newer_schema_and_releases_lock_on_start_failure(tmp_path) -> None:
     path = tmp_path / "future.sqlite"
     connection = sqlite3.connect(path)

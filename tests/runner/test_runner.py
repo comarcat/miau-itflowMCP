@@ -266,6 +266,47 @@ async def test_unavailable_operation_history_is_not_misreported(
 
 
 @pytest.mark.anyio
+async def test_recovered_reservation_without_attempt_retries_same_id(tmp_path):
+    path = tmp_path / "recovered-before-attempt.sqlite"
+    payload = {"project_name": "synthetic"}
+    operation_id = "recovered-no-attempt-001"
+    digest = _payload_hash(ToolName.CREATE_PROJECT, payload)
+    db = Database(path)
+    await db.start()
+    await db.reserve(
+        "fake-orchestrator",
+        operation_id,
+        ToolName.CREATE_PROJECT.value,
+        digest,
+        {"client_id": 0, "project_id": None, "ticket_id": None},
+        {
+            "identity": "fake-orchestrator",
+            "tool": ToolName.CREATE_PROJECT.value,
+            "operation_id": operation_id,
+            "payload_hash": digest,
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.close()
+
+    db = Database(path)
+    await db.start()
+    api = API()
+    api.release.set()
+    runner = OperationRunner(Identities(), Policy(), api, db)
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT,
+        operation_id,
+        payload,
+        lambda _identity, _ref: asyncio.sleep(0, result=build_plan(api)),
+    )
+    assert result.ok and api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
 async def test_A10_A17_many_concurrent_same_operation_posts_once_and_mismatch_rejected(tmp_path):
     api = API()
     api.release.set()

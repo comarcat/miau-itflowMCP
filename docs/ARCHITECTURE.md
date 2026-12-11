@@ -131,13 +131,16 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 - Cada paso pasa por `attempting` antes del POST y `written` justo después, antes de releer. Un fallo inesperado en `attempting` es `unknown`.
 - El registro de un proyecto creado se guarda en la misma transacción que `written`.
 - Desde la reserva, la operación termina aunque el cliente se desconecte.
-- Al arrancar, todo `pending` pasa a `unknown`, y todo paso `attempting` también.
+- Al arrancar, una reserva `pending` con algún paso intentado pasa a `unknown`; una reserva sin fila de paso intentado pasa a `failed` reintentable e indica conservar el mismo `operation_id`. Los estados `attempting` pasan a `unknown`. Si no se puede leer el historial, se devuelve `internal` reintentable; `outcome_unknown` requiere evidencia de un intento.
+- Cada llamada usa una clave de auditoría estable; incluso si vencen el plazo externo y la tarea propia en distinto orden, la invocación deja como máximo una fila. Si una negativa no se puede auditar, la respuesta lo indica; si el resultado de escritura es incierto, se conserva y se añade un aviso de auditoría.
 - El permiso de herramienta y alcance se comprueba también al devolver un resultado guardado.
 - POST correcto con relectura fallida: `succeeded` con `verification: pending` y el aviso fijo «The write was accepted but could not be re-read; check it in ITFlow.». Nunca se repite el POST.
 - `verify` o `reconcile` con `verified=False`: escritura confirmada, `verification: pending`, con sus avisos. Nunca se repite el POST ni se vuelve a concilar un paso ya confirmado.
 - Varios pasos: los avisos de todos se conservan en orden y sin repetidos; un paso sin verificar hace `pending` todo el resultado (nunca se «mejora» a `verified`). Si el runner no puede guardar el resultado de una escritura confirmada, añade el aviso fijo «The write was accepted but its outcome could not be fully recorded; check it in ITFlow.».
 - Los avisos y la marca de verificación se guardan con cada paso y con la operación (`operation_steps.verified`, `warnings_json`; `operations.warnings_json`). Una repetición devuelve exactamente el mismo resultado, avisos incluidos, también tras reiniciar. Un fallo definitivo repetido devuelve también los avisos de los pasos anteriores.
 - Cada paso guarda su estado. `complete_task` usa dos: nota de evidencia y completar.
+
+Los listados de documentos cuentan bytes al recibir cada fragmento de transporte, también cuando una respuesta falla y se reintenta. El último fragmento ya entregado por el transporte puede sobrepasar el límite restante; se detiene la lectura antes de procesar más fragmentos o iniciar otro intento.
 
 | Respuesta a un POST | Clasificación |
 |---|---|

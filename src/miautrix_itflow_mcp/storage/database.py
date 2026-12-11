@@ -125,8 +125,25 @@ class Database:
                 try:
                     connection.execute(
                         "UPDATE operations SET status='unknown', updated_at=? "
-                        "WHERE status='pending'",
+                        "WHERE status='pending' AND EXISTS (SELECT 1 FROM operation_steps "
+                        "WHERE operation_steps.identity=operations.identity "
+                        "AND operation_steps.operation_id=operations.operation_id "
+                        "AND operation_steps.status IN ('attempting','written','unknown',"
+                        "'succeeded'))",
                         (_now(),),
+                    )
+                    connection.execute(
+                        "UPDATE operations SET status='failed',error_code='internal',"
+                        "error_message=?,retryable=1,updated_at=? "
+                        "WHERE status='pending' OR (status='unknown' AND NOT EXISTS "
+                        "(SELECT 1 FROM operation_steps WHERE "
+                        "operation_steps.identity=operations.identity AND "
+                        "operation_steps.operation_id=operations.operation_id AND "
+                        "operation_steps.status IN ('attempting','written','unknown','succeeded'))) ",
+                        (
+                            "No write attempt was recorded. Retry safely with the same operation ID.",
+                            _now(),
+                        ),
                     )
                     connection.execute(
                         "UPDATE operation_steps SET status='unknown' WHERE status='attempting'"
