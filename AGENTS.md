@@ -11,7 +11,11 @@ Read before coding: `docs/ARCHITECTURE.md` (code contracts), `docs/API-CONTRACT.
 - Never read, copy or create anything under `vault/`. Use obviously fake secrets in tests.
 - Do not edit `docs/TASKS.md`, `docs/CHANGELOG.md` or `docs/PROJECT_MANAGEMENT.md`. Put a proposed changelog line in your report.
 - Do not add dependencies; ask for them.
-- Do not push, merge, rebase or switch branches. Commit to your own branch.
+- Commit to your own branch only. Do not push, do not rebase, do not switch branches, and never
+  merge your branch into `main`: the coordinator does that.
+- You SHOULD run `git merge main` into your own branch when the coordinator asks you to, so your
+  work is tested against what is already accepted. Resolve the conflicts in your own files; if a
+  conflict is in a file you do not own, stop and ask.
 
 ## Rules that must hold in every change
 

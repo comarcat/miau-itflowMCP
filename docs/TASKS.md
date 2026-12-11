@@ -146,7 +146,7 @@ Cubre A08 y A18.
 
 ### 3.1 Integración
 - [ ] Integrar ramas y resolver conflictos
-- [ ] Revisión de seguridad y de dependencias
+- [x] Revisión de seguridad y de dependencias (sin vulnerabilidades conocidas el 2026-12-11; cuatro refuerzos en curso, 3.1b)
 - [ ] Suite completa en verde y build único
 - [ ] Entregables de la sección 10: wheel, ZIP, checksums, release notes, licencias
 
