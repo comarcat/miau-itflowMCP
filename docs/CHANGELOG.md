@@ -27,3 +27,4 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - Herramientas de clientes y proyectos: `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`, `create_project`, `update_project` y `apply_project_template`, sin mostrar datos de otros clientes (2.1).
 - Herramientas de documentos: `list_documents`, `create_document` y `update_document`. Se crean y editan solo documentos internos, sin imágenes ni HTML con atributos, que podrían cargar direcciones externas al abrirlos (2.4).
 - Herramientas de tickets y notas: `get_ticket`, `create_work_package`, `update_work_package`, `add_internal_note`, `log_work`, `report_blocker` y `resolve_work_package`, sin ningún mensaje a clientes ni a personas en copia (2.2).
+- Pruebas de aceptación A01–A18 de todo el servidor contra el ITFlow simulado, con trabajos completos y varias identidades (3.1).
