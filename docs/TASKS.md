@@ -22,7 +22,7 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 2.0 | Banco de pruebas común de las herramientas | Codex D + Sonnet | 1.2, 1.3, 1.4 | done |
 | 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | in_progress |
 | 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
-| 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | in_progress |
+| 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | done |
 | 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | in_progress |
 | 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | planned |
 | 3.2 | Instalación LXC y smoke tests | Codex | 3.1 | planned |
@@ -128,9 +128,9 @@ Cubre A02, A04 y A09.
 Cubre A03, A05 y A06.
 
 ### 2.3 Tareas y gates — Codex A
-- [ ] `list_tasks`, `create_task`, `update_task`, `complete_task`
-- [ ] `request_approval`, `get_approval_status`
-- [ ] `prepare_project_closure` (sin mutar)
+- [x] `list_tasks`, `create_task`, `update_task`, `complete_task`
+- [x] `request_approval`, `get_approval_status`
+- [x] `prepare_project_closure` (sin mutar)
 
 Cubre A03, A07 y A14.
 

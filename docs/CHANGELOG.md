@@ -23,3 +23,4 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - El banco de pruebas también altera números con decimales y distingue sus propios fallos de los de la herramienta (2.0c).
 - Una operación de varios pasos nunca responde «hecho» con el elemento de un paso anterior, y los avisos fijos no se pierden por el límite de diez (0.2f).
 - El banco de pruebas comprueba en todas las herramientas que las respuestas de escritura no muestran datos de otros clientes, que repetir una edición tras perder la respuesta funciona y que `destructiveHint` es correcto (2.0d).
+- Herramientas de tareas, aprobaciones y cierre: `list_tasks`, `create_task`, `update_task`, `complete_task`, `request_approval`, `get_approval_status` y `prepare_project_closure`. Ninguna puede aprobar, rechazar ni saltarse una aprobación (2.3).
