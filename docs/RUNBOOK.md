@@ -140,9 +140,14 @@ Invoke-WebRequest -Uri 'https://developers.cloudflare.com/ssl/static/origin_ca_r
 
 Claude Code usa `NODE_EXTRA_CA_CERTS` para añadir esta raíz al conjunto de Node. Codex CLI admite `CODEX_CA_CERTIFICATE`, con `SSL_CERT_FILE` como alternativa; la variable específica tiene precedencia. Ambas variables seleccionan un bundle PEM para Codex. Hermes Agent en Windows usa el almacén de certificados de Windows y su cliente principal no documenta una variable CA por proceso; por eso no se puede limitar ahí la raíz Origin sin soporte específico. Las llamadas Python `requests`/`urllib` de Hermes sí pueden leer `REQUESTS_CA_BUNDLE` o `SSL_CERT_FILE`, pero esas variables reemplazan el bundle predeterminado y no configuran el cliente MCP principal. No afirme que resuelven la confianza del MCP Hermes.
 
+`NODE_EXTRA_CA_CERTS` y `CODEX_CA_CERTIFICATE` **añaden** esta raíz a las que el cliente ya confiaba, así que no hay que concatenar nada. Las variables de estilo OpenSSL (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`) **reemplazan** el conjunto por omisión: si usa una de esas en un equipo Linux, el archivo tiene que contener también las raíces del sistema, o ese proceso dejará de validar cualquier otro sitio. Solo en ese caso, y en el equipo donde vaya a usarlas:
+
 ```bash
-cat /etc/ssl/certs/ca-certificates.crt cloudflare-origin-ca.pem > mcp-ca-bundle.pem
+cat /etc/ssl/certs/ca-certificates.crt "$HOME/certs/origin_ca_rsa_root.pem" \
+  > "$HOME/certs/mcp-ca-bundle.pem"
 ```
+
+Y apunte la variable a `mcp-ca-bundle.pem`, no a la raíz sola.
 
 Use la IP privada que pertenece a una interfaz del LXC y las fuentes explícitas aprobadas. Ajuste las rutas de los dos PEM al lugar donde los transfirió:
 
@@ -179,7 +184,7 @@ Desde un cliente autorizado, `https://mcp-flow.miautrix.tech:8765/healthz` debe 
 
 ### TLS de ITFlow en el propio LXC
 
-Si el certificado de ITFlow cubre un nombre DNS y el LXC no resuelve ese nombre, añada una entrada `/etc/hosts` con la IP privada de ITFlow y el nombre exacto del certificado; no desactive TLS. Cloudflare Origin CA se usa solo para verificar el origen TLS de ITFlow, no para exponer el MCP.
+Si el certificado de ITFlow cubre un nombre DNS y el LXC no resuelve ese nombre, añada una entrada `/etc/hosts` con la IP privada de ITFlow y el nombre exacto del certificado; no desactive TLS.
 
 ```bash
 sudoedit /etc/hosts
@@ -240,14 +245,15 @@ El certificado es Cloudflare Origin, no una cadena pública. Claude Code y Codex
 
 ```powershell
 $env:MCP_HOST = 'mcp-flow.miautrix.tech'
-curl.exe "https://${env:MCP_HOST}:8765/healthz"
+curl.exe --cacert "$env:USERPROFILE\certs\origin_ca_rsa_root.pem" `
+  "https://${env:MCP_HOST}:8765/healthz"
 $secure = Read-Host 'Token MCP de este cliente' -AsSecureString
 $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 try { $env:MCP_TOKEN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
 finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 ```
 
-La salida de `curl` debe ser `ok`. Genere un token propio para cada cliente con `miautrix-itflow-mcp new-token` en el LXC; la herramienta imprime el bearer y su hash una sola vez. En Claude Code agregue a `.mcp.json` local del proyecto; no lo suba a Git:
+La salida de `curl` debe ser `{"status":"ok"}`. El `--cacert` es obligatorio: la raíz Origin no está en el almacén del sistema, y sin él `curl` termina con código 60. Que falle sin `--cacert` es la señal de que la raíz **no** quedó instalada globalmente, que es lo que queremos. Genere un token propio para cada cliente con `miautrix-itflow-mcp new-token` en el LXC; la herramienta imprime el bearer y su hash una sola vez. En Claude Code agregue a `.mcp.json` local del proyecto; no lo suba a Git:
 
 ```json
 {
@@ -275,7 +281,11 @@ Inicie `codex` desde esa ventana y revise el MCP. La documentación oficial conf
 
 ### Hermes
 
-Hermes Agent usa `~/.hermes/config.yaml`; el ejemplo documentado admite `headers` y sustitución `${VARIABLE}` desde `~/.hermes/.env`. En Windows, el cliente principal usa el almacén de certificados del sistema y no documenta una variable de CA por proceso; con Origin CA, mantenga Hermes desconectado hasta que exista una opción que limite esa raíz al proceso. No importe la raíz globalmente. No comparta tokens entre clientes. Cree el archivo del bearer con el editor para no dejarlo en el historial de PowerShell:
+**Hermes queda fuera por ahora.** Su cliente principal en Windows valida TLS contra el almacén de certificados del sistema y no documenta una variable de CA por proceso. Con un certificado Cloudflare Origin eso dejaría una sola salida: importar la raíz de Cloudflare al almacén de Windows, y entonces **cualquier** programa de ese equipo aceptaría cualquier certificado que Cloudflare emita, para cualquier nombre. No vale la pena por un cliente de prueba.
+
+Consecuencia a registrar: el caso de aceptación A16 solo podrá validarse con Claude Code y Codex. La definición lo permite — A16 exige validar los clientes que se declaren soportados — pero declarar a Hermes no soportado en v0.1 es una reducción de alcance y la decide el owner.
+
+Los pasos siguientes quedan documentados para cuando Hermes ofrezca una raíz por proceso, o si el owner acepta el costo del almacén global. **No los aplique todavía.** No comparta tokens entre clientes. Cree el archivo del bearer con el editor para no dejarlo en el historial de PowerShell:
 
 ```powershell
 $hermesDir = Join-Path $env:USERPROFILE ".hermes"
@@ -295,7 +305,7 @@ mcp_servers:
       Authorization: "Bearer ${MCP_MIAUTRIX_ITFLOW_API_KEY}"
 ```
 
-Use el token propio de Hermes creado con `new-token`; mantenga activa la verificación TLS. La documentación de Hermes describe la configuración MCP; confirme el acceso con `hermes mcp test miautrix_itflow`. Si un equipo no pertenece a `MCP_ALLOWED_SOURCES`, el servidor lo rechaza incluso con token válido. Referencia: [Hermes Agent MCP](https://hermesagent.com/docs/user-guide/features/mcp) y [referencia de configuración](https://hermesagent.com/docs/reference/mcp-config-reference).
+Use el token propio de Hermes creado con `new-token` y mantenga activa la verificación TLS. `hermes mcp test miautrix_itflow` va a fallar la validación mientras la raíz Origin no esté confiada en ese equipo: ese fallo es el comportamiento correcto, no un error de configuración. Si un equipo no pertenece a `MCP_ALLOWED_SOURCES`, el servidor lo rechaza incluso con token válido. Referencia: [Hermes Agent MCP](https://hermesagent.com/docs/user-guide/features/mcp) y [referencia de configuración](https://hermesagent.com/docs/reference/mcp-config-reference).
 
 ### Alternativa SSH solo en modo loopback
 
@@ -363,7 +373,7 @@ sudo runuser -u miautrix-itflow-mcp -- /opt/miautrix-itflow-mcp/current/venv/bin
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py start
 ```
 
-Sustituya `BACKUP_NAME` y `BACKUP_SHA256` por valores exactos; no pegue literalmente los marcadores. `integrity` debe informar `ok`. Si falla, deje el servicio detenido y conserve ambas copias. La restauración olvida operaciones y claves de duplicado posteriores al backup.
+Sustituya `BACKUP_NAME` y `BACKUP_SHA256` por valores exactos; no pegue literalmente los marcadores. `integrity` debe imprimir `{"integrity": "ok"}`. Si falla, deje el servicio detenido y conserve ambas copias. La restauración olvida operaciones y claves de duplicado posteriores al backup.
 
 ## 12. Desinstalar
 
