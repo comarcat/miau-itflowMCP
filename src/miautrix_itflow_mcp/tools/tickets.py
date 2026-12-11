@@ -14,12 +14,14 @@ from ..entities import Project, Reply, Task, Ticket
 from ..errors import AppError, ErrorCode
 from ..models import OperationId, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, Step, VerifiedEntity, WriteResult
-from ..text import REF_PREFIX, contains_ref, to_itflow_html
+from ..text import contains_ref, to_itflow_html
 from . import register_tool
 
 Priority = Literal["Low", "Medium", "High", "Urgent"]
 _DURATION = re.compile(r"(?:[01][0-9]|2[0-4]):[0-5][0-9]:[0-5][0-9]\Z")
-_PLAIN_TAG = re.compile(r"<\S")
+_PLAIN_TAG = re.compile(r"<(?:[^ \t\n\r\f\v]|\Z)")
+_CALLER_REF = re.compile(r"MCP-REF:\S*", re.IGNORECASE)
+_ANY_REF = re.compile(r"MCP-REF:[0-9a-f]{16}", re.IGNORECASE)
 _MAX_DETAILS = 20_000
 _MAX_NOTE = 20_000
 _OperationID = Annotated[
@@ -223,16 +225,17 @@ def _clean_text(value: str) -> str:
     return value
 
 
+def _strip_caller_refs(value: str) -> str:
+    return _CALLER_REF.sub("", value)
+
+
 def _plain_column(value: str) -> str:
-    value = _clean_text(value)
-    if _PLAIN_TAG.search(value):
-        raise AppError(ErrorCode.INVALID_INPUT, "Text contains markup.")
-    return value
+    return _strip_caller_refs(_clean_text(value))
 
 
 def _normal_text(value: Any) -> str:
-    """Compare plain ticket text despite ITFlow whitespace normalisation."""
-    return " ".join(str(value or "").split())
+    """Normalise CRLF and edge line breaks as the ITFlow HTML reader does."""
+    return str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
 
 
 def _ticket_value_equal(field: str, actual: Any, wanted: Any) -> bool:
@@ -335,7 +338,7 @@ async def _reply_step(
         if reply is None:
             raise AppError(ErrorCode.NOT_FOUND, "The written internal note could not be re-read.")
         diffs = list(warnings)
-        if reply.ticket_reply != expected_text:
+        if _normal_text(reply.ticket_reply) != _normal_text(expected_text):
             diffs.append("text: ITFlow stored a different value.")
         if expected_duration is not None and reply.ticket_reply_time_worked != expected_duration:
             diffs.append("duration: ITFlow stored a different value.")
@@ -355,7 +358,7 @@ async def _reply_step(
         if reply is None:
             return None
         diffs: list[str] = []
-        if reply.ticket_reply != expected_text:
+        if _normal_text(reply.ticket_reply) != _normal_text(expected_text):
             diffs.append("text: ITFlow stored a different value.")
         if expected_duration is not None and reply.ticket_reply_time_worked != expected_duration:
             diffs.append("duration: ITFlow stored a different value.")
@@ -402,6 +405,8 @@ async def _get_ticket(app: AppContext, args: _GetTicketArgs) -> ToolResult:
                 if not app.policy.allows(_identity, note_scope):
                     hidden = True
                     continue
+                if note.ticket_reply_type != "Internal":
+                    continue
                 notes.append(note)
             data["notes"] = [note.to_data() for note in notes]
             if hidden:
@@ -441,7 +446,7 @@ async def _create_work_package(app: AppContext, args: _CreateWorkPackageArgs) ->
             wanted["ticket_assigned_to"] = args.assigned_to
         body: dict[str, Any] = {
             "ticket_subject": args.subject,
-            "ticket_details": ticket_details,
+            "ticket_details": to_itflow_html(ticket_details),
             "client_id": project.project_client_id,
             "ticket_project_id": project.project_id,
             "ticket_priority": args.priority,
@@ -519,11 +524,9 @@ async def _create_work_package(app: AppContext, args: _CreateWorkPackageArgs) ->
 
 
 def _preserve_references(previous: str | None, replacement: str) -> str:
-    references = [
-        line for line in (previous or "").splitlines() if line.strip().startswith(REF_PREFIX)
-    ]
-    result = replacement
-    missing = [line.strip() for line in references if line.strip() not in result]
+    references = list(dict.fromkeys(_ANY_REF.findall(previous or "")))
+    result = _strip_caller_refs(replacement)
+    missing = [reference for reference in references if not contains_ref(result, reference)]
     if missing:
         result = f"{result.rstrip()} {' '.join(missing)}".strip()
     return result
@@ -554,7 +557,9 @@ async def _update_work_package(app: AppContext, args: _UpdateWorkPackageArgs) ->
         if args.subject is not None:
             requested["ticket_subject"] = args.subject
         if args.details is not None:
-            requested["ticket_details"] = _preserve_references(ticket.ticket_details, args.details)
+            requested["ticket_details"] = _preserve_references(
+                ticket.ticket_details, _plain_column(args.details)
+            )
         if args.priority is not None:
             requested["ticket_priority"] = args.priority
         if args.assigned_to is not None:
@@ -590,6 +595,8 @@ async def _update_work_package(app: AppContext, args: _UpdateWorkPackageArgs) ->
 
         body: dict[str, Any] = {"ticket_id": ticket.ticket_id, "client_id": ticket.ticket_client_id}
         body.update(changed)
+        if "ticket_details" in body:
+            body["ticket_details"] = to_itflow_html(str(body["ticket_details"]))
         expected = {"ticket_client_id": ticket.ticket_client_id, **changed}
 
         async def verify(_written: WriteResult) -> VerifiedEntity:
@@ -619,7 +626,7 @@ async def _update_work_package(app: AppContext, args: _UpdateWorkPackageArgs) ->
 
 
 async def _add_internal_note(app: AppContext, args: _InternalNoteArgs) -> ToolResult:
-    text = _clean_text(args.text)
+    text = _plain_column(args.text)
 
     async def prepare(identity: Any, ref: str) -> Plan:
         ticket = await _ticket_by_id(app, args.ticket_id)
@@ -659,7 +666,7 @@ async def _add_internal_note(app: AppContext, args: _InternalNoteArgs) -> ToolRe
 
 
 async def _log_work(app: AppContext, args: _LogWorkArgs) -> ToolResult:
-    summary = _clean_text(args.summary)
+    summary = _plain_column(args.summary)
 
     async def prepare(identity: Any, ref: str) -> Plan:
         ticket = await _ticket_by_id(app, args.ticket_id)
@@ -704,29 +711,45 @@ async def _log_work(app: AppContext, args: _LogWorkArgs) -> ToolResult:
 
 async def _report_blocker(app: AppContext, args: _ReportBlockerArgs) -> ToolResult:
     cause, impact, next_action = (
-        _clean_text(args.cause),
-        _clean_text(args.impact),
-        _clean_text(args.next_action),
+        _plain_column(args.cause),
+        _plain_column(args.impact),
+        _plain_column(args.next_action),
     )
 
     async def prepare(identity: Any, ref: str) -> Plan:
         ticket, raw = await _ticket_row(app, args.ticket_id)
         app.policy.authorize_scope(identity, ToolName.REPORT_BLOCKER, ticket.scope())
+        if ticket.is_resolved:
+            raise AppError(
+                ErrorCode.PRECONDITION_FAILED, "Resolved tickets do not accept blocker notes."
+            )
         if ticket.is_closed:
             raise AppError(
                 ErrorCode.PRECONDITION_FAILED, "Closed tickets do not accept blocker notes."
             )
         configured_status = app.settings.itflow_status_map.get("blocked")
-        contact_present = ticket.has_contact is not False
-        status_to_set = (
-            configured_status if configured_status is not None and not contact_present else None
+        scope_snapshot = (ticket.ticket_client_id, ticket.has_contact, ticket.has_ccs)
+        status_eligible = (
+            configured_status is not None
+            and ticket.ticket_client_id == 0
+            and ticket.has_contact is False
+            and ticket.has_ccs is False
         )
+        status_to_set = configured_status if status_eligible else None
         warnings: tuple[str, ...] = ()
         if configured_status is None:
             warnings = ("ticket_status: status was not changed because blocked is not configured.",)
-        elif contact_present:
+        elif ticket.ticket_client_id != 0:
+            warnings = (
+                "ticket_status: status was not changed because notifications may reach client colleagues.",
+            )
+        elif ticket.has_contact is not False:
             warnings = (
                 "ticket_status: status was not changed because a contact could be notified.",
+            )
+        elif ticket.has_ccs is not False:
+            warnings = (
+                "ticket_status: status was not changed because recipients may be copied on the ticket.",
             )
         expected_text = f"Cause: {cause}\nImpact: {impact}\nNext action: {next_action}\n\n{ref}"
         body: dict[str, Any] = {
@@ -752,16 +775,18 @@ async def _report_blocker(app: AppContext, args: _ReportBlockerArgs) -> ToolResu
         async def precheck() -> None:
             latest, _latest_raw = await _ticket_row(app, ticket.ticket_id)
             app.policy.authorize_scope(identity, ToolName.REPORT_BLOCKER, latest.scope())
+            if latest.is_resolved:
+                raise AppError(
+                    ErrorCode.PRECONDITION_FAILED,
+                    "Resolved tickets do not accept blocker notes.",
+                )
             if latest.is_closed:
                 raise AppError(
                     ErrorCode.PRECONDITION_FAILED,
                     "Closed tickets do not accept blocker notes.",
                 )
-            if status_to_set is not None and latest.has_contact is not False:
-                raise AppError(
-                    ErrorCode.PRECONDITION_FAILED,
-                    "The ticket now has a contact, so its status cannot be changed safely.",
-                )
+            if (latest.ticket_client_id, latest.has_contact, latest.has_ccs) != scope_snapshot:
+                raise AppError(ErrorCode.CONFLICT, "The ticket changed before the blocker note was added.")
 
         del raw
         return Plan("reply", ticket.scope(), [step], precheck=precheck)
@@ -847,7 +872,10 @@ async def _resolve_work_package(app: AppContext, args: _ResolveArgs) -> ToolResu
                 blocked[:] = [{"type": "ticket", "id": current.ticket_id, "reason": "closed"}]
                 raise AppError(ErrorCode.PRECONDITION_FAILED, "Closed tickets cannot be resolved.")
             if current.is_resolved:
-                return
+                raise AppError(
+                    ErrorCode.CONFLICT,
+                    "The ticket was resolved before the resolution request could be sent.",
+                )
             latest_blockers, latest_hidden = await _resolution_blockers(
                 app, identity, current, current_raw
             )

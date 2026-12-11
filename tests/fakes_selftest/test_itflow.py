@@ -418,6 +418,30 @@ async def test_auth_permissions_methods_path_redaction_and_fault_controls():
     async with api(f) as c:
         await c.get("/api/v1/clients/read.php")
     assert f.requests[-1]["headers"]["x-api-key"] == "[REDACTED]"
+
+
+@pytest.mark.anyio
+async def test_ticket_cc_read_shape_and_status_change_mail_recipients():
+    fake = FakeITFlow()
+    ticket = fake.seed_ticket(ticket_id=1, ticket_client_id=8, ticket_contact_id=0)
+    fake.seed_ticket_cc(ticket["ticket_id"], ticket_cc_name="Watcher", ticket_cc_email="watcher@example.invalid")
+    async with api(fake) as client:
+        response = await client.get("/api/v1/tickets/read.php", params={"ticket_id": 1})
+        row = response.json()["data"][0]
+        assert row["ticket_ccs"] == [
+            {
+                "ticket_cc_id": 1,
+                "ticket_cc_name": "Watcher",
+                "ticket_cc_email": "watcher@example.invalid",
+            }
+        ]
+        await client.post(
+            "/api/v1/ticket_replies/create.php",
+            json={"ticket_id": 1, "client_id": 8, "ticket_reply": "private", "ticket_status": 2},
+        )
+    assert any(event["source"] == "ticket_status_change" for event in fake.customer_events)
+    with pytest.raises(AssertionError):
+        fake.assert_no_customer_contact()
     assert any(r["path"] == "not/real" for r in f.requests)
     denied = FakeITFlow(permission_mode=True)
     async with api(denied) as c:
