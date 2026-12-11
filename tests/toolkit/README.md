@@ -24,7 +24,9 @@ async with ToolKit(tmp_path, role="orchestrator") as kit:
         },
         1,
         lambda fake: ticket,
-        lambda fake, seeded: fake.rows["tickets"][0]["ticket_subject"] == "Changed",
+        lambda fake, seeded: sum(
+            row["ticket_subject"] == "Changed" for row in fake.rows["tickets"]
+        ),
     )
     await replay(kit, case)  # shared checks live in tests.toolkit.checks
 ```

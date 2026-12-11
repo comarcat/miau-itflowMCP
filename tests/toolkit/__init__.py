@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from jsonschema import validate
 from mcp.client import Client
 from tests.fakes.itflow import FakeITFlow
 
@@ -52,8 +53,30 @@ class MutationCase:
     arguments: dict[str, Any]
     posts: int
     seed: Callable[[FakeITFlow], Any]
-    effect: Callable[[FakeITFlow, Any], Any]
+    effect: Callable[[FakeITFlow, Any], int]
     operation_id: str = "toolkit-operation-0001"
+    step_endpoints: tuple[str, ...] = ()
+    reconciliation_supported: bool = True
+    definitive_arguments: dict[str, Any] | None = None
+    effect_after_step: Callable[[FakeITFlow, Any, int], int] | None = None
+    kit: Any | None = None
+    scope_checks: tuple[tuple[str, Any, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class ReadCase:
+    """Description used by the read suite for a single or listing tool."""
+
+    tool: str
+    arguments: dict[str, Any]
+    seed_visible: Callable[[FakeITFlow], Any]
+    seed_hidden: Callable[[FakeITFlow], Any]
+    visible_effect: Callable[[FakeITFlow, Any], Any]
+    declared_fields: set[str]
+    hidden_arguments: dict[str, Any] | None = None
+    privacy_markers: tuple[str, ...] = ()
+    missing_arguments: dict[str, Any] | None = None
+    kit: Any | None = None
 
 
 class ToolKit:
@@ -70,10 +93,16 @@ class ToolKit:
         status_map: dict[str, int] | None = None,
         approver: int | None = None,
         fake: FakeITFlow | None = None,
+        allowed_client_ids: tuple[int, ...] | list[int] = (0, 17, 18),
+        allowed_project_ids: tuple[int, ...] | list[int] | None = None,
     ) -> None:
         self.tmp_path = tmp_path
         self.role = Role(role)
         self.scopes = scopes or {}
+        self.allowed_client_ids = tuple(allowed_client_ids)
+        self.allowed_project_ids = (
+            None if allowed_project_ids is None else tuple(allowed_project_ids)
+        )
         self.read_only = read_only
         self.use_loopback = loopback
         self.status_map = status_map or {}
@@ -113,7 +142,7 @@ class ToolKit:
         for name, identity_role in roles.items():
             token = secrets.token_hex(24)
             self.identity_tokens[name] = token
-            s = self.scopes if name == selected_name else {}
+            s = self.scopes
             clients = s.get("client_ids", [17, 18])
             projects = s.get("project_ids", [1, 71, 72])
             tickets = s.get("ticket_ids", [1, 701, 702])
@@ -132,13 +161,15 @@ class ToolKit:
         env = {
             "ITFLOW_BASE_URL": base_url,
             "ITFLOW_API_KEY": self.fake.api_key,
-            "MCP_ALLOWED_CLIENT_IDS": "17,18",
+            "MCP_ALLOWED_CLIENT_IDS": ",".join(map(str, self.allowed_client_ids)),
             "MCP_DB_PATH": str(self.db_path),
             "MCP_IDENTITIES_FILE": str(identities_path),
             "MCP_READ_ONLY": str(self.read_only).lower(),
             "MCP_TRANSPORT": "stdio",
             "MCP_STDIO_IDENTITY": selected_name,
         }
+        if self.allowed_project_ids is not None:
+            env["MCP_ALLOWED_PROJECT_IDS"] = ",".join(map(str, self.allowed_project_ids))
         if self.status_map:
             env["ITFLOW_STATUS_MAP"] = ",".join(f"{k}={v}" for k, v in self.status_map.items())
         if self.approver:
@@ -197,9 +228,22 @@ class ToolKit:
         if raw.structured_content is None:
             raise AssertionError(f"{tool} did not return structured ToolResult content")
         result = ToolResult.model_validate(raw.structured_content)
-        schema = ToolResult.model_json_schema()
-        _assert_schema(result.model_dump(mode="json"), schema)
+        listed = await self._client.list_tools()
+        published = next((item for item in listed.tools if item.name == tool), None)
+        if published is None or published.output_schema is None:
+            raise AssertionError(f"tools/list did not publish an output schema for {tool}")
+        schema = published.output_schema
+        validate(instance=result.model_dump(mode="json"), schema=schema)
         return result
+
+    async def published_output_schema(self, tool: str) -> dict[str, Any]:
+        if self._client is None:
+            raise RuntimeError("ToolKit is closed")
+        listed = await self._client.list_tools()
+        published = next((item for item in listed.tools if item.name == tool), None)
+        if published is None or published.output_schema is None:
+            raise AssertionError(f"tools/list did not publish an output schema for {tool}")
+        return published.output_schema
 
 
 def _assert_schema(value: Any, schema: dict[str, Any]) -> None:
@@ -243,4 +287,4 @@ def _assert_schema(value: Any, schema: dict[str, Any]) -> None:
             raise AssertionError("value does not satisfy anyOf schema")
 
 
-__all__ = ["ROLES", "MutationCase", "ToolKit"]
+__all__ = ["ROLES", "MutationCase", "ReadCase", "ToolKit"]
