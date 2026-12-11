@@ -848,7 +848,7 @@ async def test_result_persistence_failure_is_recoverable_without_post(tmp_path, 
 @pytest.mark.anyio
 async def test_last_written_entity_does_not_invent_id_zero(tmp_path):
     runner, db = await make_runner(tmp_path, API())
-    from miautrix_itflow_mcp.runner import _last_written_entity
+    from miautrix_itflow_mcp.runner import _unknown_after
 
     await db.reserve(
         "fake-orchestrator",
@@ -864,7 +864,8 @@ async def test_last_written_entity_does_not_invent_id_zero(tmp_path):
         },
     )
     await db.set_step("fake-orchestrator", "zero-id", "create", "written", 0, {})
-    assert await _last_written_entity(db, "fake-orchestrator", "zero-id") is None
+    error = await _unknown_after(db, "fake-orchestrator", "zero-id")
+    assert "Known entity ID" not in error.message
     await runner.shutdown()
     await db.close()
 
