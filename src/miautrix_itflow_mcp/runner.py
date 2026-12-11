@@ -170,6 +170,7 @@ class OperationRunner:
         scope: Scope | None = None
         owned_task: asyncio.Task[ToolResult] | None = None
         stored_warnings: tuple[str, ...] = ()
+        invocation_audit_key: str | None = None
         admitted = False
         try:
             identity = self.identities.current()
@@ -177,6 +178,7 @@ class OperationRunner:
             self._admit_identity(identity)
             admitted = True
             payload_hash = _payload_hash(tool, payload)
+            invocation_audit_key = uuid.uuid4().hex
             replay_deadline = asyncio.get_running_loop().time() + _ATTEMPTED_REPLAY_TIMEOUT_SECONDS
             if self._closing:
                 raise AppError(
@@ -204,6 +206,7 @@ class OperationRunner:
                     history_error,
                     started,
                     None,
+                    audit_key=invocation_audit_key,
                 )
                 return ToolResult.failure(history_error, operation_id)
             if prior is not None:
@@ -228,6 +231,7 @@ class OperationRunner:
                         started,
                         scope,
                         replay.entity_id,
+                        audit_key=invocation_audit_key,
                     )
                     return replay
                 if state == "pending":
@@ -262,6 +266,7 @@ class OperationRunner:
                         history_error,
                         started,
                         scope,
+                        audit_key=invocation_audit_key,
                     )
                     return ToolResult.failure(history_error, operation_id, stored_warnings)
             if attempted_before_prepare:
@@ -308,6 +313,7 @@ class OperationRunner:
                         unknown,
                         started,
                         scope,
+                        audit_key=invocation_audit_key,
                     )
                     return ToolResult.failure(unknown, operation_id, stored_warnings)
             else:
@@ -329,6 +335,7 @@ class OperationRunner:
                     plan,
                     started,
                     replay_deadline if attempted_before_prepare else None,
+                    invocation_audit_key,
                 ),
                 context=contextvars.Context(),
             )
@@ -353,6 +360,7 @@ class OperationRunner:
                         unknown,
                         started,
                         scope,
+                        audit_key=invocation_audit_key,
                     )
                     return ToolResult.failure(unknown, operation_id, stored_warnings)
             return await asyncio.shield(task)
@@ -439,8 +447,34 @@ class OperationRunner:
             identity, tool, None, None, _audit_outcome(error), error, started
         )
 
-    async def _audit_before_deadline(self, deadline: float, *args: Any) -> None:
-        task = asyncio.create_task(self._audit_later(*args), context=contextvars.Context())
+    async def _audit_before_deadline(
+        self,
+        deadline: float,
+        identity: Identity | None,
+        tool: ToolName,
+        op_id: str | None,
+        payload_hash: str | None,
+        outcome: str,
+        error: AppError | None,
+        started: float,
+        scope: Scope | None,
+        *,
+        audit_key: str | None = None,
+    ) -> None:
+        task = asyncio.create_task(
+            self._audit_later(
+                identity,
+                tool,
+                op_id,
+                payload_hash,
+                outcome,
+                error,
+                started,
+                scope,
+                audit_key=audit_key,
+            ),
+            context=contextvars.Context(),
+        )
         self._audits.add(task)
         task.add_done_callback(self._audits.discard)
         try:
@@ -459,9 +493,18 @@ class OperationRunner:
         plan: Plan,
         started: float,
         deadline: float | None = None,
+        audit_key: str | None = None,
     ) -> ToolResult:
         audit = _audit_fields(
-            identity, tool, operation_id, payload_hash, "pending", None, started, plan.scope
+            identity,
+            tool,
+            operation_id,
+            payload_hash,
+            "pending",
+            None,
+            started,
+            plan.scope,
+            audit_key=audit_key,
         )
         async with self._lifecycle_lock:
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
@@ -856,9 +899,19 @@ class OperationRunner:
         started: float,
         scope: Scope | None = None,
         entity_id: int | None = None,
+        audit_key: str | None = None,
     ) -> bool:
         fields = _audit_fields(
-            identity, tool, op_id, payload_hash, outcome, error, started, scope, entity_id
+            identity,
+            tool,
+            op_id,
+            payload_hash,
+            outcome,
+            error,
+            started,
+            scope,
+            entity_id,
+            audit_key,
         )
         for attempt in range(3):
             try:
@@ -1049,6 +1102,7 @@ def _audit_fields(
     started: float,
     scope: Scope | None = None,
     entity_id: int | None = None,
+    audit_key: str | None = None,
 ) -> dict[str, Any]:
     return {
         "timestamp": datetime_now(),
@@ -1064,7 +1118,7 @@ def _audit_fields(
         "error_code": error.code.value if error else None,
         "correlation_id": op_id or uuid.uuid4().hex,
         "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
-        "audit_key": uuid.uuid4().hex,
+        "audit_key": audit_key or uuid.uuid4().hex,
     }
 
 
