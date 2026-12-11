@@ -844,6 +844,50 @@ async def test_A03_complete_task_records_internal_evidence_and_completes_once(
 
 
 @pytest.mark.anyio
+async def test_A03_complete_task_confirms_complex_evidence_without_warnings(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        result = await kit.call(
+            "complete_task",
+            task_id=task["task_id"],
+            evidence='\r\n\t&amp; "quoted"\t🙂\r\n',
+            operation_id="task-complex-evidence-0001",
+        )
+        assert result.ok
+        assert result.verification is Verification.VERIFIED
+        assert result.warnings == ()
+
+
+@pytest.mark.anyio
+async def test_A03_complete_task_warns_when_stored_evidence_is_different(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        create_reply = kit.fake._replies_create
+
+        def create_reply_with_changed_note(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+            response, status = create_reply(body)
+            kit.fake.rows["ticket_replies"][-1]["ticket_reply"] += " changed"
+            return response, status
+
+        monkeypatch.setattr(kit.fake, "_replies_create", create_reply_with_changed_note)
+        result = await kit.call(
+            "complete_task",
+            task_id=task["task_id"],
+            evidence='\r\n\t&amp; "quoted"\t🙂\r\n',
+            operation_id="task-changed-evidence-0001",
+        )
+        assert result.ok
+        assert result.verification is Verification.PENDING
+        assert result.warnings == ("ticket_reply: ITFlow stored a different value.",)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("status", ["pending", "declined"])
 async def test_A03_complete_task_refuses_pending_or_declined_gate_before_post(
     tmp_path: Path, status: str
