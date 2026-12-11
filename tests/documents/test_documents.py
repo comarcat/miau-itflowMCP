@@ -207,6 +207,44 @@ async def test_markdown_verify_marks_silent_non_update_pending(
     )
     assert result.ok
     assert result.verification.value == "pending"
+    assert result.warnings == ("document_markdown: ITFlow stored a different value.",)
+
+
+@pytest.mark.anyio
+async def test_create_returns_safe_warning_when_itflow_changes_a_field(
+    kit: ToolKit, monkeypatch: Any
+) -> None:
+    create = kit.fake._documents_create
+
+    def create_with_normalized_name(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        response, status = create(body)
+        if status == 200:
+            kit.fake.rows["documents"][-1]["document_name"] = "ITFlow normalized fixture"
+        return response, status
+
+    monkeypatch.setattr(kit.fake, "_documents_create", create_with_normalized_name)
+    operation_id = _operation()
+    result = await kit.call(
+        "create_document",
+        name="Requested fixture",
+        markdown="Private fixture value",
+        operation_id=operation_id,
+    )
+    assert result.ok and result.data
+    assert result.verification.value == "pending"
+    assert result.warnings == ("document_name: ITFlow stored a different value.",)
+    assert result.data["document_name"] == "ITFlow normalized fixture"
+    assert "Private fixture value" not in " ".join(result.warnings)
+
+    posts_before_replay = sum(request["method"] == "POST" for request in kit.fake.requests)
+    replay = await kit.call(
+        "create_document",
+        name="Requested fixture",
+        markdown="Private fixture value",
+        operation_id=operation_id,
+    )
+    assert replay.model_dump() == result.model_dump()
+    assert sum(request["method"] == "POST" for request in kit.fake.requests) == posts_before_replay
 
 
 @pytest.mark.anyio

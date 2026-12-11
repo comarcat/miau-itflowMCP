@@ -162,7 +162,7 @@ def _validate_plain(value: str, field: str, *, allow_empty: bool = True) -> str:
 
 
 def _validate_markdown(value: str, *, allow_empty: bool = False) -> str:
-    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _normalize_markdown(value)
     # PHP's Markdown renderer allows raw HTML then applies HTMLPurifier. It still permits
     # HTTP(S) and data URI images (functions/markdown.php:45-72; functions/files.php:897-909;
     # functions/sanitize.php:11-17), which can fetch outside resources when a document opens.
@@ -176,6 +176,10 @@ def _validate_markdown(value: str, *, allow_empty: bool = False) -> str:
     if len(normalized.encode("utf-8")) > _MAX_MARKDOWN_CHARS:
         raise ValueError("Markdown exceeds the document size limit")
     return normalized
+
+
+def _normalize_markdown(value: str) -> str:
+    return value.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _api_rows(rows: list[dict[str, Any]]) -> list[Document]:
@@ -285,15 +289,16 @@ async def _create(app: AppContext, args: _CreateArgs) -> ToolResult:
             "client_id": 0,
         }
 
-        async def find() -> list[Document]:
+        async def find() -> list[tuple[Document, dict[str, Any]]]:
             rows = await app.api.read_all(
                 ReadEndpoint.DOCUMENTS, {"client_id": 0, "limit": 100}, max_items=1000
             )
             return [
-                doc
-                for doc in _api_rows(rows)
+                (doc, row)
+                for row in rows
+                for doc in [_safe_document(row)]
                 if doc.document_name == args.name
-                and contains_ref(str(_raw_description(rows, doc.document_id)), ref)
+                and contains_ref(str(row.get("document_description", "")), ref)
             ]
 
         async def verify(write: WriteResult) -> VerifiedEntity:
@@ -303,11 +308,23 @@ async def _create(app: AppContext, args: _CreateArgs) -> ToolResult:
                 ReadEndpoint.DOCUMENTS,
                 {"document_id": write.insert_id, "client_id": 0},
             )
-            document = _safe_document(rows[0]) if rows else None
-            if document is None:
+            if not rows:
                 raise AppError(ErrorCode.PRECONDITION_FAILED, "Document could not be re-read.")
-            _verify_document(document, name=args.name, description_ref=ref, markdown=args.markdown)
-            return VerifiedEntity(document.document_id, document.to_data())
+            raw = rows[0]
+            document = _safe_document(raw)
+            warnings = _document_warnings(
+                document,
+                raw,
+                name=args.name,
+                description=description,
+                markdown=args.markdown,
+            )
+            return VerifiedEntity(
+                document.document_id,
+                document.to_data(),
+                verified=not warnings,
+                warnings=warnings,
+            )
 
         async def reconcile() -> VerifiedEntity | None:
             matches = await find()
@@ -317,9 +334,20 @@ async def _create(app: AppContext, args: _CreateArgs) -> ToolResult:
                 )
             if not matches:
                 return None
-            document = matches[0]
-            _verify_document(document, name=args.name, description_ref=ref, markdown=args.markdown)
-            return VerifiedEntity(document.document_id, document.to_data())
+            document, raw = matches[0]
+            warnings = _document_warnings(
+                document,
+                raw,
+                name=args.name,
+                description=description,
+                markdown=args.markdown,
+            )
+            return VerifiedEntity(
+                document.document_id,
+                document.to_data(),
+                verified=not warnings,
+                warnings=warnings,
+            )
 
         step = Step("create_document", WriteEndpoint.DOCUMENTS_CREATE, body, verify, reconcile)
         return Plan("document", Scope(client_id=0), steps=(step,))
@@ -327,41 +355,29 @@ async def _create(app: AppContext, args: _CreateArgs) -> ToolResult:
     return await app.runner.mutate(ToolName.CREATE_DOCUMENT, args.operation_id, payload, prepare)
 
 
-def _raw_description(rows: list[dict[str, Any]], document_id: int) -> str:
-    row = next((item for item in rows if int(item.get("document_id", 0)) == document_id), {})
-    return str(row.get("document_description", ""))
-
-
-def _verify_document(
+def _document_warnings(
     document: Document,
+    raw: dict[str, Any],
     *,
     name: str | None = None,
-    description_ref: str | None = None,
-    markdown: str | None = None,
     description: str | None = None,
-) -> None:
+    markdown: str | None = None,
+) -> tuple[str, ...]:
+    warnings: list[str] = []
     if name is not None and " ".join(document.document_name.split()) != name:
-        raise AppError(
-            ErrorCode.PRECONDITION_FAILED, "ITFlow changed document_name during the write."
-        )
-    if description_ref is not None and not contains_ref(
-        document.document_description, description_ref
-    ):
-        raise AppError(ErrorCode.PRECONDITION_FAILED, "ITFlow did not retain document_description.")
+        warnings.append("document_name: ITFlow stored a different value.")
     if (
         description is not None
         and " ".join((document.document_description or "").split()) != description
     ):
-        raise AppError(
-            ErrorCode.PRECONDITION_FAILED, "ITFlow changed document_description during the write."
-        )
-    if (
-        markdown is not None
-        and document.document_text.replace("\r\n", "\n").replace("\r", "\n") != markdown
+        warnings.append("document_description: ITFlow stored a different value.")
+    if markdown is not None and (
+        "document_markdown" not in raw
+        or raw.get("document_markdown") is None
+        or _normalize_markdown(str(raw.get("document_markdown"))) != markdown
     ):
-        raise AppError(
-            ErrorCode.PRECONDITION_FAILED, "ITFlow changed document_markdown during the write."
-        )
+        warnings.append("document_markdown: ITFlow stored a different value.")
+    return tuple(warnings)
 
 
 async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
@@ -414,8 +430,11 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             )
 
         old_markdown = raw.get("document_markdown")
+        normalized_old_markdown = (
+            _normalize_markdown(old_markdown) if isinstance(old_markdown, str) else old_markdown
+        )
         new_name = args.name if args.name is not None else document.document_name
-        new_markdown = args.markdown if args.markdown is not None else old_markdown
+        new_markdown = args.markdown if args.markdown is not None else normalized_old_markdown
         raw_description = str(raw.get("document_description", "") or "")
         new_description = (
             _preserve_refs(args.description, raw_description)
@@ -434,7 +453,7 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             fields["document_name"] = args.name
         # A supplied Markdown value is compared only against the raw Markdown column;
         # Document.document_text may instead be plain text extracted from HTML.
-        if args.markdown is not None and args.markdown != old_markdown:
+        if args.markdown is not None and args.markdown != normalized_old_markdown:
             fields["document_markdown"] = args.markdown
         if " ".join(new_description.split()) != " ".join(raw_description.split()):
             fields["document_description"] = new_description
@@ -462,29 +481,31 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
                 raise AppError(ErrorCode.PRECONDITION_FAILED, "Document could not be re-read.")
             return _safe_document(current_rows[0]), current_rows[0]
 
-        async def compare(current: Document, current_raw: dict[str, Any]) -> None:
-            if "document_name" in fields and current.document_name != new_name:
-                raise AppError(
-                    ErrorCode.PRECONDITION_FAILED, "ITFlow changed document_name during the write."
-                )
+        async def compare(current: Document, current_raw: dict[str, Any]) -> tuple[str, ...]:
+            warnings: list[str] = []
+            if "document_name" in fields and " ".join(current.document_name.split()) != new_name:
+                warnings.append("document_name: ITFlow stored a different value.")
             if "document_markdown" in fields and (
                 "document_markdown" not in current_raw
-                or current_raw.get("document_markdown") != new_markdown
+                or not isinstance(current_raw.get("document_markdown"), str)
+                or _normalize_markdown(current_raw["document_markdown"]) != new_markdown
             ):
-                raise AppError(
-                    ErrorCode.PRECONDITION_FAILED,
-                    "ITFlow changed document_markdown during the write.",
-                )
-            if current_raw.get("document_description", "") != new_description:
-                raise AppError(
-                    ErrorCode.PRECONDITION_FAILED,
-                    "ITFlow changed document_description during the write.",
-                )
+                warnings.append("document_markdown: ITFlow stored a different value.")
+            if "document_description" in fields and " ".join(
+                str(current_raw.get("document_description", "") or "").split()
+            ) != " ".join(new_description.split()):
+                warnings.append("document_description: ITFlow stored a different value.")
+            return tuple(warnings)
 
         async def verify(_write: WriteResult) -> VerifiedEntity:
             current, current_raw = await read_current()
-            await compare(current, current_raw)
-            return VerifiedEntity(current.document_id, current.to_data())
+            warnings = await compare(current, current_raw)
+            return VerifiedEntity(
+                current.document_id,
+                current.to_data(),
+                verified=not warnings,
+                warnings=warnings,
+            )
 
         async def reconcile() -> VerifiedEntity | None:
             current_rows = await app.api.read(
@@ -495,9 +516,8 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
                 return None
             current = _safe_document(current_rows[0])
             current_raw = current_rows[0]
-            try:
-                await compare(current, current_raw)
-            except AppError:
+            warnings = await compare(current, current_raw)
+            if warnings:
                 return None
             return VerifiedEntity(current.document_id, current.to_data())
 
