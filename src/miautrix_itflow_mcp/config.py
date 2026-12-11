@@ -12,6 +12,11 @@ Binding policy: ``MCP_BIND`` is loopback (default) or one specific private addre
 host parts contain no wildcard, so a bearer token never crosses the network in clear text.
 The check is the same for every transport (fail closed): a non-loopback bind is rejected
 without TLS and explicit hosts even under stdio, where it is otherwise unused.
+
+A non-loopback bind also requires a non-empty ``MCP_ALLOWED_SOURCES``: the networks the
+server accepts connections from (checked by the server against the real peer address;
+loopback and the bind address itself are always accepted). Only private or loopback
+ranges are valid, never wider than /16 (IPv4) or /48 (IPv6).
 """
 
 from __future__ import annotations
@@ -59,6 +64,7 @@ KNOWN_VARIABLES = frozenset(
         "MCP_PORT",
         "MCP_ALLOWED_HOSTS",
         "MCP_ALLOWED_ORIGINS",
+        "MCP_ALLOWED_SOURCES",
         "MCP_TLS_CERT_FILE",
         "MCP_TLS_KEY_FILE",
     }
@@ -150,7 +156,8 @@ class Settings:
     transport: Literal["stdio", "http"]
     bind: str
     """Loopback address, or one specific private address (RFC 1918 IPv4 or IPv6 ULA); the
-    latter only with TLS and explicit ``allowed_hosts``."""
+    latter only with TLS, explicit ``allowed_hosts`` and ``allowed_sources``. Stored without
+    brackets."""
     port: int
     allowed_hosts: tuple[str, ...]
     """Host patterns. Explicit, without a wildcard host part, when ``bind`` is not loopback."""
@@ -163,6 +170,10 @@ class Settings:
     """TLS certificate chain (PEM). Set together with ``tls_key_file``, or both None."""
     tls_key_file: Path | None = None
     """TLS private key (PEM); on POSIX it has no permissions for group or others."""
+    allowed_sources: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
+    """Source networks allowed to connect: strict, private or loopback only, at least /16
+    (IPv4) or /48 (IPv6). Non-empty when ``bind`` is not loopback. The server also always
+    accepts loopback and ``bind`` itself."""
 
     def identity_named(self, name: str) -> Identity | None:
         """Return the identity called ``name``, if any."""
@@ -191,12 +202,37 @@ def _is_private_bind(host: str) -> bool:
     if "%" in host:
         return False
     try:
-        address = ipaddress.ip_address(host.strip("[]"))
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         return False
     return any(address in net for net in _PRIVATE_NETWORKS if net.version == address.version)
+
+
+_LOOPBACK_NETWORKS = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+_MIN_SOURCE_PREFIX = {4: 16, 6: 48}
+
+
+def _parse_source(item: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """Parse one strict private or loopback source network that is not too wide."""
+    try:
+        network = ipaddress.ip_network(item, strict=True)
+    except ValueError:
+        return None
+    allowed = (*_PRIVATE_NETWORKS, *_LOOPBACK_NETWORKS)
+    if not any(
+        net.version == network.version and network.subnet_of(net)  # type: ignore[arg-type]
+        for net in allowed
+    ):
+        return None
+    loopback = any(
+        net.version == network.version and network.subnet_of(net)  # type: ignore[arg-type]
+        for net in _LOOPBACK_NETWORKS
+    )
+    if not loopback and network.prefixlen < _MIN_SOURCE_PREFIX[network.version]:
+        return None
+    return network
 
 
 def _host_part(pattern: str) -> str:
@@ -505,8 +541,21 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         problems.add("MCP_DB_PATH: the parent directory does not exist.")
 
     bind = get("MCP_BIND") or DEFAULT_BIND
+    if bind.startswith("[") and bind.endswith("]"):
+        inner = bind[1:-1]
+        try:
+            is_v6 = isinstance(ipaddress.ip_address(inner), ipaddress.IPv6Address)
+        except ValueError:
+            is_v6 = False
+        bind = inner if is_v6 else f"[{inner}]"  # a bracketed non-IPv6 stays invalid
     exposed = False
-    if _is_loopback(bind):
+    if bind.startswith("[") or bind.endswith("]"):
+        problems.add(
+            "MCP_BIND: must be a loopback address (127.0.0.1, ::1 or localhost) or one "
+            "specific private address (10/8, 172.16/12, 192.168/16 or fc00::/7)."
+        )
+        bind = DEFAULT_BIND
+    elif _is_loopback(bind):
         pass
     elif _is_private_bind(bind):
         exposed = True
@@ -553,6 +602,19 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             problems.add("MCP_ALLOWED_HOSTS: required when MCP_BIND is not loopback.")
         elif any("*" in _host_part(h) for h in hosts):
             problems.add("MCP_ALLOWED_HOSTS: the host part must not contain a wildcard.")
+    sources: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    if (raw_sources := get("MCP_ALLOWED_SOURCES")) is not None:
+        for item in _csv(raw_sources):
+            network = _parse_source(item)
+            if network is None:
+                problems.add(
+                    "MCP_ALLOWED_SOURCES: entries must be private or loopback IP addresses "
+                    "or strict CIDR networks, not wider than /16 (IPv4) or /48 (IPv6)."
+                )
+                break
+            sources.append(network)
+    if exposed and not sources and get("MCP_ALLOWED_SOURCES") is None:
+        problems.add("MCP_ALLOWED_SOURCES: required when MCP_BIND is not loopback.")
     origins = tuple(_csv(get("MCP_ALLOWED_ORIGINS") or ""))
     if any(not _ORIGIN_RE.match(o) for o in origins):
         problems.add("MCP_ALLOWED_ORIGINS: entries must look like https://host[:port].")
@@ -597,4 +659,5 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         credentials=credentials,
         tls_cert_file=tls_cert,
         tls_key_file=tls_key,
+        allowed_sources=tuple(sources),
     )
