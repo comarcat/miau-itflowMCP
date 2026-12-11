@@ -86,7 +86,24 @@ sudo python3 -I deploy/mcp_deploy.py configure --bind "$LXC_IP" --allowed-source
 
 Use los valores aprobados por el administrador. El propio MCP admite solo las direcciones de `MCP_ALLOWED_SOURCES` y rechaza otros pares antes de autenticar. No se instala firewall ni se cambia ninguna regla; la salida hacia DNS e ITFlow permanece disponible. Verifique desde una estación permitida y otra fuera de la lista. systemd puede rechazar espacios de nombres de montaje en un LXC sin nesting; si ocurre, el instalador se detiene en vez de relajar el aislamiento.
 
-Renueve el certificado servidor antes de su vencimiento. Genere el nuevo certificado con la misma CA privada, SAN IP correcto, valide con `openssl verify`, instálelo con acceso solo de root durante la copia, aplique propietario `miautrix-itflow-mcp` y modo `0600` a la clave del servidor, propietario root y modo `0644` al certificado público, y reinicie el servicio. No reemplace la CA ni su clave privada en una renovación ordinaria. Para cambiar la CA se requiere distribuir confianza nueva a todos los clientes y planificar una rotación coordinada.
+Renueve el certificado servidor antes de su vencimiento. En la estación que conserva la CA, reemita el certificado con la misma CA y el SAN IP original:
+
+```bash
+cd ~/mcp-pki
+LXC_IP='IP_PRIVADA_ASIGNADA'
+ALLOWED_SOURCE_CIDR='CIDR_PRIVADO_APROBADO'
+umask 077
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out server-renewed.key
+openssl req -new -key server-renewed.key -subj "/CN=$LXC_IP" -out server-renewed.csr
+openssl x509 -req -in server-renewed.csr -CA mcp-private-ca.crt -CAkey mcp-ca.key -CAcreateserial -out server-renewed.crt -days 397 -sha256 -extfile server.ext
+openssl x509 -in server-renewed.crt -noout -checkip "$LXC_IP"
+openssl verify -CAfile mcp-private-ca.crt server-renewed.crt
+ssh "admin@$LXC_IP" 'install -d -m 0700 "$HOME/mcp-upload"'
+scp server-renewed.crt server-renewed.key mcp-private-ca.crt "admin@$LXC_IP:mcp-upload/"
+ssh -t "admin@$LXC_IP" "sudo python3 -I /ruta/miautrix-itflow-mcp/deploy/mcp_deploy.py configure --bind $LXC_IP --allowed-sources $ALLOWED_SOURCE_CIDR --cert \"\$HOME/mcp-upload/server-renewed.crt\" --key \"\$HOME/mcp-upload/server-renewed.key\" --ca \"\$HOME/mcp-upload/mcp-private-ca.crt\" --config /var/www/itflow/config.php --uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld && rm -rf -- \"\$HOME/mcp-upload\""
+```
+
+El comando `configure` instala la clave solo para el usuario del servicio y reinicia únicamente si ya estaba activo; si la comprobación falla, restaura la configuración previa. Mantenga la clave privada de CA fuera del LXC y no reemplace el certificado de CA durante una renovación ordinaria. Para cambiar la CA, distribuya confianza nueva a todos los clientes y planifique una rotación coordinada.
 
 ## Configuración, clave de ITFlow e identidades
 

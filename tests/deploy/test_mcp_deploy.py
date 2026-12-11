@@ -96,6 +96,16 @@ class FakeSystem(System):
             if self.fail_after_mutation and command == "systemctl" and "start" in argv:
                 self.active = True
             return Result(1, stderr="injected command failure")
+        if command == "ip":
+            return Result(0, stdout="2: eth0 inet 10.11.1.5/24 scope global eth0\n")
+        if command == "ss":
+            return Result(0)
+        if command == "openssl":
+            if "basicConstraints" in argv:
+                return Result(0, stdout="X509v3 Basic Constraints: critical\n    CA:TRUE\n")
+            if "-pubkey" in argv or "-pubout" in argv:
+                return Result(0, stdout="fake-public-key\n")
+            return Result(0)
         if command == "systemctl":
             if "daemon-reload" in argv:
                 self.units_loaded = self.paths.resolve(self.paths.unit).is_file()
@@ -187,25 +197,46 @@ def _tree(root: Path) -> dict[str, tuple[str, int, bytes | str | None]]:
 
 
 def _configure_plan(
-    fake: FakeSystem, input_dir: Path, monkeypatch: pytest.MonkeyPatch
+    fake: FakeSystem,
+    input_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    bind: str | None = None,
+    lan: bool = False,
 ) -> list[Action]:
     paths = [input_dir / "config.php", input_dir / "uploads", input_dir / "mysqld"]
     input_dir.mkdir(parents=True, exist_ok=True)
     paths[0].write_text("fake config", encoding="utf-8")
     paths[1].mkdir()
     paths[2].mkdir()
-    args = _parser().parse_args(
-        [
-            "--dry-run",
-            "configure",
-            "--config",
-            str(paths[0]),
-            "--uploads",
-            str(paths[1]),
-            "--mariadb-dir",
-            str(paths[2]),
-        ]
-    )
+    arguments = [
+        "--dry-run",
+        "configure",
+        "--config",
+        str(paths[0]),
+        "--uploads",
+        str(paths[1]),
+        "--mariadb-dir",
+        str(paths[2]),
+    ]
+    if bind:
+        arguments.extend(["--bind", bind])
+    if lan:
+        for filename in ("server.crt", "server.key", "ca.pem"):
+            (input_dir / filename).write_bytes(b"fake TLS material")
+        arguments.extend(
+            [
+                "--allowed-sources",
+                "10.11.1.0/24",
+                "--cert",
+                str(input_dir / "server.crt"),
+                "--key",
+                str(input_dir / "server.key"),
+                "--ca",
+                str(input_dir / "ca.pem"),
+            ]
+        )
+    args = _parser().parse_args(arguments)
     captured: list[Action] = []
 
     def capture_plan(
@@ -380,6 +411,87 @@ def test_every_loopback_configure_action_rolls_back(
             str(failure.value),
         )
         assert not fake.active and fake.units_loaded and fake.owners == {}
+
+
+@pytest.mark.parametrize("scenario", ["loopback_to_lan", "lan_to_loopback", "rotate_certificate"])
+@pytest.mark.parametrize("failure_kind", ["before", "middle", "after"])
+def test_configure_mode_transitions_and_tls_rotation_are_transactional(
+    scenario: str, failure_kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "configure-transition-system"
+    paths = Paths(root=root)
+    for relative in (
+        "etc/systemd/system/miautrix-itflow-mcp.service.d",
+        "var/lib/miautrix-itflow-mcp-deploy",
+    ):
+        (root / relative).mkdir(parents=True)
+    paths.resolve(paths.metadata).chmod(0o700)
+    unit = paths.resolve(paths.unit)
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("unit", encoding="utf-8")
+    tls_key = paths.etc / "tls/server.key"
+    initial_owners: dict[str, tuple[str, str]] = {}
+    if scenario in {"lan_to_loopback", "rotate_certificate"}:
+        tls_dir = paths.resolve(paths.etc / "tls")
+        tls_dir.mkdir(parents=True)
+        for filename, data in (
+            ("server.crt", b"old certificate"),
+            ("server.key", b"old key"),
+            ("client-ca.pem", b"old CA"),
+        ):
+            (tls_dir / filename).write_bytes(data)
+        paths.resolve(paths.etc / "deploy.env").write_text(
+            "MCP_BIND=10.11.1.5\nMCP_ALLOWED_SOURCES=10.11.1.0/24\n",
+            encoding="utf-8",
+        )
+        paths.resolve(paths.dropin).write_text("old isolation", encoding="utf-8")
+        initial_owners[str(tls_key)] = ("miautrix-itflow-mcp", "miautrix-itflow-mcp")
+    initial = _tree(root)
+    bind = "127.0.0.1" if scenario == "lan_to_loopback" else "10.11.1.5"
+    use_tls = scenario != "lan_to_loopback"
+    was_active = scenario == "rotate_certificate"
+    planner = FakeSystem(paths)
+    planner.units_loaded = True
+    planner.active = was_active
+    planner.owners = dict(initial_owners)
+    actions = _configure_plan(
+        planner,
+        tmp_path / f"transition-inputs-{scenario}-plan",
+        monkeypatch,
+        bind=bind,
+        lan=use_tls,
+    )
+    assert actions
+    for index in range(len(actions)):
+        case_root = tmp_path / f"transition-{scenario}-{failure_kind}-{index}"
+        shutil.copytree(root, case_root)
+        fake = FakeSystem(Paths(root=case_root))
+        fake.units_loaded = True
+        fake.active = was_active
+        fake.owners = dict(initial_owners)
+        case_actions = _configure_plan(
+            fake,
+            tmp_path / f"transition-inputs-{scenario}-{failure_kind}-{index}",
+            monkeypatch,
+            bind=bind,
+            lan=use_tls,
+        )
+        if failure_kind == "before":
+            fake.fail_action_at = index
+        elif failure_kind == "middle":
+            fake.fail_mid_action_at = index
+        else:
+            fake.fail_after_action_at = index
+        with pytest.raises(DeployError) as failure:
+            Runner(fake, fake.paths.metadata / "journal.json").execute("configure", case_actions)
+        assert _tree(case_root) == initial, (
+            scenario,
+            failure_kind,
+            index,
+            case_actions[index].name,
+            str(failure.value),
+        )
+        assert fake.active is was_active and fake.units_loaded and fake.owners == initial_owners
 
 
 @pytest.mark.parametrize("schema_changed", [False, True])
@@ -698,6 +810,27 @@ def test_runbook_deploy_cli_commands_parse() -> None:
             for part in args
         ]
         _parser().parse_args(normalized)
+
+    remote_commands = [
+        line.strip()
+        for line in runbook.splitlines()
+        if "mcp_deploy.py" in line and line.strip().startswith("ssh ")
+    ]
+    for command in remote_commands:
+        script_index = command.index("mcp_deploy.py") + len("mcp_deploy.py")
+        command_end = command.find(" && ", script_index)
+        raw_args = command[script_index : command_end if command_end >= 0 else None]
+        normalized = raw_args.replace('\\"', '"').replace("\\$", "$")
+        args = shlex.split(normalized)
+        args = [
+            "10.11.1.5"
+            if part == "$LXC_IP"
+            else "10.11.1.0/24"
+            if part == "$ALLOWED_SOURCE_CIDR"
+            else part
+            for part in args
+        ]
+        _parser().parse_args(args)
 
     application_commands = [
         line.strip()
