@@ -30,9 +30,6 @@ SOCKET_DIR=/run/mysqld
 WORK="$(mktemp -d /root/mcp-deploy-live.XXXXXX)"
 BAD_SOURCE=""
 ITFLOW_STUB_PID=""
-CF_CREDENTIALS=/root/.secrets/cloudflare.ini
-CERTBOT_LINEAGE=/etc/letsencrypt/live/mcp-flow.miautrix.tech
-RENEW_HOOK=/etc/letsencrypt/renewal-hooks/deploy/miautrix-itflow-mcp.sh
 cp /etc/hosts "$WORK/hosts.before"
 cleanup() {
   if [[ -n "$ITFLOW_STUB_PID" ]]; then
@@ -42,14 +39,8 @@ cleanup() {
   if [[ -f "$WORK/hosts.before" ]]; then
     cat "$WORK/hosts.before" > /etc/hosts
   fi
-  rm -f -- "$CF_CREDENTIALS" "$CERTBOT_LINEAGE/fullchain.pem" \
-    "$CERTBOT_LINEAGE/privkey.pem" "$RENEW_HOOK"
   if [[ -n "$BAD_SOURCE" ]]; then
     ip address del "$BAD_SOURCE/32" dev lo 2>/dev/null || true
-  fi
-  if [[ -f /usr/local/share/ca-certificates/mcp-deploy-live-test.crt ]]; then
-    rm -f -- /usr/local/share/ca-certificates/mcp-deploy-live-test.crt
-    update-ca-certificates --fresh >/dev/null 2>&1 || true
   fi
   rm -rf -- "$WORK"
 }
@@ -57,10 +48,6 @@ trap cleanup EXIT
 
 [[ ! -e "$BASE" && ! -e "$ETC" && ! -e "$UNIT" ]] || {
   echo "Refusing: clean the previous test deployment before starting." >&2
-  exit 2
-}
-[[ ! -e "$CF_CREDENTIALS" && ! -e "$CERTBOT_LINEAGE" && ! -e "$RENEW_HOOK" ]] || {
-  echo "Refusing: the disposable certificate test paths are already present." >&2
   exit 2
 }
 [[ -f "$FIXTURE/config.php" && -d "$FIXTURE/uploads" && -d "$SOCKET_DIR" ]] || {
@@ -312,14 +299,12 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/pki/tes
 chmod 0600 "$WORK/pki/test-ca.key"
 openssl req -x509 -new -key "$WORK/pki/test-ca.key" -sha256 -days 3 \
   -subj "/CN=Miautrix disposable test CA" \
-  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
   -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -addext "extendedKeyUsage=serverAuth" \
   -addext "subjectAltName=URI:urn:miautrix:disposable-test-ca" \
   -out "$WORK/pki/test-ca.crt"
 install -d -o root -g root -m 0755 /usr/local/share/miautrix-itflow-mcp-test
-install -m 0644 "$WORK/pki/test-ca.crt" /usr/local/share/ca-certificates/mcp-deploy-live-test.crt
-update-ca-certificates >/dev/null
 create_server_certificate() {
   local key="$1"
   local certificate="$2"
@@ -350,13 +335,13 @@ python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
   --allowed-sources "$ALLOWED_SOURCES" \
   --cert /usr/local/share/miautrix-itflow-mcp-test/server.crt \
   --key "$STATE/lan-server.key"
-curl --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
-unauthorized="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
+unauthorized="$(curl --cacert "$WORK/pki/test-ca.crt" --silent --output /dev/null --write-out '%{http_code}' \
   --request POST --header 'Content-Type: application/json' \
   --header 'Accept: application/json, text/event-stream' --data '{}' \
   "https://$LAN_IP:8765/mcp")"
 [[ "$unauthorized" == 401 ]]
-disallowed="$(curl --interface "$BAD_SOURCE" --silent --output /dev/null \
+disallowed="$(curl --cacert "$WORK/pki/test-ca.crt" --interface "$BAD_SOURCE" --silent --output /dev/null \
   --write-out '%{http_code}' --request POST --header 'Content-Type: application/json' \
   --header 'Accept: application/json, text/event-stream' --data '{}' \
   "https://$LAN_IP:8765/mcp")"
@@ -366,13 +351,6 @@ if grep -Eq '^(0\.0\.0\.0|\*|\[::\]):8765$' <<< "$listeners"; then
   echo "The MCP port must not bind to a wildcard address." >&2
   exit 1
 fi
-create_server_certificate "$STATE/lan-server-renewed.key" \
-  /usr/local/share/miautrix-itflow-mcp-test/server-renewed.crt "$LAN_IP"
-python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
-  --allowed-sources "$ALLOWED_SOURCES" \
-  --cert /usr/local/share/miautrix-itflow-mcp-test/server-renewed.crt \
-  --key "$STATE/lan-server-renewed.key"
-curl --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
 create_server_certificate "$STATE/lan-server-wrong.key" \
   /usr/local/share/miautrix-itflow-mcp-test/server-wrong.crt 10.99.0.1
 if python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
@@ -383,7 +361,7 @@ if python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
   exit 1
 fi
 grep -q "MCP_BIND=$LAN_IP" "$ETC/network.env"
-curl --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
+curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
 python3 -I "$DEPLOYER" set-network --loopback
 curl --fail --silent --show-error http://127.0.0.1:8765/healthz >/dev/null
 listeners="$(ss -lnt | awk '$4 ~ /:8765$/ { print $4 }')"
@@ -407,8 +385,39 @@ create_dns_certificate() {
   openssl x509 -in "$certificate" -noout -checkhost mcp-flow.miautrix.tech
 }
 
-create_dns_certificate public-server
-create_dns_certificate public-server-renewed
+create_intermediate() {
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+    -out "$WORK/pki/intermediate.key"
+  chmod 0600 "$WORK/pki/intermediate.key"
+  openssl req -new -key "$WORK/pki/intermediate.key" \
+    -subj '/CN=Miautrix disposable intermediate' -out "$WORK/pki/intermediate.csr"
+  printf '%s\n' 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    'keyUsage=critical,keyCertSign,cRLSign' > "$WORK/pki/intermediate.ext"
+  openssl x509 -req -in "$WORK/pki/intermediate.csr" \
+    -CA "$WORK/pki/test-ca.crt" -CAkey "$WORK/pki/test-ca.key" \
+    -CAcreateserial -days 3 -sha256 -extfile "$WORK/pki/intermediate.ext" \
+    -out "$WORK/pki/intermediate.crt"
+}
+
+create_dns_certificate public-direct
+create_intermediate
+create_dns_certificate_chain() {
+  local key="$WORK/pki/$1.key"
+  local leaf="$WORK/pki/$1-leaf.crt"
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$key"
+  chmod 0600 "$key"
+  printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+    'keyUsage=critical,digitalSignature,keyEncipherment' \
+    'extendedKeyUsage=serverAuth' \
+    'subjectAltName=DNS:mcp-flow.miautrix.tech' > "$WORK/pki/$1.ext"
+  openssl req -new -key "$key" -subj '/CN=mcp-flow.miautrix.tech' \
+    -out "$WORK/pki/$1.csr"
+  openssl x509 -req -in "$WORK/pki/$1.csr" \
+    -CA "$WORK/pki/intermediate.crt" -CAkey "$WORK/pki/intermediate.key" \
+    -CAcreateserial -days 3 -sha256 -extfile "$WORK/pki/$1.ext" -out "$leaf"
+  cat "$leaf" "$WORK/pki/intermediate.crt" > "$WORK/pki/$1-chain.pem"
+}
+create_dns_certificate_chain public-chain
 if ss -lntH | awk '$4 ~ /:80$/ { found=1 } END { exit !found }'; then
   echo "The disposable HTTP fixture port 80 is already in use." >&2
   exit 1
@@ -453,133 +462,147 @@ done
 sed -i '/[[:space:]]mcp-flow\.miautrix\.tech\([[:space:]]\|$\)/d' /etc/hosts
 printf '%s mcp-flow.miautrix.tech # temporary MCP deployment test\n' "$LAN_IP" >> /etc/hosts
 
-install -d -m 0700 /root/.secrets
-printf '%s\n' 'dns_cloudflare_api_token = fake-test-token-not-a-real-secret' > "$CF_CREDENTIALS"
-chmod 0600 "$CF_CREDENTIALS"
-mkdir -m 0755 "$WORK/fake-bin"
-cat > "$WORK/fake-bin/certbot" <<EOF
-#!/bin/sh
-set -eu
-case "\${1:-}" in
-  plugins)
-    printf '%s\n' 'dns-cloudflare'
-    ;;
-  certonly)
-    install -d -o root -g root -m 0755 '$CERTBOT_LINEAGE'
-    install -o root -g root -m 0644 '$WORK/pki/public-server.crt' '$CERTBOT_LINEAGE/fullchain.pem'
-    install -o root -g root -m 0600 '$WORK/pki/public-server.key' '$CERTBOT_LINEAGE/privkey.pem'
-    ;;
-  renew)
-    install -o root -g root -m 0644 '$WORK/pki/public-server-renewed.crt' '$CERTBOT_LINEAGE/fullchain.pem'
-    install -o root -g root -m 0600 '$WORK/pki/public-server-renewed.key' '$CERTBOT_LINEAGE/privkey.pem'
-    RENEWED_LINEAGE='$CERTBOT_LINEAGE' '$RENEW_HOOK'
-    ;;
-  *)
-    exit 2
-    ;;
-esac
-EOF
-chmod 0755 "$WORK/fake-bin/certbot"
-export PATH="$WORK/fake-bin:$PATH"
+# First prove a conventional leaf + intermediate chain; the server file excludes its root.
+cat "$WORK/pki/public-chain-chain.pem" > "$WORK/pki/public-chain-fullchain.pem"
 python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
-  --allowed-sources "$ALLOWED_SOURCES"
-curl --fail --silent --show-error --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-chain-fullchain.pem" \
+  --key "$WORK/pki/public-chain.key"
+curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error \
+  --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
+  https://mcp-flow.miautrix.tech:8765/healthz >/dev/null
+if curl --silent --output /dev/null --max-time 5 \
+  --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
+  https://mcp-flow.miautrix.tech:8765/healthz; then
+  echo "A client without the private root unexpectedly trusted the server." >&2
+  exit 1
+fi
+# Then prove the actual Cloudflare shape: one leaf, directly signed by the root.
+python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
+  --key "$WORK/pki/public-direct.key"
+[[ "$(grep -c -- '-----BEGIN CERTIFICATE-----' "$ETC/mcp-fullchain.pem")" == 1 ]]
+curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error \
+  --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
   https://mcp-flow.miautrix.tech:8765/healthz >/dev/null
 [[ "$(stat -c '%a:%U' "$STATE/mcp-server-key.pem")" == "600:$SERVICE_USER" ]]
 [[ "$(stat -c '%a:%G' "$ETC/mcp-fullchain.pem")" == "640:$SERVICE_USER" ]]
-[[ "$(stat -c '%a:%U' "$CF_CREDENTIALS")" == "600:root" ]]
 grep -q '^MCP_ALLOWED_HOSTS=mcp-flow.miautrix.tech$' "$ETC/network.env"
 runuser -u "$SERVICE_USER" -- test ! -r "$WORK/pki/test-ca.key"
-runuser -u "$SERVICE_USER" -- test ! -r "$CF_CREDENTIALS"
+
+create_dns_variant() {
+  local name="$1" host="$2" validity="$3"
+  local key="$WORK/pki/$name.key"
+  local csr="$WORK/pki/$name.csr"
+  local cert="$WORK/pki/$name.crt"
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$key"
+  chmod 0600 "$key"
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s\n' "$host" > "$WORK/pki/$name.ext"
+  openssl req -new -key "$key" -subj "/CN=$host" -out "$csr"
+  local validity_args=(-days "$validity")
+  if ((validity < 0)); then
+    validity_args=(-not_before "$(date -u -d '3 days ago' +%Y%m%d%H%M%SZ)"
+      -not_after "$(date -u -d "$((-validity)) day ago" +%Y%m%d%H%M%SZ)")
+  fi
+  openssl x509 -req -in "$csr" -CA "$WORK/pki/test-ca.crt" \
+    -CAkey "$WORK/pki/test-ca.key" -CAcreateserial "${validity_args[@]}" \
+    -sha256 -extfile "$WORK/pki/$name.ext" -out "$cert"
+}
+create_dns_variant wrong-host other.invalid 3
+if python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/wrong-host.crt" \
+  --key "$WORK/pki/wrong-host.key"; then
+  echo "A certificate for the wrong hostname was accepted." >&2
+  exit 1
+fi
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+if python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
+  --key "$WORK/pki/wrong-host.key"; then
+  echo "A mismatched certificate and private key were accepted." >&2
+  exit 1
+fi
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+create_dns_variant expired mcp-flow.miautrix.tech -1
+if python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/expired.crt" \
+  --key "$WORK/pki/expired.key"; then
+  echo "An expired certificate was accepted." >&2
+  exit 1
+fi
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+create_dns_variant nearly-expired mcp-flow.miautrix.tech 1
+python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/nearly-expired.crt" \
+  --key "$WORK/pki/nearly-expired.key"
+python3 -I "$DEPLOYER" status | grep -q 'certificate warning=less than 30 days remain'
+python3 -I "$DEPLOYER" check > "$WORK/near-expiry-check.log" 2>&1
+grep -q 'Aviso: el certificado TLS vence' "$WORK/near-expiry-check.log"
+install -m 0644 "$WORK/pki/expired.crt" "$ETC/mcp-fullchain.pem"
+python3 -I "$DEPLOYER" status | grep -q 'certificate not-after='
+if python3 -I "$DEPLOYER" check > "$WORK/expired-check.log" 2>&1; then
+  echo "check accepted an expired certificate." >&2
+  exit 1
+fi
+grep -q 'El certificado TLS expiró' "$WORK/expired-check.log"
+install -o root -g "$SERVICE_USER" -m 0640 "$WORK/pki/public-direct.crt" "$ETC/mcp-fullchain.pem"
+python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
+  --key "$WORK/pki/public-direct.key"
+python3 -I "$DEPLOYER" check
+echo "PASS hostname, key-match, expiration validation and status/check warnings"
+create_dns_variant interrupted mcp-flow.miautrix.tech 3
+mkdir -m 0755 "$WORK/kill-systemctl"
+cat > "$WORK/kill-systemctl/systemctl" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = restart ]; then
+  kill -KILL "$PPID"
+  exec /usr/bin/systemctl "$@"
+fi
+exec /usr/bin/systemctl "$@"
+SH
+chmod 0755 "$WORK/kill-systemctl/systemctl"
+if PATH="$WORK/kill-systemctl:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/interrupted.crt" \
+  --key "$WORK/pki/interrupted.key"; then
+  echo "The injected TLS interruption unexpectedly returned normally." >&2
+  exit 1
+fi
+[[ -f /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/interrupted.crt" \
+  --key "$WORK/pki/interrupted.key"
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error \
+  --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
+  https://mcp-flow.miautrix.tech:8765/healthz >/dev/null
+echo "PASS interrupted public TLS configuration replayed from its durable record"
+
 listeners="$(ss -lnt | awk '$4 ~ /:8765$/ { print $4 }')"
-if grep -Eq '^(0\.0\.0\.0|\*|\[::\]):8765$' <<< "$listeners"; then
+if grep -Eq '^(0\\.0\\.0\\.0|\\*|\\[::\\]):8765$' <<< "$listeners"; then
   echo "The D-21 listener must not bind to a wildcard address." >&2
   exit 1
 fi
-curl --silent --output /dev/null --write-out '%{http_code}' --resolve \
-  "mcp-flow.miautrix.tech:8765:$LAN_IP" --request POST \
+curl --cacert "$WORK/pki/test-ca.crt" --silent --output /dev/null --write-out '%{http_code}' \
+  --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" --request POST \
   --header 'Content-Type: application/json' --header 'Accept: application/json, text/event-stream' \
   --data '{}' https://mcp-flow.miautrix.tech:8765/mcp | grep -q '^401$'
 if [[ -n "$BAD_SOURCE" ]]; then
-  disallowed="$(curl --interface "$BAD_SOURCE" --silent --output /dev/null \
-    --write-out '%{http_code}' --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
-    --request POST --header 'Content-Type: application/json' \
+  disallowed="$(curl --cacert "$WORK/pki/test-ca.crt" --interface "$BAD_SOURCE" \
+    --silent --output /dev/null --write-out '%{http_code}' \
+    --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" --request POST \
+    --header 'Content-Type: application/json' \
     --header 'Accept: application/json, text/event-stream' --data '{}' \
     --header 'Authorization: Bearer test-only-token' \
     https://mcp-flow.miautrix.tech:8765/mcp)"
   [[ "$disallowed" == 403 ]]
 fi
-
-systemctl stop miautrix-itflow-mcp.service
-runuser -u "$SERVICE_USER" -- chmod 000 "$STATE/mcp-server-key.pem"
-if python3 -I "$DEPLOYER" start; then
-  echo "The service started with an unreadable TLS key." >&2
-  exit 1
-fi
-if systemctl is-active --quiet miautrix-itflow-mcp.service; then
-  echo "The listener started despite an unreadable TLS key." >&2
-  exit 1
-fi
-python3 -I "$DEPLOYER" status | grep -q 'interrupted=no'
-runuser -u "$SERVICE_USER" -- chmod 0600 "$STATE/mcp-server-key.pem"
-python3 -I "$DEPLOYER" start
 systemctl is-active --quiet miautrix-itflow-mcp.service
-
-cat > "$WORK/inflight-client.py" <<'PY'
-import asyncio
-import ssl
-import httpx2
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
-
-
-async def main():
-    client = httpx2.AsyncClient(
-        headers={"Authorization": "Bearer test-only-token"},
-        verify=ssl.create_default_context(cafile="/etc/ssl/certs/ca-certificates.crt"),
-    )
-    async with streamable_http_client(
-        "https://mcp-flow.miautrix.tech:8765/mcp", http_client=client
-    ) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            result = await session.call_tool("itflow_health", {})
-            if result.is_error:
-                raise RuntimeError("itflow_health request failed")
-            print("INFLIGHT_DONE", flush=True)
-
-
-asyncio.run(main())
-PY
-"$BASE/current/venv/bin/python" -I "$WORK/inflight-client.py" \
-  > "$WORK/inflight.log" 2>&1 &
-CLIENT_PID=$!
-for _ in {1..100}; do
-  [[ -e "$WORK/itflow-request-started" ]] && break
-  if ! kill -0 "$CLIENT_PID" 2>/dev/null; then
-    cat "$WORK/inflight.log" >&2
-    echo "The in-flight MCP read ended before reaching the ITFlow fixture." >&2
-    exit 1
-  fi
-  sleep 0.1
-done
-[[ -e "$WORK/itflow-request-started" ]]
-certbot renew
-if ! wait "$CLIENT_PID"; then
-  cat "$WORK/inflight.log" >&2
-  echo "The in-flight MCP read did not finish across certificate renewal." >&2
-  exit 1
-fi
-grep -q '^INFLIGHT_DONE$' "$WORK/inflight.log"
-systemctl is-active --quiet miautrix-itflow-mcp.service
-curl --fail --silent --show-error --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
-  https://mcp-flow.miautrix.tech:8765/healthz >/dev/null
 python3 -I "$DEPLOYER" status | grep -q 'service=active'
-echo "PASS DNS-01 certificate install and renewal preserved an in-flight read across restart"
+echo "PASS Origin TLS install: intermediate chain and single direct-root leaf; trusted client succeeds, untrusted client fails"
+
 python3 -I "$DEPLOYER" set-network --loopback
 curl --fail --silent --show-error http://127.0.0.1:8765/healthz >/dev/null
-rm -f -- /usr/local/share/ca-certificates/mcp-deploy-live-test.crt
-update-ca-certificates --fresh >/dev/null
 echo "PASS LAN TLS, allowed source, missing token, rejected source, DNS/SNI health and loopback restore"
 
 {

@@ -211,8 +211,17 @@ def test_cli_subcommands_and_arguments_parse() -> None:
         ["check"],
         ["preflight"],
         ["uninstall", "--yes"],
-        ["configure-public-tls", "--bind", "10.11.1.30", "--allowed-sources", "10.11.1.0/24"],
-        ["renew"],
+        [
+            "configure-public-tls",
+            "--bind",
+            "10.11.1.30",
+            "--allowed-sources",
+            "10.11.1.0/24",
+            "--cert",
+            "origin.pem",
+            "--key",
+            "origin-key.pem",
+        ],
     ):
         assert cli.parse_args(argv).command
     with pytest.raises(SystemExit):
@@ -280,10 +289,11 @@ def test_health_uses_public_host_for_tls_sni(
     monkeypatch.setattr(system, "run", fake_run)
     system.health(network)
 
-    assert len(calls) == 1
-    assert "--resolve" in calls[0]
-    assert "mcp-flow.miautrix.tech:8765:10.11.1.30" in calls[0]
-    assert calls[0][-1] == "https://mcp-flow.miautrix.tech:8765/healthz"
+    curl = [c for c in calls if c and c[0] == "curl"]
+    assert len(curl) == 1
+    assert "--resolve" in curl[0]
+    assert "mcp-flow.miautrix.tech:8765:10.11.1.30" in curl[0]
+    assert curl[0][-1] == "https://mcp-flow.miautrix.tech:8765/healthz"
 
 
 def test_service_check_uses_the_unit_environment(tmp_path: Path) -> None:

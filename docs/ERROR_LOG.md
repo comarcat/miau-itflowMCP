@@ -61,3 +61,5 @@ Todos se detectaron en revisión antes de integrar en `main`: las excepciones so
 - **Verificación:** prueba que demuestra la solución
 - **Prevención:** test o regla añadida
 ```
+
+| ERR-032 | 2026-12-11 | 1.3c | Baja | En un puerto distinto de 8765, MCP initialize devuelve HTTP 421 porque MCP_ALLOWED_HOSTS no incorpora automáticamente ese puerto | Aceptado y acotado: el despliegue documentado usa 8765 |

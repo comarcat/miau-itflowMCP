@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import hashlib
 import importlib
 import ipaddress
@@ -28,12 +29,9 @@ STATE = Path("/var/lib/miautrix-itflow-mcp")
 DEPLOY = Path("/var/lib/miautrix-itflow-mcp-deploy")
 UNIT = Path("/etc/systemd/system/miautrix-itflow-mcp.service")
 ISOLATION = Path("/usr/local/lib/miautrix-itflow-mcp/check-isolation.py")
-RENEW_HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/miautrix-itflow-mcp.sh")
 TLS_CHAIN = ETC / "mcp-fullchain.pem"
 TLS_KEY = STATE / "mcp-server-key.pem"
 PUBLIC_HOST = "mcp-flow.miautrix.tech"
-CERTBOT_LINEAGE = Path("/etc/letsencrypt/live/mcp-flow.miautrix.tech")
-CF_CREDENTIALS = Path("/root/.secrets/cloudflare.ini")
 SERVICE = "miautrix-itflow-mcp.service"
 USER = "miautrix-itflow-mcp"
 
@@ -50,7 +48,6 @@ class Paths:
     deploy: Path = DEPLOY
     unit: Path = UNIT
     isolation: Path = ISOLATION
-    renew_hook: Path = RENEW_HOOK
     tls_chain: Path = TLS_CHAIN
     tls_key: Path = TLS_KEY
 
@@ -150,8 +147,40 @@ class System:
     def marker(self) -> Path:
         return self.p.deploy / "interrupted.json"
 
-    def mark(self, operation: str) -> None:
-        self.write(self.marker(), f"{operation} {self.now()}\n".encode(), 0o600)
+    def mark(
+        self,
+        operation: str,
+        *,
+        desired: str | None = None,
+        previous: str | None = None,
+        was_active: bool = False,
+        phase: str = "prepared",
+        backup: dict[str, object] | None = None,
+    ) -> None:
+        record = {
+            "operation": operation,
+            "desired": desired,
+            "previous": previous,
+            "was_active": was_active,
+            "phase": phase,
+            "backup": backup,
+            "updated_at": self.now(),
+        }
+        self.write(self.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
+
+    def operation_record(self) -> dict[str, object] | None:
+        raw = self.read(self.marker())
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise DeployError(
+                "El registro de interrupción está dañado; no lo borre. Revise una snapshot."
+            ) from exc
+        if not isinstance(value, dict) or not isinstance(value.get("operation"), str):
+            raise DeployError("El registro de interrupción no es válido; no lo borre.")
+        return value
 
     def clear_marker(self) -> None:
         self.remove(self.marker())
@@ -233,6 +262,29 @@ class System:
         )
         args = ["curl", "--fail", "--silent", "--max-time", "2"]
         args.append("--show-error")
+        if tls:
+            certificate = env.get("MCP_TLS_CERT_FILE")
+            if not certificate:
+                raise DeployError("Falta el certificado configurado para comprobar HTTPS.")
+            try:
+                ipaddress.ip_address(host)
+                check = ["openssl", "x509", "-in", certificate, "-noout", "-checkip", host]
+            except ValueError:
+                check = ["openssl", "x509", "-in", certificate, "-noout", "-checkhost", host]
+            if self.run(check, check=False).returncode:
+                raise DeployError("El certificado TLS instalado no cubre el host de health.")
+            public_key = self.run(
+                ["openssl", "x509", "-in", certificate, "-pubkey", "-noout"]
+            ).stdout
+            der_key = self.run(
+                ["openssl", "pkey", "-pubin", "-outform", "DER"],
+                input_data=public_key,
+            ).stdout
+            digest = self.run(["openssl", "dgst", "-sha256", "-binary"], input_data=der_key).stdout
+            encoded = self.run(["base64", "-w", "0"], input_data=digest).stdout.decode()
+            # The health probe pins the exact local server key because a
+            # Cloudflare Origin CA root is intentionally absent from system trust.
+            args.extend(["--insecure", "--pinnedpubkey", f"sha256//{encoded}"])
         if host != bind:
             resolve_address = f"[{bind}]" if ":" in bind else bind
             args.extend(["--resolve", f"{host}:{port}:{resolve_address}"])
@@ -323,16 +375,39 @@ def release_name(bundle: Path, digest: str) -> str:
 def activate(system: System, release: Path) -> None:
     if not release.is_dir() or release.parent != system.p.base / "releases":
         raise DeployError("La versión no existe dentro del directorio releases.")
+    record = system.operation_record()
+    if record is not None:
+        record.update({"phase": "stopping", "updated_at": system.now()})
+        system.write(system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
     reset_failed_if_needed(system)
     system.stop_and_drain(database_path(system))
     system.replace_link(system.p.base / "current", release)
+    if record is not None:
+        record.update({"phase": "link-switched", "updated_at": system.now()})
+        system.write(system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
     system.write(system.p.isolation, system.read(release / "check-isolation.py"), 0o755)
     system.write(system.p.unit, release_unit(system, release))
+    if record is not None:
+        record.update({"phase": "unit-written", "updated_at": system.now()})
+        system.write(system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
     system.run(["systemd-analyze", "verify", str(system.p.unit)])
     system.run(["systemctl", "daemon-reload"])
+    if record is not None:
+        record.update({"phase": "reloaded", "updated_at": system.now()})
+        system.write(system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
     try:
         system.run(["systemctl", "start", SERVICE])
+        if record is not None:
+            record.update({"phase": "started", "updated_at": system.now()})
+            system.write(
+                system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600
+            )
         system.health(system.p.etc / "network.env")
+        if record is not None:
+            record.update({"phase": "healthy", "updated_at": system.now()})
+            system.write(
+                system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600
+            )
     except BaseException as exc:
         try:
             system.stop_and_drain(database_path(system))
@@ -634,6 +709,7 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
     validate_bind_address(system, address)
     if not system.user_exists():
         raise DeployError("Primero ejecute install con el bundle verificado.")
+    validate_public_certificate(system, args.cert, args.key)
 
     network_file = system.p.etc / "network.env"
     requested = {
@@ -646,25 +722,41 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
         "MCP_TLS_CERT_FILE": str(system.p.tls_chain),
         "MCP_TLS_KEY_FILE": str(system.p.tls_key),
     }
+    cert_data = system.read(args.cert)
+    key_data = system.read(args.key)
     if (
         parse_env(system.read(network_file)) == requested
-        and system.read(system.p.renew_hook) == renewal_hook_contents()
-        and system.p.tls_chain.is_file()
-        and system.p.tls_key.is_file()
+        and system.read(system.p.tls_chain) == cert_data
+        and system.read(system.p.tls_key) == key_data
     ):
         service_check(system)
-        sys.stdout.write("D-21 ya está configurado; no se cambió nada.\n")
-        return
+        # Files that already match are not proof that the running service
+        # picked them up: an interrupted run may have been killed before the
+        # restart. Only report "nothing to do" when the live listener is healthy.
+        converged = True
+        if system.active():
+            try:
+                system.health(network_file)
+            except DeployError:
+                converged = False
+        if converged:
+            sys.stdout.write("TLS público ya está configurado; no se cambió nada.\n")
+            return
 
-    cert_source, key_data = issue_public_certificate(system)
-    cert_data = system.read(cert_source)
     path = system.p.etc / "network.env"
     old_network = system.read(path)
     old_chain = system.read(system.p.tls_chain)
     old_key = system.read(system.p.tls_key)
-    old_hook = system.read(system.p.renew_hook)
     was_active = system.active()
     content = "".join(f"{name}={value}\n" for name, value in requested.items()).encode()
+    system.mark(
+        "configure-public-tls",
+        desired="public-tls",
+        previous="loopback"
+        if not parse_env(old_network).get("MCP_TLS_CERT_FILE")
+        else "public-tls",
+        was_active=was_active,
+    )
     try:
         system.owner(system.p.etc, "root", USER)
         system.mode(system.p.etc, 0o750)
@@ -672,12 +764,12 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
         system.owner(system.p.tls_chain, "root", USER)
         copy_private_key(system, key_data)
         system.write(path, content, 0o600)
-        system.write(system.p.renew_hook, renewal_hook_contents(), 0o755)
         service_check(system)
         if was_active:
             reset_failed_if_needed(system)
             system.run(["systemctl", "restart", SERVICE])
             system.health(path)
+        system.clear_marker()
     except BaseException as original_error:
         recovery_errors: list[str] = []
         try:
@@ -694,10 +786,6 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
                 system.write(path, old_network, 0o600)
             else:
                 system.remove(path)
-            if old_hook:
-                system.write(system.p.renew_hook, old_hook, 0o755)
-            else:
-                system.remove(system.p.renew_hook)
         except BaseException as restore_error:
             recovery_errors.append(f"No se restauraron los archivos de TLS: {restore_error}")
         if was_active:
@@ -713,54 +801,6 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
                 f"{'; '.join(recovery_errors)}. Revise `status` y el journal del servicio."
             ) from original_error
         system.clear_marker()
-        raise
-
-
-def renew_public_tls(system: System) -> None:
-    require_root(system)
-    cert = CERTBOT_LINEAGE / "fullchain.pem"
-    key = CERTBOT_LINEAGE / "privkey.pem"
-    cert_data = system.read(cert)
-    key_data = system.read(key)
-    if not cert_data or not key_data:
-        raise DeployError("El certificado renovado o su clave no están disponibles.")
-    validate_public_tls_material(system, cert, key_data)
-    old_chain = system.read(system.p.tls_chain)
-    old_key = system.read(system.p.tls_key)
-    was_active = system.active()
-    path = system.p.etc / "network.env"
-    try:
-        system.write(system.p.tls_chain, cert_data, 0o640)
-        system.owner(system.p.tls_chain, "root", USER)
-        copy_private_key(system, key_data)
-        if was_active:
-            reset_failed_if_needed(system)
-            system.run(["systemctl", "restart", SERVICE])
-            system.health(path)
-    except BaseException as original_error:
-        errors: list[str] = []
-        try:
-            if old_chain:
-                system.write(system.p.tls_chain, old_chain, 0o640)
-                system.owner(system.p.tls_chain, "root", USER)
-            else:
-                system.remove(system.p.tls_chain)
-            if old_key:
-                copy_private_key(system, old_key)
-            else:
-                remove_private_key(system)
-            if was_active:
-                reset_failed_if_needed(system)
-                system.run(["systemctl", "restart", SERVICE])
-                system.health(path)
-        except BaseException as restore_error:
-            errors.append(str(restore_error))
-        if errors:
-            raise DeployError(
-                f"Falló aplicar el certificado renovado ({original_error}); también falló "
-                f"restaurar el certificado anterior ({'; '.join(errors)}). Revise status y "
-                "journalctl -u miautrix-itflow-mcp.service."
-            ) from original_error
         raise
 
 
@@ -815,17 +855,68 @@ def validate_tls_material(system: System, address: str, cert: str, key: str) -> 
         raise DeployError("El certificado TLS no corresponde a la clave privada indicada.")
 
 
-def validate_public_tls_material(system: System, cert: Path, key_data: bytes) -> None:
+def certificate_expiry(system: System, cert: Path) -> tuple[datetime.datetime, int]:
+    result = system.run(["openssl", "x509", "-in", str(cert), "-noout", "-enddate"])
+    value = result.stdout.decode(errors="strict").strip().removeprefix("notAfter=")
+    expiry = datetime.datetime.strptime(value, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.UTC)
+    remaining = int((expiry - datetime.datetime.now(datetime.UTC)).total_seconds() // 86400)
+    return expiry, remaining
+
+
+def validate_public_certificate(system: System, cert: Path, key: Path) -> None:
     check_host = system.run(
         ["openssl", "x509", "-in", str(cert), "-noout", "-checkhost", PUBLIC_HOST],
         check=False,
     )
     if check_host.returncode:
-        raise DeployError("El certificado renovado no cubre mcp-flow.miautrix.tech.")
+        raise DeployError("El certificado no cubre mcp-flow.miautrix.tech.")
+    info = system.run(
+        [
+            "python3",
+            "-I",
+            "-c",
+            "import os,stat,sys; s=os.lstat(sys.argv[1]); "
+            "print('regular' if stat.S_ISREG(s.st_mode) else 'other')",
+            str(key),
+        ],
+        check=False,
+    )
+    if info.returncode or info.stdout.strip() != b"regular":
+        raise DeployError(
+            "La clave indicada no es un archivo regular. Tras instalarla, elimine su copia "
+            f"manual; la copia protegida queda en {TLS_KEY}."
+        )
+    cert_dates = system.run(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-startdate", "-enddate"]
+    )
+    dates = dict(
+        line.split("=", maxsplit=1)
+        for line in cert_dates.stdout.decode(errors="strict").splitlines()
+        if "=" in line
+    )
+    try:
+        not_before = datetime.datetime.strptime(dates["notBefore"], "%b %d %H:%M:%S %Y %Z").replace(
+            tzinfo=datetime.UTC
+        )
+        not_after = datetime.datetime.strptime(dates["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(
+            tzinfo=datetime.UTC
+        )
+    except (KeyError, ValueError) as exc:
+        raise DeployError("No se pudieron leer las fechas del certificado.") from exc
+    now = datetime.datetime.now(datetime.UTC)
+    if now < not_before:
+        raise DeployError(f"El certificado aún no es válido; comienza {not_before.isoformat()}.")
+    if now >= not_after:
+        raise DeployError(f"El certificado expiró {not_after.isoformat()}.")
     cert_public = system.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"])
-    key_public = system.run(["openssl", "pkey", "-pubout"], input_data=key_data)
+    key_public = system.run(["openssl", "pkey", "-in", str(key), "-pubout"], check=False)
+    if key_public.returncode:
+        raise DeployError(
+            "No se pudo leer la clave privada. Elimine su copia manual después de instalar; "
+            f"la copia protegida queda en {TLS_KEY}."
+        )
     if cert_public.stdout != key_public.stdout:
-        raise DeployError("El certificado renovado no corresponde a su clave privada.")
+        raise DeployError("El certificado no corresponde a la clave privada indicada.")
 
 
 def copy_private_key(system: System, key_data: bytes) -> None:
@@ -852,75 +943,7 @@ def remove_private_key(system: System) -> None:
     script = "import os,sys\ntry: os.unlink(sys.argv[1])\nexcept FileNotFoundError: pass\n"
     system.run(
         ["runuser", "-u", USER, "--", "python3", "-I", "-c", script, str(system.p.tls_key)],
-        check=False,
     )
-
-
-def renewal_hook_contents() -> bytes:
-    return (
-        "#!/bin/sh\n"
-        "set -eu\n"
-        f'[ "${{RENEWED_LINEAGE:-}}" = "{CERTBOT_LINEAGE}" ] || exit 0\n'
-        # Give the bounded HTTP operation window time to finish before the
-        # service replaces its in-memory TLS context.
-        "sleep 10\n"
-        f"exec /usr/bin/python3 -I {BASE}/current/mcp_deploy.py renew\n"
-    ).encode()
-
-
-def certbot_credentials_valid(system: System) -> bool:
-    result = system.run(
-        [
-            "python3",
-            "-I",
-            "-c",
-            "import os,stat,sys; s=os.lstat(sys.argv[1]); "
-            "print('ok' if stat.S_ISREG(s.st_mode) and stat.S_IMODE(s.st_mode)==0o600 "
-            "and s.st_uid==0 else 'invalid')",
-            str(CF_CREDENTIALS),
-        ],
-        check=False,
-    )
-    return result.returncode == 0 and result.stdout.strip() == b"ok"
-
-
-def issue_public_certificate(system: System) -> tuple[Path, bytes]:
-    if not certbot_credentials_valid(system):
-        raise DeployError(
-            "Falta /root/.secrets/cloudflare.ini o no es un archivo regular root:root 0600. "
-            "El deployer solo comprueba metadatos y nunca lee su contenido."
-        )
-    plugin = system.run(["certbot", "plugins", "--text"], check=False)
-    if plugin.returncode or b"dns-cloudflare" not in plugin.stdout:
-        raise DeployError(
-            "Certbot con el plugin DNS de Cloudflare no está disponible; ejecute "
-            "`sudo apt install python3-certbot-dns-cloudflare` y vuelva a intentar."
-        )
-    result = system.run(
-        [
-            "certbot",
-            "certonly",
-            "--dns-cloudflare",
-            "--dns-cloudflare-credentials",
-            str(CF_CREDENTIALS),
-            "-d",
-            PUBLIC_HOST,
-        ],
-        check=False,
-        timeout=300,
-    )
-    if result.returncode:
-        raise DeployError(
-            "Certbot no pudo emitir el certificado DNS-01; revise el journal de certbot."
-        )
-    cert = CERTBOT_LINEAGE / "fullchain.pem"
-    key = CERTBOT_LINEAGE / "privkey.pem"
-    cert_data = system.read(cert)
-    key_data = system.read(key)
-    if not cert_data or not key_data:
-        raise DeployError("Certbot terminó sin dejar fullchain.pem y privkey.pem legibles.")
-    validate_public_tls_material(system, cert, key_data)
-    return cert, key_data
 
 
 def validate_bind_address(
@@ -960,7 +983,17 @@ def database_path(system: System) -> str:
 
 def service_check(system: System) -> None:
     values = parse_env(system.read(system.p.etc / "server.env"))
-    values.update(parse_env(system.read(system.p.etc / "network.env")))
+    network = parse_env(system.read(system.p.etc / "network.env"))
+    values.update(network)
+    if network.get("MCP_TLS_CERT_FILE"):
+        cert = Path(network["MCP_TLS_CERT_FILE"])
+        expiry, days = certificate_expiry(system, cert)
+        if days < 0:
+            raise DeployError(f"El certificado TLS expiró {expiry.isoformat()}.")
+        if days < 30:
+            sys.stdout.write(
+                f"Aviso: el certificado TLS vence {expiry.isoformat()} ({days} días).\n"
+            )
     values["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     system.run(
         [
@@ -1052,12 +1085,23 @@ def upgrade(system: System, bundle: Path) -> None:
         "phase": "prepared",
     }
     try:
-        system.write(system.p.deploy / "rollback.json", json.dumps(metadata).encode(), 0o600)
+        system.mark(
+            "upgrade",
+            desired=new.name,
+            previous=current.name,
+            was_active=was_active,
+            phase="database-backed-up",
+            backup=database,
+        )
         activate(system, new)
-        metadata["phase"] = "activated"
-        system.write(system.p.deploy / "rollback.json", json.dumps(metadata).encode(), 0o600)
         if not was_active:
             system.stop_and_drain(database_path(system))
+        metadata["phase"] = "activated"
+        system.write(
+            system.p.deploy / "rollback.json",
+            json.dumps(metadata, sort_keys=True).encode() + b"\n",
+            0o600,
+        )
     except BaseException as exc:
         errors: list[str] = []
         try:
@@ -1083,7 +1127,9 @@ def upgrade(system: System, bundle: Path) -> None:
         raise
 
 
-def rollback_plan(system: System, yes: bool) -> tuple[Path, dict[str, object], bool]:
+def rollback_plan(
+    system: System, yes: bool, preview: bool = False
+) -> tuple[Path, dict[str, object], bool]:
     current = (system.p.base / "current").resolve()
     saved = system.read(system.p.deploy / "rollback.json")
     if not saved:
@@ -1099,7 +1145,7 @@ def rollback_plan(system: System, yes: bool) -> tuple[Path, dict[str, object], b
     restore = current_schema != metadata.get("schema")
     if restore:
         sys.stdout.write("Se perderán las operaciones desde el backup y sus claves de duplicado.\n")
-        if not yes:
+        if not yes and not preview:
             raise DeployError("Confirme con --yes tras revisar las operaciones que se perderán.")
         name, digest = metadata.get("backup"), metadata.get("sha256")
         if not isinstance(name, str) or not isinstance(digest, str):
@@ -1107,13 +1153,24 @@ def rollback_plan(system: System, yes: bool) -> tuple[Path, dict[str, object], b
     return previous, metadata, restore
 
 
-def rollback(system: System, yes: bool) -> None:
+def rollback(system: System, yes: bool, preview: bool = False) -> None:
     require_root(system)
-    previous, metadata, restore = rollback_plan(system, yes)
+    previous, metadata, restore = rollback_plan(system, yes, preview)
+    if preview:
+        sys.stdout.write(
+            f"Rollback preparado: {previous.name}; restaurar base={'sí' if restore else 'no'}. "
+            "No se cambió nada.\n"
+        )
+        return
     current = (system.p.base / "current").resolve()
     was_active = system.active()
     current_backup: dict[str, object] | None = None
-    system.mark("rollback")
+    system.mark(
+        "rollback",
+        desired=previous.name,
+        previous=current.name,
+        was_active=was_active,
+    )
     try:
         system.stop_and_drain(database_path(system))
         if restore:
@@ -1121,6 +1178,14 @@ def rollback(system: System, yes: bool) -> None:
             if not isinstance(name, str) or not isinstance(digest, str):
                 raise DeployError("No existe un backup válido para este rollback.")
             current_backup = backup(system, current)
+            system.mark(
+                "rollback",
+                desired=previous.name,
+                previous=current.name,
+                was_active=was_active,
+                phase="database-backed-up",
+                backup=current_backup,
+            )
             restore_database(system, current, name, digest)
         activate(system, previous)
         if not was_active:
@@ -1203,11 +1268,73 @@ def status(system: System) -> None:
     sys.stdout.write(f"service={'active' if active else 'stopped'}\n")
     sys.stdout.write(f"unit={unit}\nhealth={health}\nisolation={isolation}\n")
     sys.stdout.write(f"last backup={last_backup}\n")
+    network = parse_env(system.read(system.p.etc / "network.env"))
+    if network.get("MCP_TLS_CERT_FILE"):
+        try:
+            expiry, days = certificate_expiry(system, Path(network["MCP_TLS_CERT_FILE"]))
+            sys.stdout.write(f"certificate not-after={expiry.isoformat()} days-remaining={days}\n")
+            if days < 30:
+                sys.stdout.write("certificate warning=less than 30 days remain\n")
+        except DeployError as exc:
+            sys.stdout.write(f"certificate=unavailable ({exc})\n")
     sys.stdout.write(
         f"release={current.resolve() if current.exists() else 'none'}\nprocess={running}\n"
     )
     marker = system.read(system.marker())
     sys.stdout.write(f"interrupted={marker.decode().strip() if marker else 'no'}\n")
+
+
+def recover_interrupted(system: System, command: str) -> None:
+    record = system.operation_record()
+    if record is None:
+        return
+    if record.get("operation") != command:
+        raise DeployError(
+            "Hay una operación interrumpida. Repita el mismo comando para recuperarla, "
+            "o revise status antes de decidir."
+        )
+    operation = record.get("operation")
+    previous_name = record.get("previous")
+    was_active = record.get("was_active") is True
+    backup_value = record.get("backup")
+    if operation == "install" and not isinstance(previous_name, str):
+        if system.active():
+            system.run(["systemctl", "stop", SERVICE])
+        system.remove(system.p.base / "current")
+        had_unit = system.p.unit.exists()
+        system.remove(system.p.unit)
+        system.remove(system.p.isolation)
+        if had_unit:
+            system.run(["systemctl", "daemon-reload"])
+        releases = system.p.base / "releases"
+        if releases.is_dir():
+            for stale in releases.glob(".building-*"):
+                system.remove(stale)
+        system.clear_marker()
+        return
+    if operation == "configure-public-tls":
+        # The command validates its source files before writing this marker and
+        # publishes the network configuration only after both TLS files exist.
+        # Repeating it safely completes a partially published TLS pair.
+        system.clear_marker()
+        return
+    if not isinstance(previous_name, str) or not re.fullmatch(
+        r"release-[0-9a-f]{16}", previous_name
+    ):
+        raise DeployError("El registro no identifica una versión previa segura.")
+    previous = system.p.base / "releases" / previous_name
+    if not previous.is_dir() or previous.parent != system.p.base / "releases":
+        raise DeployError("La versión previa del registro no existe; conserve la snapshot.")
+    system.stop_and_drain(database_path(system))
+    if isinstance(backup_value, dict):
+        backup_name = backup_value.get("name")
+        backup_hash = backup_value.get("sha256")
+        if isinstance(backup_name, str) and isinstance(backup_hash, str):
+            restore_database(system, previous, backup_name, backup_hash)
+    activate(system, previous)
+    if not was_active:
+        system.stop_and_drain(database_path(system))
+    system.clear_marker()
 
 
 def start_service(system: System) -> None:
@@ -1237,10 +1364,14 @@ def start_service(system: System) -> None:
 def uninstall(system: System, yes: bool) -> None:
     if not yes:
         raise DeployError("Repita con --yes tras revisar el runbook.")
-    system.run(["systemctl", "disable", "--now", SERVICE], check=False)
-    system.remove(system.p.renew_hook)
-    system.remove(system.p.tls_chain)
+    system.run(["systemctl", "disable", "--now", SERVICE])
     remove_private_key(system)
+    system.write(
+        system.p.etc / "network.env",
+        b"MCP_BIND=127.0.0.1\nMCP_PORT=8765\n",
+        0o600,
+    )
+    system.remove(system.p.tls_chain)
     system.remove(system.p.unit)
     system.run(["systemctl", "daemon-reload"])
     system.remove(system.p.base)
@@ -1259,10 +1390,8 @@ def dispatch(system: System, args: argparse.Namespace) -> None:
         set_network(system, args)
     elif args.command == "configure-public-tls":
         configure_public_tls(system, args)
-    elif args.command == "renew":
-        renew_public_tls(system)
     elif args.command == "rollback":
-        rollback(system, args.yes)
+        rollback(system, args.yes, args.preview)
     elif args.command == "status":
         status(system)
     elif args.command == "backup":
@@ -1286,7 +1415,6 @@ def parser() -> argparse.ArgumentParser:
         "status",
         "check",
         "clear-interrupted",
-        "renew",
     ):
         commands.add_parser(name)
     p = commands.add_parser("install")
@@ -1295,6 +1423,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--bundle", type=Path, required=True)
     p = commands.add_parser("rollback")
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--preview", action="store_true")
     p = commands.add_parser("uninstall")
     p.add_argument("--yes", action="store_true")
     p = commands.add_parser("set-network")
@@ -1307,6 +1436,8 @@ def parser() -> argparse.ArgumentParser:
     p = commands.add_parser("configure-public-tls")
     p.add_argument("--bind", required=True)
     p.add_argument("--allowed-sources", required=True)
+    p.add_argument("--cert", type=Path, required=True)
+    p.add_argument("--key", type=Path, required=True)
     return root
 
 
@@ -1324,11 +1455,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "rollback",
             "set-network",
             "configure-public-tls",
-            "renew",
             "start",
             "backup",
             "uninstall",
         }
+        if args.command == "rollback" and args.preview:
+            mutating = False
         if args.command == "clear-interrupted":
             require_root(system)
             with system.lock():
@@ -1349,6 +1481,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "preflight":
             preflight(system)
         with system.lock() if mutating else contextlib.nullcontext():
+            if mutating and args.command != "clear-interrupted":
+                record = system.operation_record()
+                if record is not None:
+                    recover_interrupted(system, args.command)
             if args.command == "install":
                 digest = verify_bundle(args.bundle)
                 rel = system.p.base / "releases" / f"release-{digest}"
@@ -1357,6 +1493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     and (rel / "DIGEST").read_text().strip() == digest
                     and (system.p.base / "current").is_symlink()
                     and (system.p.base / "current").resolve() == rel
+                    and system.p.unit.is_file()
                     and system.p.unit.read_bytes() == release_unit(system, rel)
                     and (system.p.etc / "server.env").is_file()
                     and (system.p.etc / "network.env").is_file()
@@ -1364,11 +1501,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sys.stdout.write(f"Instalación existente sin cambios: {rel}.\n")
                     return 0
             if mutating:
-                marker = system.marker()
-                if marker.exists():
-                    raise DeployError(
-                        "Operación interrumpida; revise status y ejecute clear-interrupted."
-                    )
                 if args.command == "set-network" and not args.loopback:
                     address = ipaddress.ip_address(args.bind)
                     if not address.is_private:
@@ -1380,10 +1512,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if not address.is_private:
                         raise DeployError("Indique una IP privada para MCP_BIND.")
                     validate_bind_address(system, address)
-                if args.command != "rollback":
-                    system.mark(args.command)
+                if args.command in {"install", "upgrade"}:
+                    target = release_name(args.bundle, verify_bundle(args.bundle))
+                    current_link = system.p.base / "current"
+                    previous = current_link.resolve().name if current_link.is_symlink() else None
+                    system.mark(
+                        args.command,
+                        desired=target,
+                        previous=previous,
+                        was_active=system.active(),
+                    )
             dispatch(system, args)
-            if mutating:
+            if mutating and args.command in {"install", "upgrade", "rollback"}:
                 system.clear_marker()
         return 0
     except (DeployError, OSError, ValueError, KeyboardInterrupt) as exc:

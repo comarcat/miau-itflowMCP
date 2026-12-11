@@ -125,40 +125,57 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py che
 
 La dirección pública del MCP es `mcp-flow.miautrix.tech`. En Cloudflare, cree o conserve el registro A de esa zona apuntando a la IP privada LAN del LXC (10.11.1.30 según D-21, verifíquela antes de aplicar) y deje la nube gris (**DNS only**). No active el proxy naranja: el DNS público puede mostrar la IP privada, pero esa dirección no es alcanzable desde Internet. La IP de escucha y las direcciones de origen se pasan explícitamente al deployer; verifique los valores aprobados con el owner antes de ejecutar.
 
-**Dónde:** panel de Cloudflare. Cree un API Token con permiso `Zone:DNS:Edit`, limitado solo a la zona `miautrix.tech`. El token pertenece al owner; ningún agente lo lee ni necesita conocerlo.
+**Dónde:** panel de Cloudflare. En SSL/TLS → Origin Server → Create Certificate, cree un certificado Origin para `mcp-flow.miautrix.tech`, con validez de 730 días. Descargue y transfiera el certificado y su clave privada PEM al LXC por un canal administrativo seguro. No comparta la clave ni la coloque en el repositorio. El servidor recibe el certificado hoja (un solo certificado); no agregue la raíz Cloudflare al archivo del servidor.
 
-**Dónde:** LXC. Abra el editor para que el token no aparezca en el historial. Pegue `dns_cloudflare_api_token = TOKEN_REAL` dentro del editor, guarde y cierre. No use `cat`, argumentos de shell ni variables para ingresar el secreto. La segunda orden confirma solo metadatos, no contenido.
+Cloudflare publica la raíz RSA `origin_ca_rsa_root.pem` en `https://developers.cloudflare.com/ssl/static/origin_ca_rsa_root.pem` (SHA-256 `91A8A5567EFA6BF941162AA806B3BA476AADDF7867640E53053B35FB225A5DAE`). Descárguela desde un equipo cliente y guárdela como archivo PEM. No la instale en el almacén global del sistema: `certutil.exe -user -addstore Root` abre un diálogo de confirmación y ampliaría la confianza a otros programas.
 
-```bash
-sudo install -d -o root -g root -m 0700 /root/.secrets
-sudoedit /root/.secrets/cloudflare.ini
-sudo chmod 0600 /root/.secrets/cloudflare.ini
-sudo stat -c '%a %U:%G %n' /root/.secrets/cloudflare.ini
+En Windows PowerShell, descárguela y compare el hash que imprime con el anterior:
+
+```powershell
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\certs" | Out-Null
+Invoke-WebRequest -Uri 'https://developers.cloudflare.com/ssl/static/origin_ca_rsa_root.pem' -OutFile "$env:USERPROFILE\certs\origin_ca_rsa_root.pem"
+(Get-FileHash "$env:USERPROFILE\certs\origin_ca_rsa_root.pem" -Algorithm SHA256).Hash
 ```
 
-Debe mostrar `600 root:root`. Si certbot no tiene el plugin DNS instalado, ejecute `sudo apt install python3-certbot-dns-cloudflare`; el deployer no instala paquetes. Use la IP privada que pertenece a una interfaz del LXC y la lista explícita de clientes aprobados, como IPs o CIDR separados por coma:
+
+Claude Code usa `NODE_EXTRA_CA_CERTS` para añadir esta raíz al conjunto de Node. Codex CLI admite `CODEX_CA_CERTIFICATE`, con `SSL_CERT_FILE` como alternativa; la variable específica tiene precedencia. Ambas variables seleccionan un bundle PEM para Codex. Hermes Agent en Windows usa el almacén de certificados de Windows y su cliente principal no documenta una variable CA por proceso; por eso no se puede limitar ahí la raíz Origin sin soporte específico. Las llamadas Python `requests`/`urllib` de Hermes sí pueden leer `REQUESTS_CA_BUNDLE` o `SSL_CERT_FILE`, pero esas variables reemplazan el bundle predeterminado y no configuran el cliente MCP principal. No afirme que resuelven la confianza del MCP Hermes.
+
+```bash
+cat /etc/ssl/certs/ca-certificates.crt cloudflare-origin-ca.pem > mcp-ca-bundle.pem
+```
+
+Use la IP privada que pertenece a una interfaz del LXC y las fuentes explícitas aprobadas. Ajuste las rutas de los dos PEM al lugar donde los transfirió:
 
 ```bash
 MCP_BIND='IP_PRIVADA_DEL_LXC'
 MCP_ALLOWED_SOURCES='CIDR_O_IPS_APROBADAS'
-sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py configure-public-tls --bind "$MCP_BIND" --allowed-sources "$MCP_ALLOWED_SOURCES"
+MCP_CERT='/home/admin/mcp-origin.pem'
+MCP_KEY='/home/admin/mcp-origin-key.pem'
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py configure-public-tls --bind "$MCP_BIND" --allowed-sources "$MCP_ALLOWED_SOURCES" --cert "$MCP_CERT" --key "$MCP_KEY"
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 ```
 
-El comando comprueba la IP local, valida el certificado de `mcp-flow.miautrix.tech`, configura `MCP_ALLOWED_HOSTS`, instala el hook de renovación y solo reinicia si el servicio ya estaba activo. `MCP_ALLOWED_SOURCES` deniega a cualquier otro origen incluso si tiene token válido. El deployer no usa un firewall ni cambia reglas de red de ITFlow. La clave TLS se guarda `0600` en el estado del servicio; el certificado público queda legible por el usuario del servicio. No se genera certificado autofirmado.
+El deployer comprueba nombre, clave, vigencia, IP local y puerto antes de cambiar archivos. La copia instalada queda en `/var/lib/miautrix-itflow-mcp/mcp-server-key.pem` con modo 0600; elimine su copia transferida cuando el comando termine correctamente. El certificado queda en `/etc/miautrix-itflow-mcp/mcp-fullchain.pem`, modo 0640. `MCP_ALLOWED_SOURCES` filtra las conexiones entrantes; no se cambia firewall ni reglas de ITFlow. Anote en el calendario la fecha `not-after` que muestra `status`. Cloudflare no renueva ni avisa por este despliegue. Dentro de dos años, cree un nuevo certificado y reemplace ambos PEM con el mismo comando `configure-public-tls`; nunca reutilice una clave vencida ni cambie a HTTP.
 
-**Renovación:** certbot ejecuta automáticamente el hook tras una renovación satisfactoria. El hook espera 10 segundos para que terminen las operaciones HTTP en curso y luego instala el nuevo certificado, reinicia el MCP de forma ordenada y comprueba su salud con SNI. Durante esa espera el proceso activo conserva el certificado anterior en memoria; programe renovaciones antes de su vencimiento. No reemplace ni elimine el token de Cloudflare mientras certbot lo necesite. Para ver la fecha de vencimiento y probar la configuración de renovación:
+Cada aplicación debe confiar en la raíz Origin solo para su propio proceso. En PowerShell, para Claude Code:
 
-```bash
-sudo certbot certificates
-sudo certbot renew --dry-run
-sudo journalctl -u certbot.service --since today --no-pager
-sudo journalctl -u miautrix-itflow-mcp.service --since today --no-pager
+```powershell
+$env:NODE_EXTRA_CA_CERTS = 'C:\Users\OWNER\certs\origin_ca_rsa_root.pem'
+claude mcp add --transport http itflow https://mcp-flow.miautrix.tech:8765/mcp
 ```
 
-Si la renovación falla, corrija la causa que muestra certbot y revise ambos journals antes de reintentar. Si un certificado expira sin renovación, los clientes rechazan TLS y el MCP deja de ser alcanzable hasta renovar; esto es deliberado, no se sirve HTTP ni se reduce la verificación TLS como alternativa.
+Para Codex CLI, conecte el MCP desde la misma ventana PowerShell con el bundle específico:
 
-Desde un cliente autorizado, `https://mcp-flow.miautrix.tech:8765/healthz` debe presentar un certificado público válido. Confirme también que el MCP solo escucha en la IP configurada y no en `0.0.0.0` ni `::`; una solicitud sin token desde un origen permitido debe dar `401`, y desde una dirección no permitida debe dar `403` aunque el token sea válido.
+```powershell
+$env:CODEX_CA_CERTIFICATE = "$env:USERPROFILE\certs\origin_ca_rsa_root.pem"
+codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp
+```
+
+Codex toma el token desde `MCP_TOKEN` como se describe abajo. Hermes Agent no tiene actualmente una variable de confianza por proceso documentada para su cliente MCP principal; no importe la raíz al almacén global para compensarlo. Referencias oficiales: [Cloudflare Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/), [Claude Code CA](https://code.claude.com/docs/en/network-config#custom-ca-certificates), [Codex CA](https://learn.chatgpt.com/docs/config-file/environment-variables), [Hermes TLS](https://hermesagent.com/docs/user-guide/security). No desactive validación de certificados.
+
+Si se interrumpe el comando, `status` puede mostrar el unit en loopback mientras los PEM públicos ya están en disco; repita la misma orden tras revisar el registro de interrupción. También puede observar health verde mientras los archivos en disco no forman un par coincidente, porque el proceso conserva el contexto TLS anterior en memoria. No reinicie manualmente en ese estado: repita `configure-public-tls` con ambos archivos correctos y verifique `status` y `/healthz`.
+
+Desde un cliente autorizado, `https://mcp-flow.miautrix.tech:8765/healthz` debe presentar el certificado Origin validado con la raíz confiada por proceso y responder `{"status":"ok"}`. Confirme también que el MCP solo escucha en la IP configurada y no en `0.0.0.0` ni `::`; una solicitud sin token desde un origen permitido debe dar `401`, y desde una dirección no permitida debe dar `403` aunque el token sea válido.
 
 ### TLS de ITFlow en el propio LXC
 
@@ -172,12 +189,11 @@ openssl s_client -connect ITFLOW_IP:443 -servername ITFLOW_HOST -showcerts </dev
 En `/etc/hosts`, agregue `ITFLOW_IP ITFLOW_HOST`. El comando `openssl` muestra subject, issuer, fechas y SAN que presenta ese servidor. Si el nombre no coincide con `ITFLOW_BASE_URL`, pida corregir DNS/certificado. Si ITFlow usa Cloudflare Origin CA, obtenga el certificado CA oficial desde la cuenta del owner. En el LXC, cópielo y configure la variable así:
 
 ```bash
-sudo install -o root -g root -m 0644 /home/admin/cloudflare-origin-ca.pem /usr/local/share/ca-certificates/cloudflare-origin-ca.crt
-sudo update-ca-certificates
+sudo install -o root -g root -m 0644 /home/admin/cloudflare-origin-ca.pem /etc/miautrix-itflow-mcp/cloudflare-origin-ca.pem
 sudoedit /etc/miautrix-itflow-mcp/server.env
 ```
 
-En el editor ponga `ITFLOW_CA_FILE=/usr/local/share/ca-certificates/cloudflare-origin-ca.crt`. No use el certificado servidor de ITFlow como CA.
+En el editor ponga `ITFLOW_CA_FILE=/etc/miautrix-itflow-mcp/cloudflare-origin-ca.pem`. No use el certificado servidor de ITFlow como CA.
 
 ## 7. Arrancar y comprobar
 
@@ -220,7 +236,7 @@ Lista de variables de `ARCHITECTURE.md`, sección 7:
 
 ### Windows: Claude Code y Codex en modo LAN
 
-El certificado de D-21 es de Let's Encrypt, por lo que se valida con la cadena pública de confianza de cada cliente; no importe un certificado privado ni desactive la verificación. `certutil.exe -user -addstore Root` muestra un diálogo de confirmación y no se necesita para esta cadena pública. Si se adopta otra CA privada en el futuro, Claude Code puede usar `NODE_EXTRA_CA_CERTS`; el soporte del almacén de certificados de Windows y de una variable `CODEX_CA_CERTIFICATE` no queda confirmado por la documentación oficial de Codex y está **por comprobar**. Mantenga separados los tokens por cliente y no incluya tokens en argumentos de proceso.
+El certificado es Cloudflare Origin, no una cadena pública. Claude Code y Codex confían la raíz desde el proceso configurado arriba; no la importe al almacén de Windows. `certutil.exe -user -addstore Root` mostraría un diálogo de confirmación y no debe usarse para esta raíz. Mantenga separados los tokens por cliente y no incluya tokens en argumentos de proceso.
 
 ```powershell
 $env:MCP_HOST = 'mcp-flow.miautrix.tech'
@@ -255,11 +271,11 @@ url = "https://mcp-flow.miautrix.tech:8765/mcp"
 bearer_token_env_var = "MCP_TOKEN"
 ```
 
-Inicie `codex` desde esa ventana y revise el MCP. La documentación oficial de Codex confirma `bearer_token_env_var`; no confirma que Codex use el almacén de certificados de Windows ni `CODEX_CA_CERTIFICATE`, así que ambas opciones quedan **por comprobar**. La cadena pública de Let's Encrypt debe validarse sin configuración adicional. Documentación: [Codex MCP](https://developers.openai.com/codex/mcp) y [configuración](https://developers.openai.com/codex/config).
+Inicie `codex` desde esa ventana y revise el MCP. La documentación oficial confirma `bearer_token_env_var` y `CODEX_CA_CERTIFICATE`; al cambiar la variable, cierre y vuelva a iniciar Codex para que el proceso la herede. Documentación: [Codex MCP](https://developers.openai.com/codex/mcp) y [variables de entorno](https://learn.chatgpt.com/docs/config-file/environment-variables).
 
 ### Hermes
 
-Hermes Agent usa `~/.hermes/config.yaml`; el ejemplo documentado admite `headers` y sustitución `${VARIABLE}` desde `~/.hermes/.env`. La cadena de Let's Encrypt es pública y no requiere copiar una CA. No comparta tokens entre clientes. Cree el archivo del bearer con el editor para no dejarlo en el historial de PowerShell:
+Hermes Agent usa `~/.hermes/config.yaml`; el ejemplo documentado admite `headers` y sustitución `${VARIABLE}` desde `~/.hermes/.env`. En Windows, el cliente principal usa el almacén de certificados del sistema y no documenta una variable de CA por proceso; con Origin CA, mantenga Hermes desconectado hasta que exista una opción que limite esa raíz al proceso. No importe la raíz globalmente. No comparta tokens entre clientes. Cree el archivo del bearer con el editor para no dejarlo en el historial de PowerShell:
 
 ```powershell
 $hermesDir = Join-Path $env:USERPROFILE ".hermes"
@@ -319,13 +335,13 @@ Para volver a la versión anterior:
 
 ```bash
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
-sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py rollback
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py rollback --preview
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py rollback --yes
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 ```
 
-El primer rollback muestra qué operaciones se perderían si el esquema cambió y se detiene antes de cambiar nada. Revise el aviso y el estado; repita con `--yes` solo si acepta restaurar la base de esa versión y perder las operaciones/auditoría y claves de duplicado posteriores. Conserve la copia de la base actual para conciliación manual. Si falla la recuperación del release o de la DB, el error indica qué estado quedó y el siguiente comando; no borre copias.
+`rollback --preview` es de solo lectura: muestra la versión destino y si cambiaría el esquema. Revise esa salida; si requiere restaurar el esquema, el rollback real explica qué operaciones se perderán. Repita con `--yes` solo si acepta restaurar la base de esa versión y perder las operaciones/auditoría y claves de duplicado posteriores. Conserve la copia de la base actual para conciliación manual. Si falla la recuperación del release o de la DB, el error indica qué estado quedó y el siguiente comando; no borre copias.
 
 ## 11. Backup y restauración
 
@@ -371,7 +387,7 @@ sudo journalctl -u miautrix-itflow-mcp.service -n 20 --no-pager
 
 `check` solo valida configuración y base; no contacta ITFlow. Use `itflow_health` desde el cliente MCP para comprobar su acceso. Si tras una interrupción aparece marcador, compare release, unit, proceso, modo de servicio y DB con la snapshot; la recuperación tras pérdida de energía es restaurar la snapshot del LXC según D-18. `clear-interrupted` solo borra el marcador después de esa revisión; no repara nada.
 
-Si una operación queda `unknown`, no la repita ni cambie `operation_id`. Use la lectura MCP disponible (`get_project`, `get_ticket`, `list_tasks`, `get_approval_status`, `list_documents`) para buscar el `MCP-REF` de la auditoría local en la entidad ITFlow. Las tareas se buscan por nombre exacto; una nota interna se confirma desde la UI del ticket porque no hay herramienta para leer respuestas. Si no se puede confirmar, deje el caso para conciliación humana: ausencia de referencia no demuestra que el POST no se aplicó. No ejecute SQL en ITFlow ni invente comandos CLI.
+Si una operación queda `unknown`, no la repita ni cambie `operation_id`. Use la lectura MCP disponible (`get_project`, `get_ticket` con `include_notes=true`, `list_tasks`, `get_approval_status`, `list_documents`) para buscar el `MCP-REF` de la auditoría local en la entidad ITFlow. Las tareas se buscan por nombre exacto; las respuestas internas se leen con `get_ticket` y `include_notes=true`. Si no se puede confirmar, deje el caso para conciliación humana: ausencia de referencia no demuestra que el POST no se aplicó. No ejecute SQL en ITFlow ni invente comandos CLI.
 
 ### Pruebas pendientes en servidor real
 
