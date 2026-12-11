@@ -7,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -39,15 +40,6 @@ def _factory(events: list[str]):
         return _Context(events)
 
     return provide
-
-
-def test_build_context_fails_closed_until_integration() -> None:
-    async def enter() -> None:
-        async with entrypoint._build_context(cast(Settings, SimpleNamespace())):
-            pytest.fail("the incomplete runtime must not yield a partial service")
-
-    with pytest.raises(AppError, match="pending integration"):
-        asyncio.run(enter())
 
 
 def test_injected_context_wraps_normal_transport() -> None:
@@ -232,11 +224,44 @@ def test_main_sets_httpx_loggers_and_keyboard_interrupt_is_clean(monkeypatch) ->
 
 
 def test_second_shutdown_signal_forces_server_exit() -> None:
+    class Transport:
+        def __init__(self) -> None:
+            self.aborted = False
+
+        def abort(self) -> None:
+            self.aborted = True
+
+    transport = Transport()
+    connection = SimpleNamespace(transport=transport)
     server = SimpleNamespace(
-        should_exit=True, force_exit=False, server_state=SimpleNamespace(connections=[])
+        should_exit=False, force_exit=False, server_state=SimpleNamespace(connections=[connection])
     )
     entrypoint._stop_server_on_signal(server, signal.SIGTERM, None)
+    assert server.should_exit is True and server.force_exit is False
+    entrypoint._stop_server_on_signal(server, signal.SIGTERM, None)
     assert server.should_exit is True and server.force_exit is True
+    assert transport.aborted is True
+
+
+def test_stdio_signal_exit_closes_stack_and_uses_failure_exit_code(monkeypatch) -> None:
+    codes: list[int] = []
+    monkeypatch.setattr(entrypoint.os, "_exit", codes.append)
+    stack = AsyncExitStack()
+    events: list[str] = []
+    asyncio.run(stack.__aenter__())
+    stack.callback(lambda: events.append("closed"))
+    asyncio.run(entrypoint._exit_stdio_after_signal(stack))
+    assert events == ["closed"]
+    assert codes == [0]
+
+    async def failed_close() -> None:
+        raise RuntimeError("safe test failure")
+
+    failed_stack = AsyncExitStack()
+    asyncio.run(failed_stack.__aenter__())
+    failed_stack.push_async_callback(failed_close)
+    asyncio.run(entrypoint._exit_stdio_after_signal(failed_stack))
+    assert codes == [0, 1]
 
 
 def test_stdio_transport_cancellation_is_reraised() -> None:
@@ -246,6 +271,10 @@ def test_stdio_transport_cancellation_is_reraised() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(entrypoint._run_stdio(CancelledTransport()))
+
+
+def test_stdio_graceful_deadline_is_ten_seconds() -> None:
+    assert entrypoint.STDIO_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS == 10
 
 
 def _process_env(tmp_path: Path, transport: str, port: int) -> dict[str, str]:
@@ -275,11 +304,12 @@ def _process_env(tmp_path: Path, transport: str, port: int) -> dict[str, str]:
     return env
 
 
-def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
+def _main_script(marker: Path, *, graceful_timeout: int = 1, exit_delay: float = 0) -> str:
     return textwrap.dedent(
         f"""
         from pathlib import Path
         from types import SimpleNamespace
+        import asyncio
         import miautrix_itflow_mcp.__main__ as entry
         class Api:
             async def read(self, endpoint, params=None): return []
@@ -290,6 +320,7 @@ def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
             async def __aenter__(self):
                 return SimpleNamespace(settings=self.settings, api=Api(), runner=Runner())
             async def __aexit__(self, *args):
+                await asyncio.sleep({exit_delay!r})
                 path = Path({str(marker)!r})
                 path.write_text(path.read_text() + 'x' if path.exists() else 'closed')
         entry._build_context = lambda settings: Context(settings)
@@ -298,9 +329,18 @@ def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
             mcp, settings, tls_context=tls_context,
             graceful_timeout_seconds={graceful_timeout!r})
         original_stdio = entry._run_stdio
-        async def signal_ready(mcp):
-            Path({str(marker.with_suffix(".ready"))!r}).write_text('ready')
-            await original_stdio(mcp)
+        async def signal_ready(mcp, shutdown_after_signal=None):
+            original_signal = entry.signal.signal
+            installed = set()
+            def tracked_signal(sig, handler):
+                result = original_signal(sig, handler)
+                if handler not in (entry.signal.SIG_DFL, entry.signal.SIG_IGN):
+                    installed.add(sig)
+                    if set(entry._handled_signals()).issubset(installed):
+                        Path({str(marker.with_suffix(".ready"))!r}).write_text('ready')
+                return result
+            entry.signal.signal = tracked_signal
+            await original_stdio(mcp, shutdown_after_signal)
         entry._run_stdio = signal_ready
         raise SystemExit(entry.main())
         """
@@ -418,8 +458,13 @@ def test_slow_post_does_not_block_signal_context_exit(
             process.wait()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows does not expose graceful SIGTERM")
-def test_real_stdio_process_exits_context_on_signal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("received_signal", ["term", "interrupt"])
+@pytest.mark.parametrize("initialize_first", [False, True])
+def test_real_stdio_process_exits_context_on_signal_with_stdin_open(
+    tmp_path: Path, received_signal: str, initialize_first: bool
+) -> None:
+    import json
+
     marker = tmp_path / "stdio-context-exited"
     env = _process_env(tmp_path, "stdio", 0)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
@@ -443,11 +488,43 @@ def test_real_stdio_process_exits_context_on_signal(tmp_path: Path) -> None:
             time.sleep(0.05)
         else:
             pytest.fail("stdio subprocess did not start")
+        if initialize_first:
+            assert process.stdin is not None
+            assert process.stdout is not None
+            request = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "round5-test", "version": "1"},
+                },
+            }
+            process.stdin.write(json.dumps(request) + "\n")
+            process.stdin.flush()
+            response = json.loads(process.stdout.readline())
+            assert response["id"] == 1
+            assert "result" in response
         if os.name == "nt":
             process.send_signal(signal.CTRL_BREAK_EVENT)
-        else:
+        elif received_signal == "term":
             process.send_signal(signal.SIGTERM)
-        stdout, stderr = process.communicate(timeout=10)
+        else:
+            process.send_signal(signal.SIGINT)
+        # Keep stdin open across signal delivery. The SDK's reader thread is
+        # blocked there, so communicate() would mask the lifecycle bug.
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate(timeout=5)
+            pytest.fail(
+                f"stdio process hung after signal; marker={marker.exists()}, "
+                f"stdout={stdout!r}, stderr={stderr!r}"
+            )
+        stdout = process.stdout.read() if process.stdout is not None else ""
+        stderr = process.stderr.read() if process.stderr is not None else ""
         assert process.returncode == 0, stderr
         assert marker.read_text(encoding="utf-8") == "closed"
         assert stdout == ""
@@ -455,3 +532,51 @@ def test_real_stdio_process_exits_context_on_signal(tmp_path: Path) -> None:
         if process.poll() is None:
             process.kill()
             process.wait()
+        if process.stdin is not None:
+            process.stdin.close()
+
+
+@pytest.mark.parametrize("received_signal", ["term", "interrupt"])
+def test_second_stdio_signal_aborts_cleanup_with_stdin_open(
+    tmp_path: Path, received_signal: str
+) -> None:
+    if os.name == "nt":
+        pytest.skip("This test exercises POSIX SIGTERM and SIGINT handling.")
+    marker = tmp_path / "second-signal-context-exited"
+    env = _process_env(tmp_path, "stdio", 0)
+    process = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", _main_script(marker, exit_delay=3)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = marker.with_suffix(".ready")
+        for _ in range(200):
+            if ready.exists():
+                break
+            if process.poll() is not None:
+                pytest.fail("stdio subprocess exited before installing signal handlers")
+            time.sleep(0.05)
+        else:
+            pytest.fail("stdio subprocess did not install signal handlers")
+
+        sig = signal.SIGTERM if received_signal == "term" else signal.SIGINT
+        process.send_signal(sig)
+        time.sleep(0.4)
+        started = time.monotonic()
+        process.send_signal(sig)
+        process.wait(timeout=2)
+        elapsed = time.monotonic() - started
+        assert process.returncode == 1
+        assert elapsed < 1.5
+        assert not marker.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if process.stdin is not None:
+            process.stdin.close()

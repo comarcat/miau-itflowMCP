@@ -179,6 +179,7 @@ Toda ampliación de alcance necesita aprobación del owner. Una solicitud indica
 | D-16 | 2026-12-10 | El MCP se usará en la dirección local (LAN) del LXC; fuera de loopback exige TLS y hosts explícitos. No se publica en internet | El uso en la LAN lo decide el owner; el diseño de TLS (uvicorn, `MCP_TLS_*`, `MCP_ALLOWED_HOSTS` explícito) es del arquitecto | Aprobada |
 | D-17 | 2026-12-10 | El filtro de direcciones de origen lo hace el propio MCP (`MCP_ALLOWED_SOURCES`), no un firewall del host | Un firewall (nftables) en el LXC de producción puede fallar en un contenedor sin privilegios, otras reglas pueden vaciarlo y toca la red de la máquina que sirve ITFlow. Decisión del arquitecto | Aprobada |
 | D-18 | 2026-12-11 | El instalador deshace los fallos normales, pero no se recupera solo de un corte de luz: antes de cada operación se toma un snapshot del LXC | La recuperación automática añadía mucho código con permisos de administrador para un caso que el snapshot ya cubre | Decidida por el arquitecto; informada al owner |
+| D-19 | 2026-12-11 | El instalador se rediseña: una sola función activa una versión, y deshacer es activar la anterior. Se prueba con systemd real en un Debian 13 desechable (distro WSL `miau-itflow-test`), no con un sistema simulado | El diseño anterior, del arquitecto, era demasiado complejo: tras una actualización fallida o una vuelta atrás podía quedar en marcha la versión equivocada, y la simulación lo ocultaba | Decidida por el arquitecto; informada al owner |
 
 ## 11. Cierre
 
