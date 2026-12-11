@@ -228,8 +228,19 @@ class Database:
         return now.astimezone(UTC).isoformat()
 
     def _retention_pass(self) -> None:
-        while self._retention_batch():
-            pass
+        for attempt in range(3):
+            try:
+                while self._retention_batch():
+                    pass
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                    raise
+                if attempt == 2:
+                    _LOG.error("SQLite retention transaction remained busy after bounded retries.")
+                    break
+                # Back off without holding the connection guard so live reads can proceed.
+                time.sleep(0.05 * (attempt + 1))
         for attempt in range(3):
             busy = self._checkpoint_once()
             if not busy:
@@ -246,8 +257,9 @@ class Database:
                 now = now.replace(tzinfo=UTC)
             completed_before = (now.astimezone(UTC) - timedelta(days=30)).isoformat()
             audit_before = (now.astimezone(UTC) - timedelta(days=400)).isoformat()
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("PRAGMA busy_timeout=0")
             try:
+                db.execute("BEGIN IMMEDIATE")
                 expired = db.execute(
                     "SELECT identity,operation_id FROM operations "
                     "WHERE status IN ('succeeded','failed') AND updated_at<=? "
@@ -279,6 +291,8 @@ class Database:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 raise
+            finally:
+                db.execute("PRAGMA busy_timeout=5000")
         return bool(expired or audit_deleted)
 
     def _checkpoint_once(self) -> bool:
