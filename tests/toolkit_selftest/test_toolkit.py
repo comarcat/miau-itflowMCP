@@ -20,7 +20,7 @@ from tests.toolkit.checks import (
 )
 from tests.toolkit_selftest.samples import CASES, install, register_samples, seed_world
 
-from miautrix_itflow_mcp.endpoints import WriteEndpoint
+from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
 from miautrix_itflow_mcp.errors import ErrorCode
 from miautrix_itflow_mcp.models import Role, ToolName
 from miautrix_itflow_mcp.tools import register_tool
@@ -384,3 +384,140 @@ async def test_warnings_are_checked_for_upstream_text_and_arguments(tmp_path: Pa
             ToolResult(ok=True, warnings=("assigned_to: stored differently.",)), kit, {}
         )
         read_output_safe(leaked.model_dump(mode="json"), declared={"x"})
+
+
+def _budget_tools(kit: ToolKit, compare: bool) -> None:
+    from pydantic import BaseModel, ConfigDict
+
+    from miautrix_itflow_mcp.entities import Project
+    from miautrix_itflow_mcp.errors import AppError
+    from miautrix_itflow_mcp.models import OperationId, ToolResult
+    from miautrix_itflow_mcp.ports import Plan, Step, VerifiedEntity
+
+    class Args(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+        project_id: int
+        budget_hours: float
+        operation_id: OperationId
+
+    async def handler(args: Args) -> ToolResult:
+        async def read() -> Project:
+            rows = await kit.app.api.read(ReadEndpoint.PROJECTS, {"project_id": args.project_id})
+            return Project.from_api(rows[0])
+
+        async def prepare(identity: Any, _ref: str) -> Plan:
+            project = await read()
+            kit.app.policy.authorize_scope(identity, ToolName.UPDATE_PROJECT, project.scope())
+
+            async def verify(_written: Any) -> VerifiedEntity:
+                current = await read()
+                if compare and current.project_budget_hours != args.budget_hours:
+                    raise AppError(ErrorCode.PRECONDITION_FAILED, "Stored value differs.")
+                return VerifiedEntity(current.project_id, {"project_id": current.project_id})
+
+            async def reconcile() -> VerifiedEntity | None:
+                current = await read()
+                if current.project_budget_hours == args.budget_hours:
+                    return VerifiedEntity(current.project_id, {"project_id": current.project_id})
+                return None
+
+            body = {
+                "project_id": args.project_id,
+                "client_id": project.project_client_id,
+                "project_budget_hours": args.budget_hours,
+            }
+            return Plan(
+                "project",
+                project.scope(),
+                (Step("update", WriteEndpoint.PROJECTS_UPDATE, body, verify, reconcile),),
+            )
+
+        return await kit.app.runner.mutate(
+            ToolName.UPDATE_PROJECT,
+            args.operation_id,
+            args.model_dump(exclude={"operation_id"}),
+            prepare,
+        )
+
+    register_tool(
+        kit.server,
+        kit.app,
+        ToolName.UPDATE_PROJECT,
+        Args,
+        handler,
+        description="Test-only float update.",
+        destructive=True,
+    )
+
+
+def _budget_case(kit: ToolKit) -> MutationCase:
+    return MutationCase(
+        "update_project",
+        {"project_id": 71, "budget_hours": 12.5, "operation_id": "toolkit-operation-0001"},
+        1,
+        lambda fake: fake.seed_project(project_id=71, project_client_id=17, project_budget_hours=8),
+        lambda fake, _s: sum(r.get("project_budget_hours") == 12.5 for r in fake.rows["projects"]),
+        step_endpoints=("projects/update.php",),
+        not_applicable=dict.fromkeys(
+            (
+                "scope_checks",
+                "refusals",
+                "body_keys",
+                "client_id",
+                "ref_steps",
+                "satisfied_arguments",
+                "coerced_arguments",
+                "hidden_states",
+            ),
+            "only the verify_fields check is exercised here",
+        ),
+        kit=kit,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("compare", [True, False])
+async def test_float_fields_are_altered_and_a_tool_that_skips_them_is_caught(
+    compare: bool, tmp_path: Path
+) -> None:
+    kit = _make(tmp_path)
+    kit.register_extra = lambda stack: _budget_tools(stack, compare)
+    async with kit:
+        case = _budget_case(kit)
+        if compare:
+            await run_mutation_suite(case, only="verify_fields")
+        else:
+            with pytest.raises(AssertionError, match=r"different project_budget_hours"):
+                await run_mutation_suite(case, only="verify_fields")
+
+
+@pytest.mark.anyio
+async def test_an_unalterable_value_is_reported_as_a_kit_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.toolkit import checks
+
+    kit = _make(tmp_path)
+    kit.register_extra = lambda stack: _budget_tools(stack, True)
+    async with kit:
+        monkeypatch.setattr(
+            checks, "_alter", lambda value: (_ for _ in ()).throw(TypeError("cannot alter x"))
+        )
+        with pytest.raises(AssertionError, match=r"KIT problem, not the tool"):
+            await run_mutation_suite(_budget_case(kit), only="verify_fields")
+
+
+def test_alter_handles_every_stored_type() -> None:
+    from decimal import Decimal
+
+    from tests.toolkit.checks import _alter
+
+    assert _alter(12.5) == 13.5
+    assert _alter(Decimal("2.50")) == Decimal("3.50")
+    assert _alter(True) is False
+    assert _alter(None) == "~"
+    assert _alter(3) == 4
+    assert _alter("a") == "~a~"
+    for bad in (float("nan"), float("inf"), [1], {"a": 1}):
+        with pytest.raises(TypeError):
+            _alter(bad)
