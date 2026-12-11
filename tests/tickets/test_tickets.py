@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from tests.toolkit import ToolKit
 
+from miautrix_itflow_mcp.entities import Ticket
 from miautrix_itflow_mcp.errors import ErrorCode
 from miautrix_itflow_mcp.models import Verification
 
@@ -298,6 +299,114 @@ async def test_blocker_status_is_not_changed_for_a_ticket_with_ccs(tmp_path):
         assert "ticket_status" not in post["body"]
         assert "outside@example.invalid" not in str(result.model_dump(mode="json"))
         kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_blocker_client_guard_prevents_email_to_update_subscribers(tmp_path):
+    async with ToolKit(tmp_path, role="executor", status_map={"blocked": 3}) as kit:
+        kit.fake.seed_client(client_id=17)
+        kit.fake.seed_ticket(
+            ticket_id=701,
+            ticket_client_id=17,
+            ticket_project_id=71,
+            ticket_contact_id=0,
+        )
+        kit.fake.seed_contact(
+            17,
+            contact_id=78,
+            contact_primary=1,
+            contact_company_ticket_emails="all",
+        )
+        result = await kit.call(
+            "report_blocker",
+            ticket_id=701,
+            cause="cause",
+            impact="impact",
+            next_action="action",
+            operation_id="blocker-colleague-notification-01",
+        )
+        assert result.ok and result.warnings
+        post = next(row for row in kit.fake.requests if row["method"] == "POST")
+        assert "ticket_status" not in post["body"]
+        assert not any(
+            event["source"] == "ticket_status_change" for event in kit.fake.customer_events
+        )
+        kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ticket_ccs", [None, "", {}, "x", [None]])
+async def test_odd_ticket_ccs_fail_closed_for_status_change(tmp_path, ticket_ccs):
+    async with ToolKit(
+        tmp_path,
+        role="executor",
+        status_map={"blocked": 3},
+        scopes={"client_ids": [0, 17, 18]},
+    ) as kit:
+        kit.fake.seed_ticket(
+            ticket_id=701,
+            ticket_client_id=0,
+            ticket_project_id=0,
+            ticket_contact_id=0,
+        )
+        api = kit.app.api
+        original = api.read
+
+        async def odd_ccs(endpoint, params):
+            rows = await original(endpoint, params)
+            if endpoint.value == "tickets/read.php" and rows:
+                if ticket_ccs is None:
+                    rows[0].pop("ticket_ccs", None)
+                else:
+                    rows[0]["ticket_ccs"] = ticket_ccs
+            return rows
+
+        api.read = odd_ccs
+        row: dict[str, object] = {
+            "ticket_id": 701,
+            "ticket_subject": "Internal ticket",
+            "ticket_client_id": 0,
+            "ticket_project_id": 0,
+        }
+        if ticket_ccs is not None:
+            row["ticket_ccs"] = ticket_ccs
+        assert Ticket.from_api(row).has_ccs is not False
+        result = await kit.call(
+            "report_blocker",
+            ticket_id=701,
+            cause="cause",
+            impact="impact",
+            next_action="action",
+            operation_id="blocker-odd-ccs-" + str(abs(hash(repr(ticket_ccs)))),
+        )
+        assert result.ok and result.warnings
+        post = next(row for row in kit.fake.requests if row["method"] == "POST")
+        assert "ticket_status" not in post["body"]
+        kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_update_work_package_escapes_html_details(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701,
+            ticket_client_id=17,
+            ticket_project_id=71,
+            ticket_subject="Literal markup",
+            ticket_details="old",
+            ticket_contact_id=0,
+        )
+        result = await kit.call(
+            "update_work_package",
+            ticket_id=ticket["ticket_id"],
+            details="<b>literal text</b>",
+            operation_id="update-html-details-01",
+        )
+        assert result.ok and result.data
+        assert result.verification is Verification.VERIFIED
+        assert result.data["ticket_details"] == "<b>literal text</b>"
+        update = next(row for row in kit.fake.requests if row["method"] == "POST")
+        assert update["body"]["ticket_details"] == "&lt;b&gt;literal text&lt;/b&gt;"
 
 
 @pytest.mark.anyio
@@ -680,6 +789,45 @@ async def test_resolve_fails_closed_for_task_with_unavailable_scope(tmp_path):
         assert result.error.code is ErrorCode.PRECONDITION_FAILED
         assert "not available" in result.error.message
         assert not result.data or "Hidden task marker" not in str(result.data)
+        assert not any(row["method"] == "POST" for row in kit.fake.requests)
+
+
+@pytest.mark.anyio
+async def test_resolve_precheck_fails_closed_for_task_with_unavailable_scope(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
+        api = kit.app.api
+        original = api.read_all
+        calls = 0
+
+        async def return_hidden_task_at_precheck(endpoint, params, *, max_items):
+            nonlocal calls
+            rows = await original(endpoint, params, max_items=max_items)
+            if endpoint.value == "tasks/read.php":
+                calls += 1
+                if calls == 2:
+                    rows.append(
+                        {
+                            "task_id": 910,
+                            "task_name": "Hidden task precheck marker",
+                            "task_ticket_id": ticket["ticket_id"],
+                            "ticket_client_id": 18,
+                            "task_completed_at": None,
+                            "approvals": [],
+                        }
+                    )
+            return rows
+
+        api.read_all = return_hidden_task_at_precheck
+        result = await kit.call(
+            "resolve_work_package", ticket_id=701, operation_id="resolve-hidden-task-precheck-01"
+        )
+        assert not result.ok and result.error
+        assert result.error.code is ErrorCode.PRECONDITION_FAILED
+        assert "not available" in result.error.message
+        assert not result.data or "Hidden task precheck marker" not in str(result.data)
         assert not any(row["method"] == "POST" for row in kit.fake.requests)
 
 
