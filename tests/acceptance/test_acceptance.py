@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import sys
 import textwrap
 from collections.abc import AsyncIterator, Mapping
@@ -39,6 +40,7 @@ class Acceptance:
         self.settings = settings
         self.app = app
         self.base_url = ""
+        self.call_count = 0
 
     @asynccontextmanager
     async def client(self, identity: str = "orchestrator") -> AsyncIterator[Client]:
@@ -54,6 +56,7 @@ class Acceptance:
     async def call(
         self, identity: str, tool: str, arguments: Mapping[str, Any] | None = None
     ) -> ToolResult:
+        self.call_count += 1
         async with self.client(identity) as client:
             result = await client.call_tool(tool, dict(arguments or {}))
         assert result.structured_content is not None
@@ -153,13 +156,16 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
-async def test_A02_internal_project_end_to_end_story_covers_A02_to_A09(tmp_path: Path) -> None:
+async def test_A02_internal_project_end_to_end_story_covers_A02_to_A09(
+    tmp_path: Path, caplog: Any
+) -> None:
     async with acceptance(
         tmp_path,
         scopes={"client_ids": [0], "project_ids": [1], "ticket_ids": []},
         approver=1,
         status_map={"blocked": 3},
     ) as app:
+        caplog.set_level(logging.DEBUG, logger="miautrix_itflow_mcp")
         project_result = await app.call(
             "orchestrator",
             "create_project",
@@ -335,6 +341,64 @@ async def test_A02_internal_project_end_to_end_story_covers_A02_to_A09(tmp_path:
             [row for row in app.kit.fake.rows["tasks"] if row["task_ticket_id"] in packages]
         )
 
+        story_texts = (
+            "Acceptance internal project",
+            "Acceptance work package 1",
+            "Acceptance work package 2",
+            "Discovery Prepare",
+            "Discovery Review",
+            "Delivery Prepare",
+            "Delivery Review",
+            "Reviewed internal scope",
+            "Completed acceptance review",
+            "Waiting for owner review",
+            "Delivery cannot finish",
+            "Owner approves the gate",
+            "Acceptance evidence",
+            "Acceptance handoff",
+            "Internal handoff document",
+            f"Internal handoff document ID {document.entity_id}",
+        )
+        secrets = (*app.kit.identity_tokens.values(), app.kit.fake.api_key)
+        assert all(value not in caplog.text for value in (*story_texts, *secrets))
+        connection = app.kit._database._db()
+        audit_rows = connection.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+        assert audit_rows == app.call_count
+        audit_dump = str(connection.execute("SELECT * FROM audit").fetchall())
+        assert all(value not in audit_dump for value in (*story_texts, *secrets))
+        connection.commit()
+        with sqlite3.connect(app.kit.db_path) as stored:
+            operation_rows = stored.execute("SELECT * FROM operations").fetchall()
+            step_rows = stored.execute("SELECT * FROM operation_steps").fetchall()
+        serialized_steps = " ".join(str(row) for row in step_rows)
+        serialized_operations = " ".join(str(row) for row in operation_rows)
+        serialized_sqlite = serialized_operations + " " + serialized_steps
+        assert all(value not in serialized_sqlite for value in secrets)
+        # Operation result caches retain entity data needed to replay successful answers.
+        retained_story_texts = [
+            "Acceptance internal project",
+            "Acceptance work package 1",
+            "Acceptance work package 2",
+            "Discovery Prepare",
+            "Discovery Review",
+            "Delivery Prepare",
+            "Delivery Review",
+            "Reviewed internal scope",
+            "Completed acceptance review",
+            "Waiting for owner review",
+            "Delivery cannot finish",
+            "Owner approves the gate",
+            "Acceptance handoff",
+            "Internal handoff document",
+            f"Internal handoff document ID {document.entity_id}",
+        ]
+        assert [value for value in story_texts if value in serialized_operations] == (
+            retained_story_texts
+        )
+        assert [value for value in story_texts if value in serialized_steps] == retained_story_texts
+        assert "Acceptance evidence" not in serialized_sqlite
+        assert all(value not in caplog.text for value in story_texts)
+
 
 @pytest.mark.anyio
 async def test_A10_repeat_and_payload_mismatch_across_mutation_tools(tmp_path: Path) -> None:
@@ -381,10 +445,45 @@ async def test_A10_repeat_and_payload_mismatch_across_mutation_tools(tmp_path: P
         assert len(app.kit.fake.rows["tickets"]) == 1
         assert len(app.kit.fake.rows["ticket_replies"]) == 1
         assert len(app.kit.fake.rows["documents"]) == 1
+        task = app.kit.fake.seed_task(
+            task_id=44, task_ticket_id=ticket.entity_id, ticket_client_id=0
+        )
+        complete_args = {
+            "task_id": task["task_id"],
+            "evidence": "Acceptance completion evidence",
+            "operation_id": "acceptance-idempotent-complete-001",
+        }
+        completed = await app.call("executor", "complete_task", complete_args)
+        completed_again = await app.call("executor", "complete_task", complete_args)
+        changed_completion = await app.call(
+            "executor", "complete_task", {**complete_args, "evidence": "Changed evidence"}
+        )
+        assert completed.ok and completed_again == completed
+        assert changed_completion.error
+        assert changed_completion.error.code is ErrorCode.OPERATION_MISMATCH
+        assert (
+            len([row for row in app.kit.fake.rows["tasks"] if row["task_id"] == task["task_id"]])
+            == 1
+        )
+        assert (
+            len(
+                [
+                    row
+                    for row in app.kit.fake.rows["ticket_replies"]
+                    if "Acceptance completion evidence" in row.get("ticket_reply", "")
+                ]
+            )
+            == 1
+        )
 
 
 @pytest.mark.anyio
-async def test_A11_lost_write_answer_reconciles_without_reposting(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "endpoint", [WriteEndpoint.TICKET_REPLIES_CREATE, WriteEndpoint.TASKS_COMPLETE]
+)
+async def test_A11_lost_write_answer_reconciles_without_reposting(
+    tmp_path: Path, endpoint: WriteEndpoint
+) -> None:
     async with acceptance(tmp_path, scopes={"client_ids": [0], "project_ids": [1]}) as app:
         project = await app.call(
             "orchestrator",
@@ -395,28 +494,37 @@ async def test_A11_lost_write_answer_reconciles_without_reposting(tmp_path: Path
                 "operation_id": "acceptance-lost-project-001",
             },
         )
-        app.kit.fake.inject_fault(WriteEndpoint.TICKETS_CREATE, "drop", after=True)
+        app.kit.fake.seed_ticket(
+            ticket_id=45, ticket_client_id=0, ticket_project_id=project.entity_id
+        )
+        task = app.kit.fake.seed_task(task_id=45, task_ticket_id=45, ticket_client_id=0)
         args = {
-            "project_id": project.entity_id,
-            "subject": "Lost response work",
-            "details": "Created once",
-            "operation_id": "acceptance-lost-ticket-001",
+            "task_id": task["task_id"],
+            "evidence": "Lost completion answer",
+            "operation_id": f"acceptance-lost-completion-{endpoint.name.lower()}-001",
         }
-        first = await app.call("orchestrator", "create_work_package", args)
+        app.kit.fake.inject_fault(endpoint, "drop", after=True)
+        first = await app.call("executor", "complete_task", args)
         assert first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
-        recovered = await app.call("orchestrator", "create_work_package", args)
+        recovered = await app.call("executor", "complete_task", args)
         assert recovered.ok
-        assert len(app.kit.fake.rows["tickets"]) == 1
+        assert len([row for row in app.kit.fake.rows["tasks"] if row["task_id"] == 45]) == 1
+        assert app.kit.fake.rows["tasks"][-1].get("task_completed_at")
         assert (
             len(
                 [
-                    request
-                    for request in app.kit.fake.requests
-                    if request["path"] == WriteEndpoint.TICKETS_CREATE
+                    row
+                    for row in app.kit.fake.rows["ticket_replies"]
+                    if "Lost completion answer" in row.get("ticket_reply", "")
                 ]
             )
             == 1
         )
+        for sent_endpoint in (
+            WriteEndpoint.TICKET_REPLIES_CREATE,
+            WriteEndpoint.TASKS_COMPLETE,
+        ):
+            assert sum(request["path"] == sent_endpoint for request in app.kit.fake.requests) == 1
 
 
 @pytest.mark.anyio
@@ -759,9 +867,84 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
         hidden_task = app.kit.fake.seed_task(
             task_id=18, task_ticket_id=hidden_ticket["ticket_id"], ticket_client_id=18
         )
+        app.kit.fake.seed_client(client_id=18, name="Private client 18")
+        app.kit.fake.seed_document(
+            document_id=18,
+            document_client_id=18,
+            document_name="Private document 18",
+            document_content="Private document body",
+        )
         hidden_to_missing = (
             ("get_project", "reader", {"project_id": 18}, {"project_id": 999}),
             ("get_ticket", "reader", {"ticket_id": 18}, {"ticket_id": 999}),
+            (
+                "list_project_tickets",
+                "reader",
+                {"project_id": 18},
+                {"project_id": 999},
+            ),
+            (
+                "get_project_status",
+                "reader",
+                {"project_id": 18},
+                {"project_id": 999},
+            ),
+            (
+                "prepare_project_closure",
+                "orchestrator",
+                {"project_id": 18},
+                {"project_id": 999},
+            ),
+            (
+                "apply_project_template",
+                "orchestrator",
+                {
+                    "project_id": 18,
+                    "template_id": 101,
+                    "operation_id": "hidden-template-001",
+                },
+                {
+                    "project_id": 999,
+                    "template_id": 101,
+                    "operation_id": "missing-template-001",
+                },
+            ),
+            (
+                "list_documents",
+                "reader",
+                {"document_id": 18},
+                {"document_id": 999},
+            ),
+            (
+                "update_document",
+                "orchestrator",
+                {
+                    "document_id": 18,
+                    "client_id": 18,
+                    "markdown": "Private replacement",
+                    "operation_id": "hidden-document-update-001",
+                },
+                {
+                    "document_id": 999,
+                    "client_id": 18,
+                    "markdown": "Private replacement",
+                    "operation_id": "missing-document-update-001",
+                },
+            ),
+            (
+                "create_project",
+                "orchestrator",
+                {
+                    "project_name": "Private client project",
+                    "client_id": 18,
+                    "operation_id": "hidden-client-project-001",
+                },
+                {
+                    "project_name": "Private client project",
+                    "client_id": 999,
+                    "operation_id": "missing-client-project-001",
+                },
+            ),
             (
                 "update_project",
                 "orchestrator",
@@ -879,9 +1062,23 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
         for tool, role, hidden_args, missing_args in hidden_to_missing:
             hidden = await app.call(role, tool, hidden_args)
             missing = await app.call(role, tool, missing_args)
-            assert hidden.error and missing.error
-            assert hidden.error.code is missing.error.code is ErrorCode.NOT_FOUND
-            assert hidden.error.message == missing.error.message
+            hidden_result = hidden.model_dump()
+            missing_result = missing.model_dump()
+            hidden_result["operation_id"] = None
+            missing_result["operation_id"] = None
+            assert hidden_result == missing_result, tool
+
+        exceptions = {
+            "itflow_health": "Health is a service-level status, not a client entity lookup.",
+            "list_clients": "The operation lists only the identity's allowed client set.",
+            "list_projects": "The operation lists only the identity's allowed project set.",
+            "create_document": (
+                "Creation validates a supplied scope and has no hidden entity to look up."
+            ),
+        }
+        hidden_case_tools = {tool for tool, *_ in hidden_to_missing}
+        assert names == hidden_case_tools | set(exceptions)
+        assert all(reason for reason in exceptions.values())
 
         allowed_paths = {endpoint.value for endpoint in (*ReadEndpoint, *WriteEndpoint)}
         assert all(request["path"] in allowed_paths for request in app.kit.fake.requests)
@@ -892,13 +1089,14 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
 
 
 @pytest.mark.anyio
-@pytest.mark.xfail(
-    strict=True,
-    reason="update_document returns INTERNAL for a hidden document instead of matching missing.",
-)
 async def test_A12_hidden_document_update_matches_missing(tmp_path: Path) -> None:
     async with acceptance(tmp_path, scopes={"client_ids": [0], "project_ids": [1]}) as app:
-        app.kit.fake.seed_document(document_id=18, document_client_id=18)
+        app.kit.fake.seed_document(
+            document_id=18,
+            document_client_id=18,
+            document_name="Hidden document",
+            document_content="Existing Markdown",
+        )
         hidden = await app.call(
             "orchestrator",
             "update_document",
@@ -919,9 +1117,28 @@ async def test_A12_hidden_document_update_matches_missing(tmp_path: Path) -> Non
                 "operation_id": "missing-document-update-001",
             },
         )
-        assert hidden.error and missing.error
-        assert hidden.error.code is missing.error.code is ErrorCode.NOT_FOUND
-        assert hidden.error.message == missing.error.message
+        hidden_result = hidden.model_dump()
+        missing_result = missing.model_dump()
+        hidden_result["operation_id"] = None
+        missing_result["operation_id"] = None
+        assert hidden_result == missing_result
+
+
+@pytest.mark.anyio
+async def test_A12_malformed_entity_row_is_internal_without_echoing_content(
+    tmp_path: Path,
+) -> None:
+    private_content = "MALFORMED_ROW_PRIVATE_CONTENT"
+    async with acceptance(tmp_path, scopes={"client_ids": [0], "project_ids": [1]}) as app:
+        app.kit.fake.seed_project(
+            project_id=50,
+            project_client_id=0,
+            project_name=None,
+            project_description=private_content,
+        )
+        result = await app.call("reader", "get_project", {"project_id": 50})
+        assert result.error and result.error.code is ErrorCode.INTERNAL
+        assert private_content not in str(result.model_dump())
 
 
 @pytest.mark.anyio
