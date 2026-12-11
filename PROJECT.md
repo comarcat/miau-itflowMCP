@@ -57,6 +57,7 @@ Nada se ha ejecutado en el servidor del owner más allá de reconocimiento de so
 | [docs/SECURITY.md](docs/SECURITY.md) | Modelo de amenazas y qué queda fuera de él |
 | [docs/ADR-001.md](docs/ADR-001.md) | Por qué se escribió un adaptador propio en lugar de partir de un fork |
 | docs/UAT.md | Casos A01–A18 con sus criterios completos. _Llega a `main` con el instalador_ |
+| [docs/INSTALL-APPROVAL.md](docs/INSTALL-APPROVAL.md) | Qué se instala en el contenedor del owner, qué no se toca, cómo se deshace, y su autorización |
 | [docs/UAT-CHECKLIST.md](docs/UAT-CHECKLIST.md) | El mismo plan ordenado para ejecutar y marcar, con las casillas de los gates G5 y G6 |
 | docs/RUNBOOK.md | Instalar, actualizar, volver atrás y reconocer estados interrumpidos. _Llega a `main` con el instalador_ |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | Qué cambió en cada entrega |

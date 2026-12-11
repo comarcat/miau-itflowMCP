@@ -1,0 +1,111 @@
+# Solicitud de autorización para instalar (tarea 3.2)
+
+Para el owner. Nada de esto se ejecuta hasta que usted escriba su autorización al final.
+
+Actualizado: 2026-12-11
+
+## Qué le estoy pidiendo
+
+Instalar el MCP en el LXC `flow` (10.11.1.30), el mismo contenedor que sirve su ITFlow de
+producción, **en modo solo lectura**, para que usted pueda empezar el UAT.
+
+Hay dos alcances posibles y la diferencia importa:
+
+| | Opción A — solo loopback | Opción B — publicado en la LAN |
+|---|---|---|
+| Qué expone | nada en la red; se accede por túnel SSH | `https://mcp-flow.miautrix.tech:8765` |
+| Usa su certificado de origen | No | Sí |
+| Casos de UAT que habilita | A01, A12 | A01, A12, LAN-1 a LAN-4 |
+| Defectos abiertos que toca | **ninguno** | los tres altos de la revisión de la ronda 5 |
+| Se puede hacer | **ahora** | cuando la ronda 6 pase su revisión |
+
+**Recomiendo la opción A ahora y la B después.** Los tres defectos altos que quedan abiertos
+viven todos en el camino del certificado TLS: un corte a mitad de la rotación puede dejar el
+servicio del MCP caído tras un reinicio, y `uninstall` deja una copia de la clave privada en
+disco. Ninguno toca ITFlow. Pero no hay razón para correr ese riesgo esta noche cuando la
+opción A le habilita las pruebas que de todas formas van primero.
+
+## Qué toca en su contenedor
+
+**Paquetes que hay que instalar** (comprobado hoy por SSH de solo lectura: faltan los tres):
+
+```
+python3-venv   python3-pip   sqlite3
+```
+
+`curl`, `openssl` e `iproute2` ya están. No se instala nada más y no se actualiza nada que
+ya esté.
+
+**Archivos y directorios que se crean:**
+
+| Ruta | Qué es |
+|---|---|
+| `/opt/miautrix-itflow-mcp/` | releases, el entorno virtual y el enlace `current` |
+| `/etc/miautrix-itflow-mcp/` | `server.env`, `network.env`, `identities.toml`, la clave de API de ITFlow |
+| `/var/lib/miautrix-itflow-mcp/` | la base SQLite de operaciones y sus respaldos |
+| `/var/lib/miautrix-itflow-mcp-deploy/` | estado del instalador: cerrojo, punto de retorno, registro de interrupción |
+| `/usr/local/lib/miautrix-itflow-mcp/check-isolation.py` | comprobación de aislamiento del servicio |
+| `/etc/systemd/system/miautrix-itflow-mcp.service` | la unidad |
+| usuario de sistema `miautrix-itflow-mcp` | sin shell, sin login |
+
+**Qué NO se toca, y es deliberado:**
+
+- ITFlow: ni su código, ni su base de datos, ni su configuración, ni su cron, ni Apache.
+- MariaDB: el MCP **no** se conecta a la base de datos. Habla con ITFlow por su API HTTP.
+- Ningún puerto nuevo abierto a la red en la opción A. El MCP escucha en `127.0.0.1:8765`.
+- Club164+, Miau-TTS, Miau-Video y Windmill: fuera del alcance, no se tocan.
+- Nada se escribe en ITFlow. `MCP_READ_ONLY=true` y las herramientas de mutación quedan
+  rechazadas por la propia política, no solo por configuración.
+
+## Consumo
+
+El contenedor tiene 2 vCPU, 1,0 GiB de RAM y 8,9 GB libres. La instalación ocupa unos
+200 MB entre el entorno virtual y las dependencias. El servicio en reposo usa decenas de
+MB. El respaldo de la base ya se corrigió para no pasar de ~24 MB de pico.
+
+## Cómo se deshace
+
+```bash
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py uninstall --yes
+```
+
+Detiene y deshabilita el servicio, borra la unidad, `/opt/miautrix-itflow-mcp`, el usuario
+de sistema y el material TLS. **Lo que deja a propósito:** `/etc/miautrix-itflow-mcp` y
+`/var/lib/miautrix-itflow-mcp`, para que usted conserve la auditoría y las operaciones
+registradas. Se borran a mano cuando usted decida.
+
+Si algo sale mal antes de eso, su snapshot del contenedor es la salida completa. Ya lo tiene
+tomado.
+
+## Lo que usted ya hizo
+
+- [x] Snapshot del contenedor
+- [x] Registro A `mcp-flow.miautrix.tech` en modo DNS only
+- [x] Certificado de origen de Cloudflare, emitido el 2026-12-11 — **solo hace falta para la
+      opción B**
+
+## Lo que falta antes de escribir en ITFlow
+
+Esta instalación **no** habilita escrituras. Para eso hace falta, por separado:
+
+1. Confirmar la decisión D-08 (el orden simulado → solo lectura → respaldo → escrituras
+   limitadas al piloto). Sigue sin confirmar.
+2. Respaldo de ITFlow terminado **y verificado como restaurable**.
+3. El gate G5 del checklist de UAT, firmado por usted.
+
+## Autorización
+
+Escriba aquí su decisión. Sin esto no ejecuto nada.
+
+```
+Autorizo la instalación en modo solo lectura, opción ____ (A o B)
+
+Fecha: ____________        Owner: ____________________
+```
+
+Observaciones o condiciones:
+
+```
+
+
+```
