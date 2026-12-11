@@ -456,11 +456,12 @@ class Runner:
         return errors
 
 
-def _strict_env(path: Path) -> dict[str, str]:
+def _strict_env(system: System, path: Path) -> dict[str, str]:
     result: dict[str, str] = {}
-    if not path.exists():
+    raw = system.read(path)
+    if raw is None:
         return result
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw.decode("utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -1180,7 +1181,7 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
         actions[3:3] = tls_actions
     if was_active:
         actions.append(_service_action(system, True, "restart"))
-        health_env = _strict_env(system.paths.resolve(system.paths.etc / "server.env")) | values
+        health_env = _strict_env(system, system.paths.etc / "server.env") | values
         actions.append(
             Action(
                 "health check", lambda: _health(system, health_env), lambda: None, {"type": "noop"}
@@ -1237,8 +1238,8 @@ def _upgrade(system: System, args: argparse.Namespace) -> None:
     release_name = args.release or system.release_timestamp()
     _check_release_name(release_name)
     release_path = system.paths.base / "releases" / release_name
-    env = _strict_env(system.paths.resolve(system.paths.etc / "server.env"))
-    env.update(_strict_env(system.paths.resolve(system.paths.etc / "deploy.env")))
+    env = _strict_env(system, system.paths.etc / "server.env")
+    env.update(_strict_env(system, system.paths.etc / "deploy.env"))
     was_active = _service_active(system)
     db_path = Path(env.get("MCP_DB_PATH", str(system.paths.state / "state.sqlite3")))
     db_path = _database_path(system, db_path)
@@ -1529,8 +1530,8 @@ def _rollback_actions(
     )
     if was_active:
         actions.append(_service_action(system, True, "start"))
-        env = _strict_env(paths.resolve(paths.etc / "server.env"))
-        env.update(_strict_env(paths.resolve(paths.etc / "deploy.env")))
+        env = _strict_env(system, paths.etc / "server.env")
+        env.update(_strict_env(system, paths.etc / "deploy.env"))
         actions.append(
             Action("health check", lambda: _health(system, env), lambda: None, {"type": "noop"})
         )
@@ -1559,7 +1560,7 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
     target = _resolved_release(paths, system, Path(metadata["previous"]).name)
     database = paths.resolve(
         Path(
-            _strict_env(paths.resolve(paths.etc / "server.env")).get(
+            _strict_env(system, paths.etc / "server.env").get(
                 "MCP_DB_PATH", str(paths.state / "state.sqlite3")
             )
         )
@@ -1607,7 +1608,7 @@ def _status(system: System) -> None:
     paths = system.paths
     current = paths.resolve(paths.base / "current")
     version = system.resolved(current).name if system.is_symlink(current) else "not installed"
-    env = _strict_env(paths.resolve(paths.etc / "deploy.env"))
+    env = _strict_env(system, paths.etc / "deploy.env")
     marker = system.read(paths.metadata / "interrupted.json")
     interrupted = "no"
     if marker is not None:

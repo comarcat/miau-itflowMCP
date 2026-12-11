@@ -18,7 +18,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_FILE_IO_FUNCTIONS = {
-    "_strict_env",
     "_resolved_release",
     "_load_bundle",
     "_actions_for_install",
