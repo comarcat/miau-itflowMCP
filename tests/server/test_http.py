@@ -49,6 +49,7 @@ def _settings() -> Any:
         bind="127.0.0.1",
         allowed_hosts=("127.0.0.1:*", "localhost:*"),
         allowed_origins=("http://trusted.test",),
+        allowed_sources=(),
         credentials=(
             TokenCredential("alpha", hashlib.sha256(b"alpha-token").hexdigest()),
             TokenCredential("beta", hashlib.sha256(b"beta-token").hexdigest()),
@@ -279,6 +280,7 @@ def test_http_server_uses_exact_configured_bind_and_port(monkeypatch) -> None:
     assert server.config.host == "127.0.0.1"
     assert server.config.port == 9321
     assert server.config.access_log is False
+    assert server.config.proxy_headers is False
     from miautrix_itflow_mcp.__main__ import HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
 
     assert server.config.timeout_graceful_shutdown == HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS

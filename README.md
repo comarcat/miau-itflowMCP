@@ -73,7 +73,7 @@ url = "http://127.0.0.1:8765/mcp"
 env_http_headers = { Authorization = "MIAUTRIX_MCP_HTTP_AUTH" }
 ```
 
-Para enlazar una dirección privada LAN, `MCP_BIND` debe ser una dirección específica RFC 1918 para IPv4 o ULA para IPv6. Defina ambas variables `MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`; la clave privada debe tener permisos `0600` en POSIX. Configure explícitamente `MCP_ALLOWED_HOSTS` con el nombre y puerto del certificado y sin comodines en el host. No use `0.0.0.0`, `::` ni direcciones públicas. Uvicorn requiere TLS 1.2 o posterior. El servidor no debe exponerse a Internet ni a través de Cloudflare.
+Para enlazar una dirección privada LAN, `MCP_BIND` debe ser una dirección específica RFC 1918 para IPv4 o ULA para IPv6. Defina ambas variables `MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`; la clave privada debe tener permisos `0600` en POSIX. Configure explícitamente `MCP_ALLOWED_HOSTS` con el nombre y puerto del certificado y sin comodines en el host. Para filtrar las conexiones por dirección de origen, configure `MCP_ALLOWED_SOURCES` con redes privadas estrictas. El servidor usa la dirección real del par TCP e ignora `X-Forwarded-For`. No use `0.0.0.0`, `::` ni direcciones públicas. Uvicorn requiere TLS 1.2 o posterior. El servidor no debe exponerse a Internet ni a través de Cloudflare.
 
 ## Seguridad del contenido
 

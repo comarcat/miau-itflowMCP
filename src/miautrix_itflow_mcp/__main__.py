@@ -119,6 +119,7 @@ def _create_http_server(
         port=settings.port,
         log_level="info",
         access_log=False,
+        proxy_headers=False,
         timeout_graceful_shutdown=graceful_timeout_seconds,
         ssl_certfile=str(settings.tls_cert_file) if settings.tls_cert_file is not None else None,
         ssl_keyfile=str(settings.tls_key_file) if settings.tls_key_file is not None else None,

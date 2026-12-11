@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import hmac
+import ipaddress
 import logging
+import time
 from importlib import import_module
 from pkgutil import iter_modules
 from typing import Any
@@ -22,6 +24,8 @@ from .config import Settings
 from .ports import AppContext
 
 logger = logging.getLogger(__name__)
+_SOURCE_LOG_INTERVAL_SECONDS = 60.0
+_SOURCE_LOG_CACHE_LIMIT = 1024
 
 _request_identity: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "miautrix_itflow_mcp_identity", default=None
@@ -49,6 +53,67 @@ class StaticTokenVerifier(TokenVerifier):
             if hmac.compare_digest(digest, credential.token_sha256):
                 return AccessToken(token=token, client_id=credential.identity_name, scopes=[])
         return None
+
+
+class _AllowedSourceMiddleware:
+    """Filter the socket peer before authentication, Host/Origin checks, or body reads."""
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self.app = app
+        self.networks = settings.allowed_sources
+        self.bind_address: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+        try:
+            self.bind_address = _normalized_ip(settings.bind)
+        except ValueError:
+            self.bind_address = None
+        self._last_logged: dict[str, float] = {}
+
+    def _allowed(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if address.is_loopback or address == self.bind_address:
+            return True
+        return any(
+            address.version == network.version and address in network for network in self.networks
+        )
+
+    def _log_refusal(self, address: str) -> None:
+        now = time.monotonic()
+        last = self._last_logged.get(address)
+        if last is not None and now - last < _SOURCE_LOG_INTERVAL_SECONDS:
+            return
+        if len(self._last_logged) >= _SOURCE_LOG_CACHE_LIMIT:
+            oldest = min(self._last_logged, key=self._last_logged.__getitem__)
+            del self._last_logged[oldest]
+        self._last_logged[address] = now
+        logger.warning("Refused source address %s", address)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        raw_address = client[0] if isinstance(client, tuple) and client else None
+        try:
+            if not isinstance(raw_address, str):
+                raise ValueError("missing peer")
+            address = _normalized_ip(raw_address)
+        except ValueError:
+            self._log_refusal("unknown")
+            await Response(status_code=403)(scope, receive, send)
+            return
+        if not self._allowed(address):
+            self._log_refusal(str(address))
+            await Response(status_code=403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def _normalized_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    address = ipaddress.ip_address(value.strip("[]"))
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+        raise ValueError("scoped peer address")
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
 
 
 class _BearerIdentityMiddleware:
@@ -141,4 +206,5 @@ def create_http_app(mcp: MCPServer, settings: Settings) -> ASGIApp:
     # Keep the SDK middleware stack (including Host/Origin validation) around this route.
     app.routes.insert(0, Route("/mcp", _get_not_supported, methods=["GET"]))
     app.routes.append(Route("/healthz", _healthz, methods=["GET"]))
-    return _BearerIdentityMiddleware(app, StaticTokenVerifier(settings))
+    authenticated = _BearerIdentityMiddleware(app, StaticTokenVerifier(settings))
+    return _AllowedSourceMiddleware(authenticated, settings)
