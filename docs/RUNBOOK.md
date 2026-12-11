@@ -255,7 +255,9 @@ try { $env:MCP_TOKEN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) 
 finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 ```
 
-La salida de `curl` debe ser `{"status":"ok"}`. El `--cacert` es obligatorio: la raíz Origin no está en el almacén del sistema, y sin él `curl` termina con código 60. Que falle sin `--cacert` es la señal de que la raíz **no** quedó instalada globalmente, que es lo que queremos. Genere un token propio para cada cliente con `miautrix-itflow-mcp new-token` en el LXC; la herramienta imprime el bearer y su hash una sola vez. En Claude Code agregue a `.mcp.json` local del proyecto; no lo suba a Git:
+La salida de `curl` debe ser `{"status":"ok"}`. El `--cacert` es obligatorio: la raíz Origin no está en el almacén del sistema, y sin él `curl` termina con código 60. Que falle sin `--cacert` es la señal de que la raíz **no** quedó instalada globalmente, que es lo que queremos.
+
+**Use el `curl` de Git para Windows o el de WSL, no el `curl.exe` del sistema.** El de Windows usa Schannel, que interpreta `--cacert` de otra manera y puede terminar en 60 con `revocation status is unknown` aunque todo esté bien. Esto solo afecta a esta comprobación manual: Claude Code valida con el OpenSSL de Node y Codex con rustls, y ninguno de los dos pasa por Schannel. El certificado de origen de Cloudflare sí publica OCSP (`ocsp.cloudflare.com`) y CRL (`crl.cloudflare.com`), así que la revocación es verificable desde un equipo con salida a Internet. Genere un token propio para cada cliente con `miautrix-itflow-mcp new-token` en el LXC; la herramienta imprime el bearer y su hash una sola vez. En Claude Code agregue a `.mcp.json` local del proyecto; no lo suba a Git:
 
 ```json
 {
