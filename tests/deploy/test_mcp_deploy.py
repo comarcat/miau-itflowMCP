@@ -45,6 +45,7 @@ from deploy.mcp_deploy import (  # noqa: E402
     _configure,
     _file_action,
     _parser,
+    _prune,
     _rollback_actions,
     _upgrade_actions,
     main,
@@ -747,6 +748,44 @@ def test_clear_interrupted_only_removes_marker(tmp_path: Path) -> None:
     assert main(["clear-interrupted"], system=fake) == 0
     assert not paths.resolve(paths.metadata / "interrupted.json").exists()
     assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_prune_keeps_current_previous_and_deletes_backup_as_service_user(
+    tmp_path: Path,
+) -> None:
+    paths = Paths(root=tmp_path / "prune")
+    releases = paths.resolve(paths.base / "releases")
+    releases.mkdir(parents=True)
+    (paths.resolve(paths.metadata / "releases")).mkdir(parents=True)
+    (paths.resolve(paths.state / "backups")).mkdir(parents=True)
+    for name in ("current", "previous", "recent", "old"):
+        release = releases / name
+        release.mkdir()
+    paths.resolve(paths.base / "current").write_bytes(
+        b"FAKE-SYMLINK:/opt/miautrix-itflow-mcp/releases/current"
+    )
+    (paths.resolve(paths.metadata / "releases/current.json")).write_text(
+        json.dumps({"previous": "/opt/miautrix-itflow-mcp/releases/previous"}),
+        encoding="utf-8",
+    )
+    backup = paths.resolve(paths.state / "backups/old.sqlite3")
+    backup.write_bytes(b"fake backup")
+    digest = hashlib.sha256(backup.read_bytes()).hexdigest()
+    (paths.resolve(paths.metadata / "releases/old.json")).write_text(
+        json.dumps({"backup": "old.sqlite3", "sha256": digest}), encoding="utf-8"
+    )
+    os.utime(releases / "current", (1_700_000_004, 1_700_000_004))
+    os.utime(releases / "previous", (1_700_000_003, 1_700_000_003))
+    os.utime(releases / "recent", (1_700_000_002, 1_700_000_002))
+    os.utime(releases / "old", (1_700_000_001, 1_700_000_001))
+
+    fake = FakeSystem(paths)
+    _prune(fake, keep=1)
+
+    assert {path.name for path in releases.iterdir()} == {"current", "previous"}
+    assert not backup.exists()
+    assert not paths.resolve(paths.metadata / "releases/old.json").exists()
+    assert fake.database_users == ["miautrix-itflow-mcp"]
 
 
 @pytest.mark.parametrize("interrupt", ["keyboard", "sigterm"])

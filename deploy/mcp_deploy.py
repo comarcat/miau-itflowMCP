@@ -211,6 +211,19 @@ class System:
     def is_symlink(self, path: Path) -> bool:
         return path.is_symlink()
 
+    def resolve_link(self, path: Path) -> Path:
+        link = self.paths.resolve(path)
+        if link.is_symlink():
+            target = Path(os.readlink(link))
+            candidate = target if target.is_absolute() else link.parent / target
+            return candidate.resolve()
+        marker = self.read(path)
+        prefix = b"FAKE-SYMLINK:"
+        if marker is not None and marker.startswith(prefix):
+            target = Path(marker[len(prefix) :].decode("utf-8"))
+            return self.paths.resolve(target)
+        raise DeployError(f"Expected a release symlink at {path}.")
+
     def remove_external_file(self, path: Path) -> None:
         path.unlink(missing_ok=True)
 
@@ -1421,9 +1434,10 @@ def _upgrade_actions(
 def _prune(system: System, keep: int) -> None:
     releases_path = system.paths.base / "releases"
     releases = system.paths.resolve(releases_path)
-    if not system.path_exists(releases_path):
+    if not system.path_exists(releases):
         return
-    current = system.resolved(system.paths.resolve(system.paths.base / "current"), strict=True)
+    current = system.resolve_link(system.paths.base / "current")
+    current_release = system.paths.base / "current"
     directories = sorted(system.list_dirs(releases), key=system.modification_time, reverse=True)
     previous = current
     current_metadata = system.read(system.paths.metadata / "releases" / f"{current.name}.json")
@@ -1437,23 +1451,22 @@ def _prune(system: System, keep: int) -> None:
     retain = {current, previous, *directories[:keep]}
     for release in directories:
         if release not in retain:
-            system.remove_tree(system.paths.base / "releases" / release.name)
             meta_path = system.paths.metadata / "releases" / f"{release.name}.json"
             raw_meta = system.read(meta_path)
             if raw_meta is not None:
-                try:
-                    metadata = json.loads(raw_meta)
-                    backup_name = metadata.get("backup")
-                    backup_digest = metadata.get("sha256")
-                    if (
-                        isinstance(backup_name, str)
-                        and Path(backup_name).name == backup_name
-                        and isinstance(backup_digest, str)
-                    ):
-                        system.delete_backup(current, backup_name, backup_digest)
-                except (DeployError, TypeError, ValueError):
-                    pass
+                metadata = json.loads(raw_meta)
+                backup_name = metadata.get("backup")
+                backup_digest = metadata.get("sha256")
+                if (backup_name is not None or backup_digest is not None) and (
+                    not isinstance(backup_name, str)
+                    or Path(backup_name).name != backup_name
+                    or not isinstance(backup_digest, str)
+                ):
+                    raise DeployError("Unsafe backup identity in release metadata.")
+                if isinstance(backup_name, str) and isinstance(backup_digest, str):
+                    system.delete_backup(current_release, backup_name, backup_digest)
             system.remove_file(meta_path)
+            system.remove_tree(system.paths.base / "releases" / release.name)
 
 
 def _rollback_actions(
