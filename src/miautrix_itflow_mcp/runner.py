@@ -415,6 +415,9 @@ class OperationRunner:
         final_entity_id: int | None = None
         status = "succeeded"
         error: AppError | None = None
+        # True only while the write of the LAST step is confirmed: an error after that can
+        # only be about recording it, so ok=True (pending) is truthful. An error with an
+        # earlier step confirmed leaves later steps unknown, which is never ok.
         write_confirmed = False
         warnings: tuple[str, ...] = ()
         try:
@@ -458,7 +461,7 @@ class OperationRunner:
                             )
                             raise _unknown_error(known)
                         final = found
-                        write_confirmed = True
+                        write_confirmed = step is plan.steps[-1]
                         warnings = _clean((*warnings, *found.warnings))
                         if not found.verified:
                             verification = Verification.PENDING
@@ -514,7 +517,7 @@ class OperationRunner:
                             await self.database.set_status(identity.name, operation_id, "unknown")
                         raise _unknown_error() from None
 
-                    write_confirmed = True
+                    write_confirmed = step is plan.steps[-1]
                     inserted_id = written.insert_id
                     result_id = inserted_id or _result_entity_id(step.body)
                     hinted = VerifiedEntity(result_id, {}) if result_id is not None else None
