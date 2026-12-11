@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import fields, replace
-from typing import Any, cast
+from dataclasses import replace
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
@@ -93,7 +93,10 @@ class _CompleteTask(_TaskId):
     evidence: StrictStr = Field(
         min_length=1,
         max_length=10000,
-        description="Required internal evidence, at most 10,000 characters; do not include customer secrets.",
+        description=(
+            "Required internal evidence, at most 10,000 characters; do not include customer "
+            "secrets."
+        ),
     )
     operation_id: OperationId = Field(
         description="Stable idempotency ID; reuse it after an uncertain result."
@@ -111,22 +114,13 @@ def _verified(
     verified: bool = True,
     warnings: tuple[str, ...] = (),
 ) -> VerifiedEntity:
-    """Use the warning-enabled contract while remaining compatible with its pre-merge shape."""
-    available = {item.name for item in fields(VerifiedEntity)}
-    extras: dict[str, Any] = {}
-    if "verified" in available:
-        extras["verified"] = verified
-    if "warnings" in available:
-        extras["warnings"] = warnings
-    factory = cast(Any, VerifiedEntity)
-    return cast(VerifiedEntity, factory(entity_id, data, **extras))
+    """Build the warning-enabled write result contract."""
+    return VerifiedEntity(entity_id, data, verified=verified, warnings=warnings)
 
 
 def _read_warnings(outcome: ReadOutcome, warnings: tuple[str, ...]) -> ReadOutcome:
-    """Attach fixed read notices when the warning-enabled contract is merged."""
-    if "warnings" not in {item.name for item in fields(ReadOutcome)}:
-        return outcome
-    return cast(ReadOutcome, cast(Any, replace)(outcome, warnings=warnings))
+    """Attach fixed read notices to an immutable outcome."""
+    return replace(outcome, warnings=warnings)
 
 
 def _not_found() -> AppError:
@@ -173,7 +167,12 @@ async def _read_task_ticket_authorized(
     task = await _read_task(app, task_id)
     ticket = await _read_ticket(app, task.task_ticket_id)
     app.policy.authorize_scope(identity, tool, ticket.scope())
-    task.scope(ticket)  # Verify that the task row and its ticket join agree.
+    try:
+        task.scope(ticket)  # Verify that the task row and its ticket join agree.
+    except ValueError:
+        raise AppError(
+            ErrorCode.INTERNAL, "ITFlow returned inconsistent task scope data."
+        ) from None
     return task, ticket
 
 
@@ -283,7 +282,9 @@ async def _create_task(app: AppContext, args: _CreateTask) -> ToolResult:
             if written.insert_id is None:
                 raise AppError(ErrorCode.INTERNAL, "ITFlow did not return the new task ID.")
             current = await _read_task(app, written.insert_id)
-            _task_scope = current.scope(await _read_ticket(app, current.task_ticket_id))
+            current_ticket = await _read_ticket(app, current.task_ticket_id)
+            app.policy.authorize_scope(identity, ToolName.CREATE_TASK, current_ticket.scope())
+            current.scope(current_ticket)
             differences = _task_differences(current, body)
             return _verified(
                 current.task_id, current.to_data(), verified=not differences, warnings=differences
@@ -411,12 +412,21 @@ async def _update_task(app: AppContext, args: _UpdateTask) -> ToolResult:
             return _verified(current.task_id, current.to_data())
 
         async def precheck() -> None:
-            if args.expected_updated_at is not None:
-                latest, _latest_ticket = await _read_task_ticket_authorized(
-                    app, identity, ToolName.UPDATE_TASK, task.task_id
+            latest, latest_ticket = await _read_task_ticket_authorized(
+                app, identity, ToolName.UPDATE_TASK, task.task_id
+            )
+            if latest.is_completed:
+                raise AppError(ErrorCode.PRECONDITION_FAILED, "Completed tasks cannot be updated.")
+            if not _active_ticket(latest_ticket):
+                raise AppError(
+                    ErrorCode.PRECONDITION_FAILED,
+                    "Tasks on resolved or closed tickets cannot be updated.",
                 )
-                if latest.task_updated_at != args.expected_updated_at:
-                    raise AppError(ErrorCode.CONFLICT, "Task changed since expected_updated_at.")
+            if (
+                args.expected_updated_at is not None
+                and latest.task_updated_at != args.expected_updated_at
+            ):
+                raise AppError(ErrorCode.CONFLICT, "Task changed since expected_updated_at.")
 
         return Plan(
             "task",
@@ -593,13 +603,17 @@ async def _request_approval(app: AppContext, args: _RequestApproval) -> ToolResu
         }
 
         async def matching_after_write() -> list[Approval]:
-            current = await _read_task(app, task.task_id)
+            current, _ticket = await _read_task_ticket_authorized(
+                app, identity, ToolName.REQUEST_APPROVAL, task.task_id
+            )
             return _matching_pending_approvals(current, approver)
 
         async def verify(written: Any) -> VerifiedEntity:
             if written.insert_id is None:
                 raise AppError(ErrorCode.INTERNAL, "ITFlow did not return the approval ID.")
-            current = await _read_task(app, task.task_id)
+            current, _ticket = await _read_task_ticket_authorized(
+                app, identity, ToolName.REQUEST_APPROVAL, task.task_id
+            )
             approval = next(
                 (item for item in current.approvals if item.approval_id == written.insert_id),
                 None,
@@ -654,9 +668,7 @@ async def _prepare_project_closure(app: AppContext, args: _ProjectId) -> ToolRes
         if not rows:
             raise _not_found()
         project = Project.from_api(rows[0])
-        app.policy.authorize_scope(
-            identity, ToolName.PREPARE_PROJECT_CLOSURE, project.scope()
-        )
+        app.policy.authorize_scope(identity, ToolName.PREPARE_PROJECT_CLOSURE, project.scope())
         if project.project_id != args.project_id:
             raise _not_found()
 
@@ -670,7 +682,8 @@ async def _prepare_project_closure(app: AppContext, args: _ProjectId) -> ToolRes
         if len(visible_tickets) > _MAX_TICKETS_PER_CLOSURE:
             raise AppError(
                 ErrorCode.PRECONDITION_FAILED,
-                "Closure checks support at most 100 visible project tickets; review larger projects in ITFlow.",
+                "Closure checks support at most 100 visible project tickets; "
+                "review larger projects in ITFlow.",
             )
         blockers: list[dict[str, Any]] = []
         task_count = 0
@@ -688,7 +701,8 @@ async def _prepare_project_closure(app: AppContext, args: _ProjectId) -> ToolRes
             if task_count > _MAX_TASKS_PER_CLOSURE:
                 raise AppError(
                     ErrorCode.PRECONDITION_FAILED,
-                    "Closure checks support at most 1,000 visible tasks; review larger projects in ITFlow.",
+                    "Closure checks support at most 1,000 visible tasks; "
+                    "review larger projects in ITFlow.",
                 )
             for task in tasks:
                 task_scope = task.scope(ticket)
@@ -714,7 +728,9 @@ async def _prepare_project_closure(app: AppContext, args: _ProjectId) -> ToolRes
                         }
                     )
         data = {"ready": not blockers and not hidden_items, "missing": blockers}
-        warnings = ("Some information is not available with your permissions.",) if hidden_items else ()
+        warnings = (
+            ("Some information is not available with your permissions.",) if hidden_items else ()
+        )
         outcome = ReadOutcome.single("project_closure", project.project_id, data, project.scope())
         return _read_warnings(outcome, warnings)
 
@@ -754,7 +770,9 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         ToolName.LIST_TASKS,
         _TicketId,
         list_tasks,
-        description=f"List a ticket's tasks in ITFlow order, including approval states. {untrusted}",
+        description=(
+            f"List a ticket's tasks in ITFlow order, including approval states. {untrusted}"
+        ),
         destructive=False,
     )
     register_tool(
@@ -763,7 +781,10 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         ToolName.GET_APPROVAL_STATUS,
         _TaskId,
         approval_status,
-        description=f"Read every approval for a task and whether it can be completed; the owner settles declined gates in ITFlow. {untrusted}",
+        description=(
+            f"Read every approval for a task and whether it can be completed; the owner settles "
+            f"declined gates in ITFlow. {untrusted}"
+        ),
         destructive=False,
     )
     register_tool(
@@ -772,7 +793,10 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         ToolName.CREATE_TASK,
         _CreateTask,
         create,
-        description=f"Add a task to an open ticket; review it in ITFlow. {untrusted}",
+        description=(
+            f"Add a task to an open ticket. If the result is outcome_unknown, reuse the same "
+            f"operation_id to reconcile; review it in ITFlow. {untrusted}"
+        ),
         destructive=False,
     )
     register_tool(
@@ -781,7 +805,11 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         ToolName.UPDATE_TASK,
         _UpdateTask,
         update,
-        description=f"Change an open task; review the stored values in ITFlow. {untrusted}",
+        description=(
+            f"Change an open task; omit fields to leave them unchanged. If the result is "
+            f"outcome_unknown, reuse the same operation_id to reconcile; review values in "
+            f"ITFlow. {untrusted}"
+        ),
         destructive=True,
     )
     register_tool(
@@ -790,7 +818,11 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         ToolName.COMPLETE_TASK,
         _CompleteTask,
         complete,
-        description=f"Record internal evidence and complete a task only after approvals are clear; review both steps in ITFlow. {untrusted}",
+        description=(
+            f"Record internal evidence and complete a task only after approvals are clear. If "
+            f"the result is outcome_unknown, reuse the same operation_id to reconcile both "
+            f"steps; review them in ITFlow. {untrusted}"
+        ),
         destructive=True,
     )
     register_tool(
@@ -800,8 +832,10 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         _RequestApproval,
         approval,
         description=(
-            f"Request internal specific approval from the configured agent. The owner decides in ITFlow; "
-            f"the tool cannot approve or decline. {untrusted}"
+            f"Request internal specific approval from the configured agent. If the result is "
+            f"outcome_unknown, reuse the same operation_id to reconcile. Tell the owner "
+            f"that this approval is waiting: ITFlow may not notify them. It can only be "
+            f"approved in the ITFlow UI. The tool cannot approve or decline. {untrusted}"
         ),
         destructive=False,
     )
@@ -812,8 +846,9 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         _ProjectId,
         closure,
         description=(
-            f"Check up to 100 tickets in a project for open tickets, open tasks, pending or declined approvals. "
-            f"An unreadable check is not ready; the owner closes the project in ITFlow. {untrusted}"
+            f"Check up to 100 tickets and 1,000 tasks in a project for open tickets, open "
+            f"tasks, pending or declined approvals. An unreadable check is not ready; the "
+            f"owner closes the project in ITFlow. {untrusted}"
         ),
         destructive=False,
     )
