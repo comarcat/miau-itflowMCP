@@ -187,20 +187,25 @@ class OperationRunner:
             try:
                 async with asyncio.timeout_at(replay_deadline):
                     prior = await self.database.lookup(identity.name, operation_id)
-            except TimeoutError:
-                unknown = _unknown_error()
+            except Exception:
+                history_error = AppError(
+                    ErrorCode.INTERNAL,
+                    "Operation history is unavailable. No request was sent; retry safely with "
+                    "the same operation ID.",
+                    retryable=True,
+                )
                 await self._audit_before_deadline(
                     replay_deadline,
                     identity,
                     tool,
                     operation_id,
                     payload_hash,
-                    "unknown",
-                    unknown,
+                    "failed",
+                    history_error,
                     started,
                     None,
                 )
-                return ToolResult.failure(unknown, operation_id)
+                return ToolResult.failure(history_error, operation_id)
             if prior is not None:
                 scope = _scope_from_record(prior)
                 if prior["payload_hash"] != payload_hash:
@@ -241,19 +246,24 @@ class OperationRunner:
                             identity.name, operation_id
                         )
                 except Exception:
-                    unknown = _unknown_error()
+                    history_error = AppError(
+                        ErrorCode.INTERNAL,
+                        "Operation history is unavailable. No request was sent; retry safely "
+                        "with the same operation ID.",
+                        retryable=True,
+                    )
                     await self._audit_before_deadline(
                         replay_deadline,
                         identity,
                         tool,
                         operation_id,
                         payload_hash,
-                        "unknown",
-                        unknown,
+                        "failed",
+                        history_error,
                         started,
                         scope,
                     )
-                    return ToolResult.failure(unknown, operation_id, stored_warnings)
+                    return ToolResult.failure(history_error, operation_id, stored_warnings)
             if attempted_before_prepare:
                 plan: Plan | None = None
                 scope_authorized = False

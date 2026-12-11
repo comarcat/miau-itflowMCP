@@ -199,6 +199,58 @@ async def test_denied_and_unauthenticated_calls_are_audited(tmp_path):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("failure_point", ["lookup", "step_history"])
+async def test_unavailable_operation_history_is_not_reported_as_unknown(tmp_path, failure_point):
+    api = API()
+    db = Database(tmp_path / f"history-{failure_point}.sqlite")
+    await db.start()
+    if failure_point == "step_history":
+        payload = {"project_name": "synthetic"}
+        await db.reserve(
+            "fake-orchestrator",
+            "history-op",
+            ToolName.CREATE_PROJECT.value,
+            _payload_hash(ToolName.CREATE_PROJECT, payload),
+            {"client_id": 0, "project_id": None, "ticket_id": None},
+            {
+                "identity": "fake-orchestrator",
+                "tool": ToolName.CREATE_PROJECT.value,
+                "operation_id": "history-op",
+                "outcome": "failed",
+                "correlation_id": "history-op",
+                "duration_ms": 0,
+                "audit_key": "history-seed",
+            },
+        )
+        await db.set_status("fake-orchestrator", "history-op", "failed", retryable=1)
+
+        async def broken_history(*args, **kwargs):
+            raise sqlite3.OperationalError("synthetic history failure")
+
+        db.has_attempted_step = broken_history
+    else:
+        async def broken_lookup(*args, **kwargs):
+            raise sqlite3.OperationalError("synthetic lookup failure")
+
+        db.lookup = broken_lookup
+    runner = OperationRunner(Identities(), Policy(), api, db)
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT,
+        "history-op",
+        {"project_name": "synthetic"},
+        lambda identity, ref: asyncio.sleep(0, result=build_plan(api)),
+    )
+    assert not result.ok
+    assert result.error.code is ErrorCode.INTERNAL
+    assert result.error.retryable is True
+    assert "No request was sent" in result.error.message
+    assert "same operation ID" in result.error.message
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
 async def test_A10_A17_many_concurrent_same_operation_posts_once_and_mismatch_rejected(tmp_path):
     api = API()
     api.release.set()
