@@ -9,6 +9,7 @@ import os
 import sqlite3
 import sys
 import threading
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,19 @@ def _now() -> str:
 
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+
+
+def load_warnings(raw: str | None) -> tuple[str, ...]:
+    """Parse stored warnings; anything unreadable counts as none."""
+    if not raw:
+        return ()
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(value, list):
+        return ()
+    return tuple(item for item in value if isinstance(item, str))
 
 
 class Database:
@@ -282,6 +296,7 @@ class Database:
             "entity_type",
             "entity_id",
             "verification",
+            "warnings_json",
         }
         assignments = {key: value for key, value in fields.items() if key in allowed}
         if status in {"pending", "succeeded"}:
@@ -305,9 +320,20 @@ class Database:
         entity_id: int | None = None,
         result: dict[str, Any] | None = None,
         project_id: int | None = None,
+        verified: bool = True,
+        warnings: Sequence[str] = (),
     ) -> None:
         await asyncio.to_thread(
-            self._set_step, identity, op_id, name, status, entity_id, result, project_id
+            self._set_step,
+            identity,
+            op_id,
+            name,
+            status,
+            entity_id,
+            result,
+            project_id,
+            verified,
+            tuple(warnings),
         )
 
     def _set_step(
@@ -319,6 +345,8 @@ class Database:
         entity_id: int | None,
         result: dict[str, Any] | None,
         project_id: int | None,
+        verified: bool,
+        warnings: tuple[str, ...],
     ) -> None:
         with self._guard:
             db = self._db()
@@ -331,10 +359,12 @@ class Database:
             try:
                 db.execute(
                     "INSERT INTO operation_steps("
-                    "identity,operation_id,step_name,status,entity_id,result_json) "
-                    "VALUES(?,?,?,?,?,?) ON CONFLICT(identity,operation_id,step_name) "
+                    "identity,operation_id,step_name,status,entity_id,result_json,"
+                    "verified,warnings_json) "
+                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(identity,operation_id,step_name) "
                     "DO UPDATE SET status=excluded.status,entity_id=excluded.entity_id,"
-                    "result_json=excluded.result_json",
+                    "result_json=excluded.result_json,verified=excluded.verified,"
+                    "warnings_json=excluded.warnings_json",
                     (
                         identity,
                         op_id,
@@ -342,6 +372,8 @@ class Database:
                         status,
                         entity_id,
                         json.dumps(result) if result is not None else None,
+                        int(verified),
+                        json.dumps(list(warnings)) if warnings else None,
                     ),
                 )
                 if recorded_project is not None:
@@ -381,16 +413,23 @@ class Database:
             row = (
                 self._db()
                 .execute(
-                    "SELECT entity_id,result_json FROM operation_steps "
+                    "SELECT entity_id,result_json,verified,warnings_json FROM operation_steps "
                     "WHERE identity=? AND operation_id=? AND step_name=? "
                     "AND status IN ('written','succeeded')",
                     (identity, op_id, name),
                 )
                 .fetchone()
             )
-            if row is None:
-                return None
-            return {"entity_id": row[0], "data": json.loads(row[1]) if row[1] else None}
+            return None if row is None else self._step_row(row)
+
+    @staticmethod
+    def _step_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "entity_id": row[0],
+            "data": json.loads(row[1]) if row[1] else None,
+            "verified": bool(row[2]),
+            "warnings": load_warnings(row[3]),
+        }
 
     async def audit(self, **fields: Any) -> None:
         await asyncio.to_thread(self._audit, fields)
@@ -434,16 +473,14 @@ class Database:
             row = (
                 self._db()
                 .execute(
-                    "SELECT entity_id,result_json FROM operation_steps "
+                    "SELECT entity_id,result_json,verified,warnings_json FROM operation_steps "
                     "WHERE identity=? AND operation_id=? AND status IN ('written','succeeded') "
                     "ORDER BY rowid DESC LIMIT 1",
                     (identity, op_id),
                 )
                 .fetchone()
             )
-            if row is None:
-                return None
-            return {"entity_id": row[0], "data": json.loads(row[1]) if row[1] else None}
+            return None if row is None else self._step_row(row)
 
     async def audit_call(self, **fields: Any) -> None:
         await self.audit(**fields)
