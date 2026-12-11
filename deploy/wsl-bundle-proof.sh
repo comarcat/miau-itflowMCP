@@ -3,11 +3,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UV=uv
-command -v "$UV" >/dev/null 2>&1 || UV=uv.exe
-command -v "$UV" >/dev/null 2>&1 || {
-  echo "uv (or uv.exe on the Windows PATH) must be available." >&2
-  exit 1
-}
+if ! command -v "$UV" >/dev/null 2>&1; then
+  TOOLS="$ROOT/dist/wsl-proof-tools"
+  python3 -m venv "$TOOLS"
+  "$TOOLS/bin/python" -m pip install --disable-pip-version-check uv
+  PATH="$TOOLS/bin:$PATH"
+  export PATH
+fi
 WORK="$(mktemp -d "$ROOT/dist/wsl-proof.XXXXXX")"
 CONFIG_WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK" "$CONFIG_WORK"' EXIT
@@ -58,4 +60,62 @@ if MCP_TRANSPORT=invalid "$CLI" check; then
   echo "Invalid configuration unexpectedly passed check." >&2
   exit 1
 fi
+cat > "$WORK/prove_database_helper.py" <<'PY'
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+helper = Path(sys.argv[1])
+with tempfile.TemporaryDirectory(prefix="mcp-db-helper-proof-") as temporary:
+    state = Path(temporary) / "state"
+    state.mkdir(mode=0o700)
+    database = state / "state.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("CREATE TABLE audit (value TEXT)")
+    connection.execute("INSERT INTO audit VALUES ('before')")
+    connection.execute("PRAGMA user_version=4")
+    connection.commit()
+
+    def run(operation: str, *arguments: str) -> str:
+        result = subprocess.run(
+            ["python3", "-I", str(helper), operation, "--state-dir", str(state), *arguments],
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        return result.stdout
+
+    run("init")
+    backup = json.loads(
+        run("backup", "--database", str(database), "--name", "wal-proof.sqlite3")
+    )
+    connection.execute("INSERT INTO audit VALUES ('after')")
+    connection.commit()
+    run(
+        "restore",
+        "--database",
+        str(database),
+        "--name",
+        backup["name"],
+        "--sha256",
+        backup["sha256"],
+    )
+    values = sqlite3.connect(database).execute("SELECT value FROM audit ORDER BY rowid").fetchall()
+    assert values == [("before",)]
+    assert backup["schema"] == 4 and len(backup["sha256"]) == 64
+    linked = state / "linked.sqlite3"
+    linked.symlink_to(database)
+    refused = subprocess.run(
+        ["python3", "-I", str(helper), "schema", "--state-dir", str(state), "--database", str(linked)],
+        text=True,
+        capture_output=True,
+    )
+    assert refused.returncode != 0
+print("Database helper WAL backup/restore, schema, checksum and symlink refusal passed.")
+PY
+python3 -I "$WORK/prove_database_helper.py" "$BUNDLE/deploy/database_helper.py"
 echo "Offline bundle proof passed (help, new-token, valid check, invalid check)."

@@ -346,32 +346,41 @@ Contenido del cron:
 15 2 * * * root /usr/local/sbin/backup-miautrix-itflow-mcp-state
 ```
 
-Copie las copias a almacenamiento protegido fuera del LXC usando el mecanismo de respaldo del owner. Este comando no cifra el archivo; aplique el cifrado del almacenamiento según el procedimiento del owner. El helper emite el SHA256 y comprueba integridad al crear/restaurar una copia.
+Copie las copias a almacenamiento protegido fuera del LXC usando el mecanismo de respaldo del owner. Este comando no cifra el archivo; aplique el cifrado del almacenamiento según el procedimiento del owner. El helper emite SHA256 y verifica integridad al crear/restaurar una copia.
 
-```bash
-sudo install -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0600 /var/backups/miautrix-itflow-mcp/state-AAAA-MM-DD.sqlite3 /var/lib/miautrix-itflow-mcp/backups/check.sqlite3
-sudo runuser -u miautrix-itflow-mcp -- sqlite3 /var/lib/miautrix-itflow-mcp/backups/check.sqlite3 'PRAGMA integrity_check;'
-```
-
-Para restaurar, detenga servicio, conserve la base actual y restaure como usuario del servicio:
+Para restaurar, obtenga el archivo de respaldo desde almacenamiento protegido y colóquelo en `/tmp` fuera del directorio de estado. Ejecute todos los comandos en el LXC:
 
 ```bash
 sudo systemctl stop miautrix-itflow-mcp.service
-sudo install -d -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0700 /var/lib/miautrix-itflow-mcp/backups
-sudo install -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0600 /var/backups/miautrix-itflow-mcp/state-AAAA-MM-DD.sqlite3 /var/lib/miautrix-itflow-mcp/backups/restore.sqlite3
-sudo runuser -u miautrix-itflow-mcp -- sqlite3 /var/lib/miautrix-itflow-mcp/state.sqlite3 ".backup '/var/lib/miautrix-itflow-mcp/state.before-restore.sqlite3'"
-sudo runuser -u miautrix-itflow-mcp -- sqlite3 /var/lib/miautrix-itflow-mcp/state.sqlite3 ".restore '/var/lib/miautrix-itflow-mcp/backups/restore.sqlite3'"
-sudo runuser -u miautrix-itflow-mcp -- sqlite3 /var/lib/miautrix-itflow-mcp/state.sqlite3 'PRAGMA integrity_check;'
-sudo chown miautrix-itflow-mcp:miautrix-itflow-mcp /var/lib/miautrix-itflow-mcp/state.sqlite3
-sudo chmod 0600 /var/lib/miautrix-itflow-mcp/state.sqlite3
+sudo cp /ruta/protegida/state-AAAA-MM-DD.sqlite3 /tmp/restore.sqlite3
+sudo chmod 0644 /tmp/restore.sqlite3
+sudo runuser -u miautrix-itflow-mcp -- cp /tmp/restore.sqlite3 /var/lib/miautrix-itflow-mcp/backups/restore.sqlite3
+sudo sha256sum /tmp/restore.sqlite3
+sudo runuser -u miautrix-itflow-mcp -- /opt/miautrix-itflow-mcp/current/venv/bin/python -I /usr/local/lib/miautrix-itflow-mcp/database-helper.py integrity --state-dir /var/lib/miautrix-itflow-mcp --database /var/lib/miautrix-itflow-mcp/backups/restore.sqlite3
+sudo runuser -u miautrix-itflow-mcp -- /opt/miautrix-itflow-mcp/current/venv/bin/python -I /usr/local/lib/miautrix-itflow-mcp/database-helper.py backup --state-dir /var/lib/miautrix-itflow-mcp --database /var/lib/miautrix-itflow-mcp/state.sqlite3 --name "before-manual-restore-$(date -u +%Y%m%d%H%M%S).sqlite3"
+sudo runuser -u miautrix-itflow-mcp -- /opt/miautrix-itflow-mcp/current/venv/bin/python -I /usr/local/lib/miautrix-itflow-mcp/database-helper.py restore --state-dir /var/lib/miautrix-itflow-mcp --database /var/lib/miautrix-itflow-mcp/state.sqlite3 --name restore.sqlite3 --sha256 SHA256_FROM_PREVIOUS_COMMAND
+sudo runuser -u miautrix-itflow-mcp -- /opt/miautrix-itflow-mcp/current/venv/bin/python -I /usr/local/lib/miautrix-itflow-mcp/database-helper.py integrity --state-dir /var/lib/miautrix-itflow-mcp --database /var/lib/miautrix-itflow-mcp/state.sqlite3
 sudo systemctl start miautrix-itflow-mcp.service
+sudo systemctl is-active --quiet miautrix-itflow-mcp.service
+curl --fail --silent http://127.0.0.1:8765/healthz
 ```
+
+Use the SHA256 printed by the preceding `sha256sum` command in place of `SHA256_FROM_PREVIOUS_COMMAND`. The helper verifies that checksum and runs SQLite `integrity_check` before atomically replacing the database. Check `/healthz` using the configured TLS scheme and CA instead when MCP is in LAN/TLS mode.
 
 El respaldo de SQLite no respalda ITFlow. Haga y verifique por separado el backup de ITFlow requerido por su checklist de mantenimiento antes del piloto.
 
 ## Actualizar y volver atrás
 
-Transfiera y revise una nueva release bundle. El script deja servicio parado antes del backup consistente y el backup se ejecuta con `sqlite3` como usuario de servicio:
+Antes de cada `install`, `configure`, `upgrade` o `rollback`, cree una snapshot del LXC y confirme que puede restaurarla. Si la máquina pierde energía durante una operación, el marcador se muestra con `status`; el MCP rechaza nuevas operaciones hasta que el owner restaure la snapshot o revise manualmente el servidor y use este comando para retirar únicamente el marcador:
+
+```bash
+sudo python3 -I /ruta/release/deploy/mcp_deploy.py status
+sudo python3 -I /ruta/release/deploy/mcp_deploy.py clear-interrupted
+```
+
+`clear-interrupted` no repara archivos, base de datos ni estado del servicio. Úselo solo después de comprobar manualmente esos estados.
+
+Transfiera y revise una nueva release bundle. El deployer detiene el servicio antes de crear una copia consistente con SQLite backup API como usuario de servicio:
 
 ```bash
 cd /ruta/miautrix-itflow-mcp-nueva
