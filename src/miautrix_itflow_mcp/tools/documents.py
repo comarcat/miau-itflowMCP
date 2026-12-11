@@ -215,7 +215,7 @@ async def _read(app: AppContext, args: _ListArgs) -> ToolResult:
             rows = await app.api.read(ReadEndpoint.DOCUMENTS, params)
             documents = _api_rows(rows)
             if not documents or not _search_match(documents[0], args.search):
-                raise AppError(ErrorCode.NOT_FOUND, "The requested document was not found.")
+                raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
             document = documents[0]
             return ReadOutcome.single(
                 "document", document.document_id, document.to_data(), document.scope()
@@ -388,13 +388,13 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             raise AppError(ErrorCode.INVALID_INPUT, "At least one document field must be supplied.")
         rows = await app.api.read(ReadEndpoint.DOCUMENTS, {"document_id": args.document_id})
         if not rows:
-            raise AppError(ErrorCode.NOT_FOUND, "The requested document was not found.")
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
         raw = rows[0]
         document = _safe_document(raw)
         scope = document.scope()
         app.policy.authorize_scope(identity, ToolName.UPDATE_DOCUMENT, scope)
         if args.client_id != document.document_client_id:
-            raise AppError(ErrorCode.NOT_FOUND, "The requested document was not found.")
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
         if (
             args.expected_updated_at is not None
             and args.expected_updated_at != document.document_updated_at

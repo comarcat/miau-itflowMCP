@@ -4,9 +4,10 @@ import secrets
 from typing import Any
 
 import pytest
-from tests.toolkit import MutationCase, ToolKit
-from tests.toolkit.checks import run_mutation_suite
+from tests.toolkit import MutationCase, ReadCase, Refusal, ToolKit
+from tests.toolkit.checks import run_mutation_suite, run_read_suite
 
+from miautrix_itflow_mcp.entities import Document
 from miautrix_itflow_mcp.errors import ErrorCode
 
 
@@ -38,13 +39,197 @@ def _create_case(kit: ToolKit) -> MutationCase:
         ),
         step_endpoints=("documents/create.php",),
         kit=kit,
-        payload_change={"markdown": "# Different Fixture"},
+        refusals=(
+            Refusal(
+                "client_visible",
+                ErrorCode.UNSUPPORTED,
+                {"client_id": 17},
+                requests=0,
+            ),
+            Refusal(
+                "remote_image",
+                ErrorCode.INVALID_INPUT,
+                {"markdown": "![remote](https://outside.invalid/image.png)"},
+                requests=0,
+            ),
+        ),
+        body_keys=(
+            frozenset({"document_name", "document_description", "document_markdown", "client_id"}),
+        ),
+        client_id=0,
+        ref_steps=(0,),
+        mismatch_arguments={"name": "Different operation payload"},
+        declared_fields=set(Document.model_fields),
+        not_applicable={
+            "scope_checks": "A create has no existing target entity whose scope can be read.",
+            "satisfied_arguments": (
+                "A new operation intentionally creates another document; same-id replay is tested."
+            ),
+            "coerced_arguments": (
+                "Accepted inputs are normalized before POST; "
+                "no remaining create field is silently coerced."
+            ),
+            "hidden_states": ("Creation has no existing hidden entity or state-dependent refusal."),
+        },
+    )
+
+
+def _update_case(kit: ToolKit) -> MutationCase:
+    def seed(fake: Any) -> dict[str, Any]:
+        document = fake.seed_document(
+            document_id=501,
+            document_name="Original internal document",
+            document_description="Original description",
+            document_client_id=0,
+            document_markdown="Original Markdown",
+            document_updated_at="2026-12-01 10:00:00",
+        )
+        fake.seed_document(
+            document_id=502,
+            document_name="Hidden client document",
+            document_description="hidden scope marker",
+            document_client_id=18,
+            document_markdown="Hidden customer content",
+        )
+        return document
+
+    def seed_client_document(fake: Any, _seeded: Any) -> None:
+        fake.seed_document(
+            document_id=503,
+            document_name="Visible customer document",
+            document_description="",
+            document_client_id=17,
+            document_markdown="Customer portal content",
+        )
+
+    name = "Updated internal document"
+    return MutationCase(
+        "update_document",
+        {
+            "document_id": 501,
+            "client_id": 0,
+            "name": name,
+            "operation_id": _operation(),
+        },
+        1,
+        seed,
+        lambda fake, _seeded: sum(
+            row.get("document_id") == 501 and row.get("document_name") == name
+            for row in fake.rows["documents"]
+        ),
+        step_endpoints=("documents/update.php",),
+        kit=kit,
+        scope_checks=(("document_id", 99999, 502),),
+        spoof_arguments={"client_id": 18},
+        refusals=(
+            Refusal(
+                "no_fields",
+                ErrorCode.INVALID_INPUT,
+                {"name": None, "markdown": None, "description": None},
+                requests=0,
+            ),
+            Refusal(
+                "only_expected_updated_at",
+                ErrorCode.INVALID_INPUT,
+                {
+                    "name": None,
+                    "markdown": None,
+                    "description": None,
+                    "expected_updated_at": "2026-12-01 10:00:00",
+                },
+                requests=0,
+            ),
+            Refusal(
+                "stale_timestamp",
+                ErrorCode.CONFLICT,
+                {"expected_updated_at": "1999-01-01 00:00:00"},
+            ),
+            Refusal(
+                "client_visible",
+                ErrorCode.UNSUPPORTED,
+                {"document_id": 503, "client_id": 17},
+                seed=seed_client_document,
+            ),
+        ),
+        body_keys=(frozenset({"document_id", "client_id", "document_name"}),),
+        client_id=0,
+        satisfied_arguments={"expected_updated_at": None},
+        unsatisfied_arguments={
+            "name": "Second internal document name",
+            "expected_updated_at": None,
+        },
+        unsatisfied_body_keys=frozenset({"document_id", "client_id", "document_name"}),
+        mismatch_arguments={"name": "Different operation payload"},
+        declared_fields=set(Document.model_fields),
+        is_update=True,
+        not_applicable={
+            "ref_steps": (
+                "Updates do not create entities; retry reconciliation compares stored fields."
+            ),
+            "coerced_arguments": (
+                "Accepted names are normalized before POST; "
+                "no remaining update field is silently coerced."
+            ),
+            "hidden_states": (
+                "Documents have no workflow states; "
+                "the client-visible refusal is tested explicitly."
+            ),
+        },
+    )
+
+
+def _document_read_case(kit: ToolKit) -> ReadCase:
+    def visible(fake: Any) -> dict[str, Any]:
+        return fake.seed_document(
+            document_id=7901,
+            document_name="Visible kit-shared-marker document",
+            document_description="Visible description",
+            document_client_id=17,
+            document_markdown="Visible kit-shared-marker content",
+        )
+
+    def hidden(fake: Any) -> dict[str, Any]:
+        return fake.seed_document(
+            document_id=7902,
+            document_name="Hidden kit-shared-marker document",
+            document_description="HIDDEN-DOC-DESCRIPTION-MARKER",
+            document_client_id=18,
+            document_markdown="HIDDEN-DOC-CONTENT-MARKER",
+        )
+
+    return ReadCase(
+        "list_documents",
+        {"search": "kit-shared-marker"},
+        visible,
+        hidden,
+        lambda _fake, row: row["document_id"] == 7901,
+        set(Document.model_fields),
+        hidden_arguments={"document_id": 7902},
+        missing_arguments={"document_id": 7999},
+        spoof_arguments={"client_id": 17},
+        privacy_markers=(
+            "Hidden kit-shared-marker document",
+            "HIDDEN-DOC-DESCRIPTION-MARKER",
+            "HIDDEN-DOC-CONTENT-MARKER",
+        ),
+        not_applicable={"embedded_seed": "A document has no embedded scoped child entities."},
+        kit=kit,
     )
 
 
 @pytest.mark.anyio
 async def test_A08_create_internal_document_through_runner(kit: ToolKit) -> None:
     await run_mutation_suite(_create_case(kit))
+
+
+@pytest.mark.anyio
+async def test_update_document_through_runner_suite(kit: ToolKit) -> None:
+    await run_mutation_suite(_update_case(kit))
+
+
+@pytest.mark.anyio
+async def test_document_read_through_runner_suite(kit: ToolKit) -> None:
+    await run_read_suite(_document_read_case(kit))
 
 
 @pytest.mark.anyio
