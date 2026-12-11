@@ -1,11 +1,419 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
-from tests.toolkit import ToolKit
+from tests.toolkit import HiddenState, MutationCase, ReadCase, Refusal, ToolKit
+from tests.toolkit.checks import run_mutation_suite, run_read_suite
 
+from miautrix_itflow_mcp.errors import ErrorCode
 from miautrix_itflow_mcp.models import Role
+
+
+def _task_seed(fake: Any) -> dict[str, Any]:
+    ticket = fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+    task = fake.seed_task(
+        task_ticket_id=ticket["ticket_id"], ticket_client_id=17, task_name="Initial"
+    )
+    hidden_ticket = fake.seed_ticket(
+        ticket_id=901, ticket_client_id=18, ticket_project_id=None, ticket_subject="Hidden"
+    )
+    hidden_task = fake.seed_task(
+        task_id=901,
+        task_ticket_id=hidden_ticket["ticket_id"],
+        ticket_client_id=18,
+        task_name="Hidden task",
+    )
+    return {
+        "ticket": ticket,
+        "task": task,
+        "hidden_ticket": hidden_ticket,
+        "hidden_task": hidden_task,
+    }
+
+
+def _create_case(kit: ToolKit) -> MutationCase:
+    return MutationCase(
+        "create_task",
+        {"ticket_id": 1, "name": "New task", "operation_id": "create-task-suite-0001"},
+        1,
+        _task_seed,
+        lambda fake, seed: sum(
+            row.get("task_ticket_id") == seed["ticket"]["ticket_id"]
+            and row.get("task_name") == "New task"
+            for row in fake.rows["tasks"]
+        ),
+        step_endpoints=("tasks/create.php",),
+        scope_checks=(
+            (
+                "ticket_id",
+                999999,
+                901,
+                {"scopes": {"client_ids": [17], "project_ids": [1], "ticket_ids": [1]}},
+            ),
+        ),
+        refusals=(
+            Refusal(
+                "existing_name",
+                ErrorCode.CONFLICT,
+                {"name": "New task"},
+                lambda fake, seed: fake.seed_task(
+                    task_ticket_id=seed["ticket"]["ticket_id"],
+                    ticket_client_id=17,
+                    task_name="New task",
+                ),
+            ),
+            Refusal("unsafe_name", ErrorCode.INVALID_INPUT, {"name": "<unsafe>"}, requests=0),
+        ),
+        body_keys=(frozenset({"ticket_id", "client_id", "task_name"}),),
+        client_id=17,
+        ref_steps=(),
+        not_applicable={
+            "ref_steps": "Tasks have no MCP-REF field and reconcile by exact task name.",
+            "satisfied_arguments": (
+                "An exact existing name conflicts by contract rather than satisfying a create."
+            ),
+            "coerced_arguments": (
+                "Inputs are normalized and bounded before sending; valid task values are "
+                "not silently coerced."
+            ),
+            "hidden_states": ("Closed-ticket refusal and scope check cover this creation state."),
+        },
+        kit=kit,
+    )
+
+
+def _update_case(kit: ToolKit) -> MutationCase:
+    return MutationCase(
+        "update_task",
+        {"task_id": 1, "name": "Renamed", "operation_id": "update-task-suite-0001"},
+        1,
+        _task_seed,
+        lambda _fake, seed: int(seed["task"].get("task_name") == "Renamed"),
+        step_endpoints=("tasks/update.php",),
+        scope_checks=(
+            (
+                "task_id",
+                999999,
+                901,
+                {"scopes": {"client_ids": [17], "project_ids": [1], "ticket_ids": [1]}},
+            ),
+        ),
+        refusals=(
+            Refusal("no_fields", ErrorCode.INVALID_INPUT, {"name": None}, requests=0),
+            Refusal(
+                "only_expected_updated_at",
+                ErrorCode.INVALID_INPUT,
+                {"name": None, "expected_updated_at": "2026-12-10 12:00:00"},
+                requests=0,
+            ),
+            Refusal(
+                "completed",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                lambda _fake, seed: seed["task"].update(task_completed_at="2026-12-01 12:00:00"),
+            ),
+            Refusal(
+                "resolved_ticket",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                lambda _fake, seed: seed["ticket"].update(ticket_resolved_at="2026-12-01 12:00:00"),
+            ),
+            Refusal(
+                "stale_timestamp",
+                ErrorCode.CONFLICT,
+                {"expected_updated_at": "2000-01-01 00:00:00"},
+            ),
+        ),
+        body_keys=(frozenset({"task_id", "client_id", "task_name"}),),
+        client_id=17,
+        satisfied_arguments={"name": "Renamed"},
+        unsatisfied_arguments={"order": 4},
+        unsatisfied_body_keys=frozenset({"task_id", "client_id", "task_order"}),
+        is_update=True,
+        hidden_states=(
+            HiddenState(
+                "completed",
+                lambda fake, seed: fake.rows["tasks"][-1].update(
+                    task_completed_at="2026-12-01 12:00:00"
+                ),
+            ),
+            HiddenState(
+                "stale timestamp", arguments={"expected_updated_at": "2000-01-01 00:00:00"}
+            ),
+        ),
+        not_applicable={
+            "ref_steps": "Task updates reconcile by comparing current fields, not an MCP-REF.",
+            "coerced_arguments": (
+                "Valid names and non-negative bounded integers are sent without coercion."
+            ),
+        },
+        kit=kit,
+    )
+
+
+def _complete_case(kit: ToolKit) -> MutationCase:
+    def effect_after_step(_fake: Any, seed: Any, applied: int) -> int:
+        return int(applied >= 2 and bool(seed["task"].get("task_completed_at")))
+
+    return MutationCase(
+        "complete_task",
+        {"task_id": 1, "evidence": "Verified fixture", "operation_id": "complete-task-suite-0001"},
+        2,
+        _task_seed,
+        lambda _fake, seed: int(bool(seed["task"].get("task_completed_at"))),
+        step_endpoints=("ticket_replies/create.php", "tasks/complete.php"),
+        effect_after_step=effect_after_step,
+        scope_checks=(
+            (
+                "task_id",
+                999999,
+                901,
+                {"scopes": {"client_ids": [17], "project_ids": [1], "ticket_ids": [1]}},
+            ),
+        ),
+        refusals=(
+            Refusal(
+                "pending_approval",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                lambda fake, seed: fake.seed_approval(
+                    seed["task"]["task_id"],
+                    approval_scope="internal",
+                    approval_type="specific",
+                    approval_required_user_id=2,
+                ),
+            ),
+            Refusal("blank_evidence", ErrorCode.INVALID_INPUT, {"evidence": " "}, requests=0),
+        ),
+        body_keys=(
+            frozenset({"ticket_id", "client_id", "ticket_reply_type", "ticket_reply"}),
+            frozenset({"task_id", "client_id"}),
+        ),
+        client_id=17,
+        ref_steps=(),
+        satisfied_arguments={"evidence": "Verified fixture"},
+        hidden_states=(
+            HiddenState(
+                "pending approval",
+                lambda fake, seed: fake.seed_approval(
+                    seed["hidden_task"]["task_id"],
+                    approval_scope="internal",
+                    approval_type="specific",
+                    approval_required_user_id=2,
+                ),
+            ),
+        ),
+        not_applicable={
+            "ref_steps": (
+                "A second operation sees a completed task in prepare before step reconciliation."
+            ),
+            "coerced_arguments": (
+                "Evidence is bounded and escaped; valid evidence is not silently coerced."
+            ),
+        },
+        kit=kit,
+    )
+
+
+def _approval_case(kit: ToolKit) -> MutationCase:
+    return MutationCase(
+        "request_approval",
+        {"task_id": 1, "operation_id": "request-approval-suite-0001"},
+        1,
+        _task_seed,
+        lambda fake, seed: sum(
+            row.get("approval_task_id") == seed["task"]["task_id"]
+            and row.get("approval_required_user_id") == 2
+            and row.get("approval_status") == "pending"
+            for row in fake.rows["task_approvals"]
+        ),
+        step_endpoints=("task_approvals/create.php",),
+        scope_checks=(
+            (
+                "task_id",
+                999999,
+                901,
+                {"scopes": {"client_ids": [17], "project_ids": [1], "ticket_ids": [1]}},
+            ),
+        ),
+        refusals=(
+            Refusal(
+                "completed",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                lambda _fake, seed: seed["task"].update(task_completed_at="2026-12-01 12:00:00"),
+            ),
+            Refusal(
+                "closed_ticket",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                lambda _fake, seed: seed["ticket"].update(ticket_closed_at="2026-12-01 12:00:00"),
+            ),
+        ),
+        body_keys=(
+            frozenset(
+                {
+                    "task_id",
+                    "client_id",
+                    "approval_scope",
+                    "approval_type",
+                    "approval_required_user_id",
+                }
+            ),
+        ),
+        client_id=17,
+        satisfied_arguments={},
+        mismatch_arguments={"task_id": 999999},
+        hidden_states=(
+            HiddenState(
+                "completed",
+                lambda _fake, seed: seed["hidden_task"].update(
+                    task_completed_at="2026-12-01 12:00:00"
+                ),
+            ),
+        ),
+        not_applicable={
+            "ref_steps": (
+                "Approvals reconcile by pending state, approver and type; no MCP-REF exists."
+            ),
+            "coerced_arguments": (
+                "Approver is fixed by configuration and validated as active before POST."
+            ),
+        },
+        kit=kit,
+    )
+
+
+def _read_task_case() -> ReadCase:
+    def seed_visible(fake: Any) -> dict[str, Any]:
+        ticket = fake.seed_ticket(ticket_id=1, ticket_client_id=17, ticket_project_id=None)
+        return fake.seed_task(task_id=1, task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+
+    def seed_hidden(fake: Any) -> dict[str, Any]:
+        ticket = fake.seed_ticket(ticket_id=901, ticket_client_id=18, ticket_project_id=None)
+        return fake.seed_task(
+            task_id=901,
+            task_ticket_id=ticket["ticket_id"],
+            ticket_client_id=18,
+            task_name="HIDDEN_TASK_NAME",
+        )
+
+    fields = {
+        "task_id",
+        "task_name",
+        "task_status",
+        "task_order",
+        "task_completion_estimate",
+        "task_completed_at",
+        "task_completed_by",
+        "task_created_at",
+        "task_updated_at",
+        "task_ticket_id",
+        "ticket_reference",
+        "ticket_client_id",
+        "approvals",
+        "approval_id",
+        "approval_scope",
+        "approval_type",
+        "approval_required_user_id",
+        "approval_status",
+        "approval_created_by",
+        "approval_approved_by",
+        "approval_task_id",
+    }
+    return ReadCase(
+        "list_tasks",
+        {"ticket_id": 1},
+        seed_visible,
+        seed_hidden,
+        lambda _fake, task: task["task_id"] == 1,
+        fields,
+        hidden_arguments={"ticket_id": 901},
+        missing_arguments={"ticket_id": 999999},
+        not_applicable={
+            "embedded_seed": "Tasks are listed by a ticket and have no embedded container data."
+        },
+    )
+
+
+def _read_approval_case() -> ReadCase:
+    def seed_visible(fake: Any) -> dict[str, Any]:
+        ticket = fake.seed_ticket(ticket_id=1, ticket_client_id=17, ticket_project_id=None)
+        return fake.seed_task(task_id=1, task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+
+    def seed_hidden(fake: Any) -> dict[str, Any]:
+        ticket = fake.seed_ticket(ticket_id=901, ticket_client_id=18, ticket_project_id=None)
+        return fake.seed_task(
+            task_id=901,
+            task_ticket_id=ticket["ticket_id"],
+            ticket_client_id=18,
+            task_name="HIDDEN_APPROVAL_TASK",
+        )
+
+    return ReadCase(
+        "get_approval_status",
+        {"task_id": 1},
+        seed_visible,
+        seed_hidden,
+        lambda _fake, task: task["task_id"] == 1,
+        {
+            "task_id",
+            "task_name",
+            "task_completed_at",
+            "ticket_reference",
+            "approvals",
+            "approval_id",
+            "approval_scope",
+            "approval_type",
+            "approval_required_user_id",
+            "approval_status",
+            "approval_created_by",
+            "approval_approved_by",
+            "approval_task_id",
+            "can_complete",
+            "owner_action_required",
+        },
+        hidden_arguments={"task_id": 901},
+        missing_arguments={"task_id": 999999},
+        not_applicable={"embedded_seed": "Approvals inherit their task and parent ticket scope."},
+    )
+
+
+def _read_closure_case() -> ReadCase:
+    def seed_visible(fake: Any) -> dict[str, Any]:
+        return fake.seed_project(project_id=1, project_client_id=0, project_name="Visible project")
+
+    def seed_hidden(fake: Any) -> dict[str, Any]:
+        return fake.seed_project(project_id=2, project_client_id=18, project_name="HIDDEN_PROJECT")
+
+    def embedded(fake: Any) -> dict[str, Any]:
+        project = seed_visible(fake)
+        fake.seed_ticket(
+            ticket_id=901,
+            ticket_client_id=18,
+            ticket_project_id=project["project_id"],
+            ticket_subject="HIDDEN_EMBEDDED_SUBJECT",
+            ticket_reference="HIDDEN-REF-901",
+        )
+        return project
+
+    return ReadCase(
+        "prepare_project_closure",
+        {"project_id": 1},
+        seed_visible,
+        seed_hidden,
+        lambda _fake, project: project["project_id"] == 1,
+        {"ready", "missing", "kind", "ticket_id", "ticket_reference", "task_id", "approval_id"},
+        hidden_arguments={"project_id": 2},
+        missing_arguments={"project_id": 999999},
+        embedded_seed=embedded,
+        embedded_arguments={"project_id": 1},
+        embedded_scopes={"client_ids": [0], "project_ids": [1], "ticket_ids": [1]},
+        embedded_hidden_strings=("HIDDEN_EMBEDDED_SUBJECT", "HIDDEN-REF-901"),
+        embedded_hidden_numbers=(901,),
+    )
 
 
 @pytest.mark.anyio
@@ -270,32 +678,48 @@ async def test_A03_complete_task_recovers_lost_note_response_without_duplicate_n
             evidence="Recovered evidence",
             operation_id="complete-lost-note-0001",
         )
-        assert first.ok
+        assert not first.ok and first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+        recovered = await kit.call(
+            "complete_task",
+            task_id=task["task_id"],
+            evidence="Recovered evidence",
+            operation_id="complete-lost-note-0001",
+        )
+        assert recovered.ok
         posts = [request for request in kit.fake.requests if request["method"] == "POST"]
         assert [request["path"] for request in posts].count("ticket_replies/create.php") == 1
         assert [request["path"] for request in posts].count("tasks/complete.php") == 1
-        assert len([r for r in kit.fake.rows["ticket_replies"] if "MCP-REF" in r["ticket_reply"]]) == 1
+        assert (
+            len([r for r in kit.fake.rows["ticket_replies"] if "MCP-REF" in r["ticket_reply"]]) == 1
+        )
 
 
 @pytest.mark.anyio
 async def test_A03_request_approval_without_config_is_precondition_failed(tmp_path: Path) -> None:
     async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
-        result = await kit.call(
-            "request_approval", task_id=1, operation_id="no-approver-0001"
-        )
+        result = await kit.call("request_approval", task_id=1, operation_id="no-approver-0001")
         assert result.error is not None
         assert result.error.code.value == "precondition_failed"
         assert not kit.fake.requests
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("approver", [1, 2])
+@pytest.mark.parametrize(("approver", "expected_emailed"), [(1, 0), (2, 1)])
 async def test_A03_request_approval_warning_does_not_disclose_email_result(
-    tmp_path: Path, approver: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approver: int, expected_emailed: int
 ) -> None:
     async with ToolKit(
         tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}, approver=approver
     ) as kit:
+        raw_approval_create = kit.fake._approvals_create
+        raw_results: list[int] = []
+
+        def capture_approval_response(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+            response, status = raw_approval_create(body)
+            raw_results.append(response["emailed"])
+            return response, status
+
+        monkeypatch.setattr(kit.fake, "_approvals_create", capture_approval_response)
         ticket = kit.fake.seed_ticket(
             ticket_client_id=17, ticket_project_id=None, ticket_reference="TKT-18"
         )
@@ -308,7 +732,7 @@ async def test_A03_request_approval_warning_does_not_disclose_email_result(
             "Tell the owner that this approval is waiting: ITFlow may not notify them. "
             "It can only be approved in the ITFlow UI.",
         )
-        assert "emailed" not in repr(result.data).lower()
+        assert "emailed" not in repr(result).lower()
         assert kit.fake.rows["task_approvals"][-1]["approval_required_user_id"] == approver
         write = next(
             request
@@ -317,4 +741,68 @@ async def test_A03_request_approval_warning_does_not_disclose_email_result(
         )
         assert write["body"]["approval_scope"] == "internal"
         assert write["body"]["approval_type"] == "specific"
+        assert raw_results == [expected_emailed]
         kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_A03_list_tasks_shared_read_suite(tmp_path: Path) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [17]}) as kit:
+        await run_read_suite(_read_task_case(), kit)
+
+
+@pytest.mark.anyio
+async def test_A03_get_approval_status_shared_read_suite(tmp_path: Path) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [17]}) as kit:
+        await run_read_suite(_read_approval_case(), kit)
+
+
+@pytest.mark.anyio
+async def test_A03_prepare_project_closure_shared_read_suite(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.READER,
+        scopes={"client_ids": [0], "project_ids": [1], "ticket_ids": [1]},
+    ) as kit:
+        await run_read_suite(_read_closure_case(), kit)
+
+
+@pytest.mark.anyio
+async def test_A03_create_task_shared_mutation_suite(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": [1], "ticket_ids": [1]},
+    ) as kit:
+        await run_mutation_suite(_create_case(kit), kit)
+
+
+@pytest.mark.anyio
+async def test_A03_update_task_shared_mutation_suite(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": [1], "ticket_ids": [1]},
+    ) as kit:
+        await run_mutation_suite(_update_case(kit), kit)
+
+
+@pytest.mark.anyio
+async def test_A03_complete_task_shared_mutation_suite(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.EXECUTOR,
+        scopes={"client_ids": [17], "project_ids": [1], "ticket_ids": [1]},
+    ) as kit:
+        await run_mutation_suite(_complete_case(kit), kit)
+
+
+@pytest.mark.anyio
+async def test_A03_request_approval_shared_mutation_suite(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.EXECUTOR,
+        scopes={"client_ids": [17], "project_ids": [1], "ticket_ids": [1]},
+        approver=2,
+    ) as kit:
+        await run_mutation_suite(_approval_case(kit), kit)

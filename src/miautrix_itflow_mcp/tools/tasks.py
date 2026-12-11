@@ -472,28 +472,65 @@ async def _complete_task(app: AppContext, args: _CompleteTask) -> ToolResult:
         }
         complete_body = {"task_id": task.task_id, "client_id": ticket.ticket_client_id}
 
-        async def note_found() -> bool:
-            return bool(_matching_ref(await _read_replies(app, ticket.ticket_id), ref))
+        async def matching_notes() -> list[dict[str, Any]]:
+            return _matching_ref(await _read_replies(app, ticket.ticket_id), ref)
+
+        def note_differences(note: Mapping[str, Any]) -> tuple[str, ...]:
+            expected = {
+                "ticket_id": ticket.ticket_id,
+                "client_id": ticket.ticket_client_id,
+                "ticket_reply_type": note_body["ticket_reply_type"],
+                "ticket_reply": note_body["ticket_reply"],
+            }
+            actual = {
+                "ticket_id": note.get("ticket_reply_ticket_id"),
+                "client_id": note.get("ticket_client_id"),
+                "ticket_reply_type": note.get("ticket_reply_type"),
+                "ticket_reply": note.get("ticket_reply"),
+            }
+            return tuple(
+                f"{field}: ITFlow stored a different value."
+                for field, value in expected.items()
+                if actual[field] != value
+            )
 
         async def verify_note(_written: Any) -> VerifiedEntity:
-            if not await note_found():
+            matches = await matching_notes()
+            if not matches:
                 raise AppError(
                     ErrorCode.UPSTREAM_UNAVAILABLE,
                     "The evidence note could not be confirmed.",
                     True,
                 )
+            if len(matches) > 1:
+                raise AppError(ErrorCode.CONFLICT, "Several notes match this completion operation.")
             current, _ticket = await _read_task_ticket_authorized(
                 app, identity, ToolName.COMPLETE_TASK, task.task_id
             )
-            return _verified(current.task_id, current.to_data())
+            differences = note_differences(matches[0])
+            return _verified(
+                current.task_id,
+                current.to_data(),
+                verified=not differences,
+                warnings=differences,
+            )
 
         async def reconcile_note() -> VerifiedEntity | None:
-            if not await note_found():
+            matches = await matching_notes()
+            if not matches:
                 return None
+            if len(matches) > 1:
+                raise AppError(ErrorCode.CONFLICT, "Several notes match this completion operation.")
             current, _ticket = await _read_task_ticket_authorized(
                 app, identity, ToolName.COMPLETE_TASK, task.task_id
             )
-            return _verified(current.task_id, current.to_data())
+            differences = note_differences(matches[0])
+            return _verified(
+                current.task_id,
+                current.to_data(),
+                verified=not differences,
+                warnings=differences,
+            )
 
         async def verify_complete(_written: Any) -> VerifiedEntity:
             current, _ticket = await _read_task_ticket_authorized(
