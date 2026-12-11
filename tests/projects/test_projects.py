@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,71 @@ async def test_A02_project_creation_requires_real_client_and_never_posts_invalid
         assert kit.fake.requests[-2]["method"] == "POST"
         assert kit.fake.requests[-2]["body"]["client_id"] == 17
         kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_create_retry_does_not_adopt_a_predictable_planted_reference(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [0]},
+        allowed_client_ids=[0],
+    ) as kit:
+        identity = kit.app.identities.current()
+        operation_id = "forged-ref-attack-001"
+        old_digest = hashlib.sha256(f"{identity.name}\0{operation_id}".encode()).hexdigest()[:16]
+        old_ref = f"MCP-REF:{old_digest}"
+        kit.fake.seed_project(
+            project_id=901,
+            project_client_id=0,
+            project_name="Attacker planted record",
+            project_description=old_ref,
+        )
+        kit.fake.inject_fault("projects/create.php", "drop", after=False)
+        arguments = {
+            "project_name": "Victim project",
+            "client_id": 0,
+            "operation_id": operation_id,
+            "description": "Victim description",
+        }
+        first = await kit.call("create_project", **arguments)
+        assert not first.ok and first.error is not None
+        assert first.error.code == "upstream_rejected"
+        # Model a crash after the attempt marker but before the POST reaches ITFlow.
+        await kit.app.runner.database.set_status(identity.name, operation_id, "unknown")
+        await kit.app.runner.database.set_step(
+            identity.name, operation_id, "create_project", "unknown"
+        )
+        retry = await kit.call("create_project", **arguments)
+        assert not retry.ok and retry.error is not None
+        assert retry.error.code == "outcome_unknown"
+        assert retry.entity_id != 901
+        assert sum(row["method"] == "POST" for row in kit.fake.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_create_project_strips_caller_references_from_name_and_description(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [0]},
+        allowed_client_ids=[0],
+    ) as kit:
+        result = await kit.call(
+            "create_project",
+            project_name="Project MCP-REF:caller-value",
+            client_id=0,
+            description="Description mCp-ReF:attacker-value",
+            operation_id="project-ref-strip-001",
+        )
+        assert result.ok and result.data
+        assert result.data["project_name"] == "Project"
+        assert "caller-value" not in result.data["project_name"]
+        description = result.data["project_description"]
+        assert "attacker-value" not in description
+        assert len(re.findall(r"MCP-REF:[0-9a-f]{16}", description, re.IGNORECASE)) == 1
 
 
 @pytest.mark.anyio

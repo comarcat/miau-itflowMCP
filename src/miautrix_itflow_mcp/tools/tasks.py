@@ -15,7 +15,7 @@ from ..entities import Approval, Project, Task, Ticket
 from ..errors import AppError, ErrorCode
 from ..models import Identity, OperationId, Scope, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity
-from ..text import contains_ref, to_itflow_html
+from ..text import contains_ref, strip_operation_refs, to_itflow_html
 from . import register_tool
 
 _MAX_TASKS_PER_TICKET = 1000
@@ -134,7 +134,7 @@ def _not_found() -> AppError:
 
 
 def _plain(value: str, *, label: str) -> str:
-    trimmed = value.strip()
+    trimmed = strip_operation_refs(value).strip()
     if not trimmed or _PLAIN_INVALID.search(trimmed):
         raise AppError(ErrorCode.INVALID_INPUT, f"{label} contains unsupported characters.")
     return trimmed
@@ -468,7 +468,7 @@ async def _update_task(app: AppContext, args: _UpdateTask) -> ToolResult:
 
 
 async def _complete_task(app: AppContext, args: _CompleteTask) -> ToolResult:
-    evidence = args.evidence.strip()
+    evidence = strip_operation_refs(args.evidence).strip()
     if not evidence:
         raise AppError(ErrorCode.INVALID_INPUT, "Evidence must not be blank.")
 

@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import html
+import re
 from html.parser import HTMLParser
 
 from .models import Identity
 
 REF_PREFIX = "MCP-REF:"
 REF_HASH_LENGTH = 16
+_REF_TOKEN = re.compile(r"MCP-REF:\S*", re.IGNORECASE)
+_REF_VALUE = re.compile(r"MCP-REF:[0-9a-f]{16}", re.IGNORECASE)
 
 _BLOCK_TAGS = frozenset(
     {
@@ -90,14 +94,26 @@ def from_itflow_html(value: str | None) -> str:
     return "".join(parser.parts).strip("\n")
 
 
-def operation_ref(identity: Identity, operation_id: str) -> str:
+def operation_ref(identity: Identity, operation_id: str, secret: bytes) -> str:
     """Return the reference written into ITFlow to find an operation again.
 
-    Format: ``MCP-REF:`` followed by the first 16 hexadecimal characters of
-    ``SHA-256("{identity.name}\x00{operation_id}")``. Stable for the same pair.
+    Format: ``MCP-REF:`` followed by the first 16 hexadecimal characters of an
+    HMAC-SHA256 keyed by the database secret. Stable for the same pair and secret.
     """
-    digest = hashlib.sha256(f"{identity.name}\x00{operation_id}".encode()).hexdigest()
+    digest = hmac.new(
+        secret, f"{identity.name}\x00{operation_id}".encode(), hashlib.sha256
+    ).hexdigest()
     return f"{REF_PREFIX}{digest[:REF_HASH_LENGTH]}"
+
+
+def strip_operation_refs(text: str) -> str:
+    """Remove caller supplied MCP reference tokens from text before sending it upstream."""
+    return _REF_TOKEN.sub("", text)
+
+
+def find_operation_refs(text: str | None) -> list[str]:
+    """Find generated-format references in stored text, preserving their original case."""
+    return _REF_VALUE.findall(text or "")
 
 
 def contains_ref(text: str | None, ref: str) -> bool:

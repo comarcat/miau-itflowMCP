@@ -38,10 +38,46 @@ class _Runner:
         outcome = await call(identity)
         return ToolResult(ok=True, entity_type=outcome.entity_type, data=outcome.data)
 
+    async def audit_refusal(self, *_args):
+        return True
+
+
+class _Identities:
+    def current(self):
+        return Identity("health-client", Role.READER, frozenset({0}))
+
+
+class _Policy:
+    def authorize_tool(self, _identity, _tool):
+        return None
+
 
 def _app(api: _Api, *, read_only: bool = True) -> AppContext:
-    settings = SimpleNamespace(transport="stdio", read_only=read_only)
-    return cast(AppContext, SimpleNamespace(settings=settings, api=api, runner=_Runner()))
+    settings = SimpleNamespace(
+        transport="stdio", read_only=read_only, itflow_base_url="http://127.0.0.1"
+    )
+    return cast(
+        AppContext,
+        SimpleNamespace(
+            settings=settings,
+            api=api,
+            runner=_Runner(),
+            identities=_Identities(),
+            policy=_Policy(),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://127.4.5.6", "loopback"),
+        ("https://localhost:443", "loopback"),
+        ("https://flow.miautrix.tech", "network"),
+    ],
+)
+def test_health_route_identifies_loopback_by_host(url: str, expected: str) -> None:
+    assert health_module._itflow_route(url) == expected
 
 
 @pytest.mark.anyio
@@ -54,6 +90,7 @@ async def test_health_uses_valid_read_probes_and_reports_missing_endpoint() -> N
     assert payload is not None
     assert payload["ok"] is True
     assert payload["data"]["itflow_available"] is True
+    assert payload["data"]["itflow_route"] == "loopback"
     assert payload["data"]["read_endpoints"]["projects/read.php"] == "missing"
     assert payload["data"]["read_endpoints"]["tasks/read.php"] == "denied"
     assert payload["data"]["read_endpoints"]["ticket_replies/read.php"] == "unavailable"
@@ -211,20 +248,22 @@ def test_health_probe_deadline_is_ten_seconds() -> None:
 
 @pytest.mark.anyio
 async def test_health_expiry_marks_unfinished_probes_not_checked(monkeypatch) -> None:
-    monkeypatch.setattr(health_module, "_HEALTH_PROBE_TIMEOUT_SECONDS", 0.05)
+    # The margins are wide on purpose: a loaded machine can overshoot a sleep by tens of
+    # milliseconds, and this test is about which probes finish, not about how fast they do.
+    monkeypatch.setattr(health_module, "_HEALTH_PROBE_TIMEOUT_SECONDS", 0.6)
 
     class DelayedApi(_Api):
         async def read(self, endpoint: ReadEndpoint, params=None):
             self.calls.append((endpoint, dict(params or {})))
             await asyncio.sleep(
-                0.04
+                0.05
                 if endpoint
                 in {
                     ReadEndpoint.CLIENTS,
                     ReadEndpoint.PROJECTS,
                     ReadEndpoint.TICKETS,
                 }
-                else 0.2
+                else 3.0
             )
             return []
 
@@ -235,7 +274,7 @@ async def test_health_expiry_marks_unfinished_probes_not_checked(monkeypatch) ->
     elapsed = time.perf_counter() - started
     data = result.structured_content["data"]
 
-    assert elapsed < 0.15, f"probe deadline took {elapsed:.3f}s"
+    assert elapsed < 2.0, f"probe deadline took {elapsed:.3f}s"
     assert data["probe_timed_out"] is True
     statuses = data["read_endpoints"]
     assert sum(value == "available" for value in statuses.values()) == 3

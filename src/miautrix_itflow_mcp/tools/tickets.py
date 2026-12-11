@@ -14,14 +14,12 @@ from ..entities import Project, Reply, Task, Ticket
 from ..errors import AppError, ErrorCode
 from ..models import OperationId, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, Step, VerifiedEntity, WriteResult
-from ..text import contains_ref, to_itflow_html
+from ..text import contains_ref, find_operation_refs, strip_operation_refs, to_itflow_html
 from . import register_tool
 
 Priority = Literal["Low", "Medium", "High", "Urgent"]
 _DURATION = re.compile(r"(?:[01][0-9]|2[0-4]):[0-5][0-9]:[0-5][0-9]\Z")
 _PLAIN_TAG = re.compile(r"<(?:[^ \t\n\r\f\v]|\Z)")
-_CALLER_REF = re.compile(r"MCP-REF:\S*", re.IGNORECASE)
-_ANY_REF = re.compile(r"MCP-REF:[0-9a-f]{16}", re.IGNORECASE)
 _MAX_DETAILS = 20_000
 _MAX_NOTE = 20_000
 _OperationID = Annotated[
@@ -209,7 +207,7 @@ class _ResolveArgs(_Args):
 
 
 def _plain_subject(value: str) -> str:
-    value = value.strip()
+    value = strip_operation_refs(value).strip()
     if not value:
         raise ValueError("subject must not be blank")
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
@@ -226,11 +224,18 @@ def _clean_text(value: str) -> str:
 
 
 def _strip_caller_refs(value: str) -> str:
-    return _CALLER_REF.sub("", value)
+    return strip_operation_refs(value)
 
 
 def _plain_column(value: str) -> str:
     return _strip_caller_refs(_clean_text(value))
+
+
+def _required_plain_column(value: str, field: str) -> str:
+    cleaned = _plain_column(value)
+    if not cleaned.strip():
+        raise AppError(ErrorCode.INVALID_INPUT, f"{field} must not be empty.")
+    return cleaned
 
 
 def _normal_text(value: Any) -> str:
@@ -524,7 +529,7 @@ async def _create_work_package(app: AppContext, args: _CreateWorkPackageArgs) ->
 
 
 def _preserve_references(previous: str | None, replacement: str) -> str:
-    references = list(dict.fromkeys(_ANY_REF.findall(previous or "")))
+    references = list(dict.fromkeys(find_operation_refs(previous)))
     result = _strip_caller_refs(replacement)
     missing = [reference for reference in references if not contains_ref(result, reference)]
     if missing:
@@ -626,7 +631,7 @@ async def _update_work_package(app: AppContext, args: _UpdateWorkPackageArgs) ->
 
 
 async def _add_internal_note(app: AppContext, args: _InternalNoteArgs) -> ToolResult:
-    text = _plain_column(args.text)
+    text = _required_plain_column(args.text, "Note text")
 
     async def prepare(identity: Any, ref: str) -> Plan:
         ticket = await _ticket_by_id(app, args.ticket_id)
@@ -666,7 +671,7 @@ async def _add_internal_note(app: AppContext, args: _InternalNoteArgs) -> ToolRe
 
 
 async def _log_work(app: AppContext, args: _LogWorkArgs) -> ToolResult:
-    summary = _plain_column(args.summary)
+    summary = _required_plain_column(args.summary, "Work summary")
 
     async def prepare(identity: Any, ref: str) -> Plan:
         ticket = await _ticket_by_id(app, args.ticket_id)
@@ -711,9 +716,9 @@ async def _log_work(app: AppContext, args: _LogWorkArgs) -> ToolResult:
 
 async def _report_blocker(app: AppContext, args: _ReportBlockerArgs) -> ToolResult:
     cause, impact, next_action = (
-        _normal_text(_plain_column(args.cause)),
-        _normal_text(_plain_column(args.impact)),
-        _normal_text(_plain_column(args.next_action)),
+        _normal_text(_required_plain_column(args.cause, "Blocker cause")),
+        _normal_text(_required_plain_column(args.impact, "Blocker impact")),
+        _normal_text(_required_plain_column(args.next_action, "Next action")),
     )
 
     async def prepare(identity: Any, ref: str) -> Plan:

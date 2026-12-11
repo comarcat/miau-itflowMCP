@@ -24,12 +24,11 @@ from ..entities import Client, Project, Ticket
 from ..errors import AppError, ErrorCode
 from ..models import OperationId, Scope, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity
-from ..text import contains_ref
+from ..text import contains_ref, find_operation_refs, strip_operation_refs
 from . import register_tool
 
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PLAIN_INVALID = re.compile(r"[\x00-\x1f\x7f]|<(?!\s)")
-_PROJECT_REF_TOKEN = re.compile(r"MCP-REF:[0-9a-f]{16}", re.IGNORECASE)
 
 
 class _Args(BaseModel):
@@ -170,13 +169,14 @@ def _validate_date(value: str | None, *, allow_clear: bool = False) -> None:
 
 
 def _validate_plain(value: str) -> str:
-    trimmed = value.strip()
+    trimmed = strip_operation_refs(value).strip()
     if not trimmed or _PLAIN_INVALID.search(trimmed):
         raise AppError(ErrorCode.INVALID_INPUT, "Project name contains unsupported characters.")
     return trimmed
 
 
 def _validate_description(value: str) -> str:
+    value = strip_operation_refs(value)
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|<(?!\s)", value):
         raise AppError(
             ErrorCode.INVALID_INPUT, "Project description contains unsupported characters."
@@ -251,7 +251,7 @@ def _project_write_data(project: Project) -> dict[str, Any]:
 def _unique_project_refs(description: str | None) -> list[str]:
     refs: list[str] = []
     seen: set[str] = set()
-    for ref in _PROJECT_REF_TOKEN.findall(description or ""):
+    for ref in find_operation_refs(description):
         key = ref.casefold()
         if key not in seen:
             seen.add(key)
@@ -260,7 +260,7 @@ def _unique_project_refs(description: str | None) -> list[str]:
 
 
 def _without_project_refs(description: str) -> str:
-    return _PROJECT_REF_TOKEN.sub("", description).strip()
+    return strip_operation_refs(description).strip()
 
 
 def _append_project_refs(description: str, refs: list[str]) -> str:

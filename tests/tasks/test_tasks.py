@@ -844,6 +844,33 @@ async def test_A03_complete_task_records_internal_evidence_and_completes_once(
 
 
 @pytest.mark.anyio
+async def test_task_names_and_completion_evidence_strip_caller_references(tmp_path: Path) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(
+            task_ticket_id=ticket["ticket_id"], ticket_client_id=17, task_name="Before"
+        )
+        renamed = await kit.call(
+            "update_task",
+            task_id=task["task_id"],
+            name="After mCp-ReF:attacker-value",
+            operation_id="task-ref-strip-update-01",
+        )
+        assert renamed.ok and renamed.data
+        assert renamed.data["task_name"] == "After"
+        completed = await kit.call(
+            "complete_task",
+            task_id=task["task_id"],
+            evidence="Checked evidence MCP-REF:attacker-value",
+            operation_id="task-ref-strip-complete-01",
+        )
+        assert completed.ok and completed.data
+        notes = [row["ticket_reply"] for row in kit.fake.rows["ticket_replies"]]
+        assert all("attacker-value" not in note for note in notes)
+        assert any("MCP-REF:" in note for note in notes)
+
+
+@pytest.mark.anyio
 async def test_A03_complete_task_confirms_complex_evidence_without_warnings(
     tmp_path: Path,
 ) -> None:

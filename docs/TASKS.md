@@ -146,14 +146,15 @@ Cubre A08 y A18.
 
 ### 3.1 Integración
 - [ ] Integrar ramas y resolver conflictos
-- [x] Revisión de seguridad y de dependencias (sin vulnerabilidades conocidas el 2026-12-11; cuatro refuerzos en curso, 3.1b)
+- [x] Revisión de seguridad y de dependencias (sin vulnerabilidades conocidas el 2026-12-11; 3.1b cerrado en `ff6914e` tras cinco rondas y cuatro revisiones independientes)
 - [ ] Suite completa en verde y build único
 - [ ] Entregables de la sección 10: wheel, ZIP, checksums, release notes, licencias
 
 ### 3.2 Instalación de pruebas
 No hay sandbox de ITFlow: se aplica D-08.
 - [x] Reconocimiento del LXC en solo lectura (2026-12-11): Debian 13, Python 3.13.5, systemd 257, MariaDB 11.8.6, 2 vCPU, 1,0 GiB RAM, 8,9 GB libres, puerto 8765 libre, ITFlow 26.12.9 en `/var/www/flow.miautrix.tech`
-- [ ] 3.1c: permitir HTTP solo en loopback (D-20) y certificado de `mcp-flow.miautrix.tech` por DNS-01 (D-21); va después de mezclar 3.1b
+- [x] 3.1c lado MCP: HTTP solo en loopback con `Host` validado (D-20) y oyente que exige certificado (D-21); `32df792`, aceptado tras dos rondas
+- [ ] 3.1c lado instalador: emisión con certbot, gancho de renovación y runbook (va en 1.4c ronda 3)
 - [ ] El owner crea el registro A en modo DNS only y el token de Cloudflare acotado (D-21)
 - [ ] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura

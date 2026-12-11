@@ -34,3 +34,11 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - `itflow_health` responde en 10 s como máximo, distingue un ITFlow inalcanzable de uno que responde con error, y marca como no comprobado lo que no llegó a consultar (1.3).
 - El filtro de direcciones de origen cubre todo tipo de conexión, rechaza WebSocket y limita sus propios avisos en el registro (1.3).
 - Ningún error conserva la clave de ITFlow en su cadena interna (1.3).
+- Una respuesta solo dice «no sé si se escribió» cuando de verdad pudo haberse enviado; si nada salió, el error es reintentable con el mismo identificador (3.1b).
+- Una invocación deja exactamente una fila de auditoría, y un rechazo que no se pudo auditar se informa en vez de pasar en silencio (3.1b).
+- La retención diaria ya no bloquea llamadas, sobrevive a un error de SQLite y vacía el atraso (3.1b).
+- Los límites de llamadas a ITFlow valen para todo el proceso y la lectura se corta en el tope, con un margen de un solo trozo de transporte (3.1b).
+- Un rechazo en la puerta de autenticación HTTP deja un registro redactado, con tope por proceso (3.1b).
+- El MCP llama a ITFlow por loopback: se acepta HTTP sin TLS solo si la dirección es de loopback, `localhost` se convierte a `127.0.0.1` al leer la configuración, y la cabecera `Host` del sitio es obligatoria y se valida (3.1c, D-20).
+- Un oyente de red no arranca sin certificado y clave legibles, y nunca genera uno autofirmado como respaldo (3.1c, D-21).
+- `itflow_health` informa por qué ruta llegó, sin mostrar la clave (3.1c).

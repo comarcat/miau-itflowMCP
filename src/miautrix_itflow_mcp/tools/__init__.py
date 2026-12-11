@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.tools.base import Tool
@@ -49,7 +50,6 @@ def register_tool[ArgsT: BaseModel](
     mutations advertise idempotence. Destructive is true for mutation tools that update
     or resolve existing records; creation and append-only tools remain false.
     """
-    del app  # Handlers close over the application context in their owning module.
     if not isinstance(name, ToolName):
         raise ValueError("unknown tool name")
     if mcp._tool_manager.get_tool(name.value) is not None:
@@ -63,18 +63,53 @@ def register_tool[ArgsT: BaseModel](
         raise TypeError("read-only tools cannot be marked destructive")
 
     async def invoke(**arguments: Any) -> ToolResult:
+        identity = None
+        started = time.monotonic()
+        try:
+            identity = app.identities.current()
+            app.policy.authorize_tool(identity, name)
+        except AppError as exc:
+            if await cast(Any, app.runner).audit_refusal(identity, name, exc, started):
+                return ToolResult.failure(exc)
+            return ToolResult.failure(
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
+            )
         try:
             parsed = args_model.model_validate(arguments)
         except (ValidationError, TypeError, ValueError):
-            return ToolResult.failure(AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments."))
+            error = AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments.")
+            if await cast(Any, app.runner).audit_refusal(identity, name, error, started):
+                return ToolResult.failure(error)
+            return ToolResult.failure(
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
+            )
         try:
             return await handler(parsed)
         except AppError as exc:
-            return ToolResult.failure(exc)
+            if await cast(Any, app.runner).audit_refusal(identity, name, exc, started):
+                return ToolResult.failure(exc)
+            return ToolResult.failure(
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
+            )
         except Exception as exc:
             logger.error("Tool %s failed unexpectedly (%s).", name.value, type(exc).__name__)
+            error = AppError(ErrorCode.INTERNAL, "The request could not be completed.")
+            if await cast(Any, app.runner).audit_refusal(identity, name, error, started):
+                return ToolResult.failure(error)
             return ToolResult.failure(
-                AppError(ErrorCode.INTERNAL, "The request could not be completed.")
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
             )
 
     mcp.add_tool(
