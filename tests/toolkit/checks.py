@@ -37,6 +37,7 @@ from miautrix_itflow_mcp.models import (
 )
 
 from . import HiddenState, MutationCase, ReadCase, Refusal, ToolKit
+from .annotations import EXPECTED_DESTRUCTIVE
 
 ENVELOPE_KEYS = frozenset(
     {
@@ -1052,7 +1053,7 @@ async def reconcile_ignores_other_operations(
     first = await kit.call(case.tool, **_args(case, operation_id=case.operation_id))
     _expect(first.ok, "reconcile-foreign", f"operation A must succeed: {_brief(first)}")
     selected = _steps(case, endpoint)[step_index]
-    other = _args(case, operation_id=_fresh_id())
+    other = _args(case, **(case.foreign_arguments or {}), operation_id=_fresh_id())
     with _lost_response(kit.fake, after=False):
         kit.fake.inject_fault(selected, "drop", nth=_nth(case, endpoint, step_index))
         lost = await kit.call(case.tool, **other)
@@ -1232,6 +1233,32 @@ async def read_hidden_equals_missing(kit: ToolKit, case: ReadCase) -> None:
         )
 
 
+def _numbers(node: Any) -> Iterator[int]:
+    if isinstance(node, bool):
+        return
+    if isinstance(node, int):
+        yield node
+    elif isinstance(node, dict):
+        for child in node.values():
+            yield from _numbers(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from _numbers(child)
+
+
+def _embedded_leaks(result: ToolResult, strings: tuple[str, ...], numbers: tuple[int, ...]) -> str:
+    """What of another client's embedded items shows in ``result`` ('' when nothing)."""
+    dumped = result.model_dump(mode="json")
+    text = json.dumps(dumped, sort_keys=True)
+    for hidden in strings:
+        if hidden in text:
+            return f"{hidden!r} of another client is in the output"
+    found = set(_numbers(dumped)) & set(numbers)
+    if found:
+        return f"number(s) {sorted(found)} (id or total of hidden items) appear in the output"
+    return ""
+
+
 async def read_embedded_hidden(kit: ToolKit, case: ReadCase) -> None:
     """Items embedded in a readable container may belong to another client: they must
     leave no subject, id or total in the output."""
@@ -1241,28 +1268,278 @@ async def read_embedded_hidden(kit: ToolKit, case: ReadCase) -> None:
     async with _maybe_override(kit, {"scopes": case.embedded_scopes or {}}):
         result = await kit.call(case.tool, **(case.embedded_arguments or case.arguments))
     _expect(result.ok, "embedded", f"the container itself is readable: {_brief(result)}")
-    text = json.dumps(result.model_dump(mode="json"), sort_keys=True)
-    for hidden in case.embedded_hidden_strings:
-        _expect(hidden not in text, "embedded", f"{hidden!r} of another client is in the output")
+    leak = _embedded_leaks(result, case.embedded_hidden_strings, case.embedded_hidden_numbers)
+    _expect(not leak, "embedded", leak)
 
-    def numbers(node: Any) -> Iterator[int]:
-        if isinstance(node, bool):
-            return
-        if isinstance(node, int):
-            yield node
-        elif isinstance(node, dict):
-            for child in node.values():
-                yield from numbers(child)
-        elif isinstance(node, list):
-            for child in node:
-                yield from numbers(child)
 
-    found = set(numbers(result.model_dump(mode="json"))) & set(case.embedded_hidden_numbers)
+async def embedded_in_mutation(kit: ToolKit, case: MutationCase) -> None:
+    """A write result must not show items of another client held by the target or its
+    project: not on the first call, the replay, an already-satisfied repeat, or the retry
+    after a lost answer."""
+    if case.embedded_seed is None:
+        return
+    if not (case.embedded_hidden_strings or case.embedded_hidden_numbers):
+        _fail(
+            "embedded-mutation",
+            "KIT problem, not the tool: embedded_seed needs embedded_hidden_strings or "
+            "embedded_hidden_numbers to look for",
+        )
+    scopes = {"scopes": case.embedded_scopes} if case.embedded_scopes is not None else None
+
+    def build() -> Any:
+        seed = case.seed(kit.fake)
+        assert case.embedded_seed is not None
+        case.embedded_seed(kit.fake, seed)
+        return seed
+
+    def scan(result: ToolResult, when: str) -> None:
+        leak = _embedded_leaks(result, case.embedded_hidden_strings, case.embedded_hidden_numbers)
+        _expect(not leak, "embedded-mutation", f"{when}: {leak}")
+
+    async with _maybe_override(kit, scopes):
+        build()
+        args = _args(case, operation_id=case.operation_id)
+        first = await kit.call(case.tool, **args)
+        _expect(first.ok, "embedded-mutation", f"the call itself must work: {_brief(first)}")
+        scan(first, "first call")
+        scan(await kit.call(case.tool, **args), "replay")
+        if case.satisfied_arguments is not None:
+            repeat = await kit.call(
+                case.tool, **_args(case, **case.satisfied_arguments, operation_id=_fresh_id())
+            )
+            _expect(repeat.ok, "embedded-mutation", f"an identical repeat works: {_brief(repeat)}")
+            scan(repeat, "already-satisfied repeat")
+        _reset(kit.fake)
+        build()
+        lost = _args(case, operation_id=_fresh_id())
+        endpoint = _steps(case)[0]
+        with _lost_response(kit.fake, after=True):
+            kit.fake.inject_fault(endpoint, "drop", nth=_nth(case, "", 0), after=True)
+            scan(await kit.call(case.tool, **lost), "lost answer")
+        scan(await kit.call(case.tool, **lost), "retry after a lost answer")
+
+
+# --------------------------------------------------------------------------- annotations
+
+
+async def _published_annotations(kit: ToolKit, tool: str) -> tuple[Any, bool | None]:
+    if tool not in EXPECTED_DESTRUCTIVE:
+        _fail("annotations", f"KIT problem, not the tool: {tool!r} is not in the annotations table")
+    listed = await kit.published_tool(tool)
+    return listed.annotations, EXPECTED_DESTRUCTIVE[tool]
+
+
+async def annotations(kit: ToolKit, case: MutationCase) -> None:
+    """A mutation is not read-only, and its destructive hint is the table's value."""
+    found, expected = await _published_annotations(kit, case.tool)
+    _expect(found is not None, "annotations", f"{case.tool} publishes no annotations")
     _expect(
-        not found,
-        "embedded",
-        f"number(s) {sorted(found)} (id or total of hidden items) appear in the output",
+        found.read_only_hint is False,
+        "annotations",
+        f"{case.tool} writes: readOnlyHint is {found.read_only_hint!r}, expected False",
     )
+    _expect(
+        expected is None or found.destructive_hint is expected,
+        "annotations",
+        f"{case.tool}: destructiveHint is {found.destructive_hint!r}, expected {expected!r}",
+    )
+
+
+async def read_annotations(kit: ToolKit, case: ReadCase) -> None:
+    """A read publishes readOnlyHint true and is never destructive."""
+    found, expected = await _published_annotations(kit, case.tool)
+    _expect(found is not None, "annotations", f"{case.tool} publishes no annotations")
+    _expect(
+        found.read_only_hint is True,
+        "annotations",
+        f"{case.tool} only reads: readOnlyHint is {found.read_only_hint!r}, expected True",
+    )
+    _expect(
+        found.destructive_hint is not True and expected is not True,
+        "annotations",
+        f"{case.tool}: destructiveHint is {found.destructive_hint!r}, expected False",
+    )
+
+
+# --------------------------------------------------------------------------- MCP-REF
+
+
+async def ref_declared(kit: ToolKit, case: MutationCase) -> None:
+    """A step whose POST body carries MCP-REF must be declared in ``ref_steps``; the case
+    cannot call ``ref_steps`` not applicable."""
+    case.seed(kit.fake)
+    result = await kit.call(case.tool, **_args(case, operation_id=case.operation_id))
+    _expect(result.ok, "ref-declared", f"the call itself must work: {_brief(result)}")
+    posts = _posts(kit)
+    for index, entry in enumerate(posts):
+        if "MCP-REF" in json.dumps(entry.get("body", {})) and index not in case.ref_steps:
+            _fail(
+                "ref-declared",
+                f"step {index} sends an MCP-REF but ref_steps={case.ref_steps!r}; "
+                "ref_steps cannot be not_applicable for a step that carries one",
+            )
+
+
+# --------------------------------------------------------------------------- expected_updated_at
+
+EXPECTED = "expected_updated_at"
+STAMP = "2026-01-01 00:00:00"
+STALE = "2000-01-01 00:00:00"
+CHANGED = "2026-01-02 00:00:00"
+
+
+async def _takes_expected(kit: ToolKit, case: MutationCase) -> bool:
+    listed = await kit.published_tool(case.tool)
+    return EXPECTED in (listed.input_schema or {}).get("properties", {})
+
+
+def _updated_key(row: dict[str, Any]) -> str:
+    keys = [name for name in row if name.endswith("_updated_at")]
+    if len(keys) != 1:
+        _fail(
+            "expected-updated-at",
+            f"KIT problem, not the tool: updated_row must hold exactly one *_updated_at "
+            f"column, found {keys}",
+        )
+    return keys[0]
+
+
+def _stamped(case: MutationCase) -> MutationCase:
+    """``case`` whose target row carries a known updated_at that the arguments quote."""
+    if case.updated_row is None:
+        _fail(
+            "expected-updated-at",
+            f"{case.tool} takes expected_updated_at, so the case must supply updated_row "
+            "(the row of the entity it updates); the checks cannot be skipped",
+        )
+    row_of = case.updated_row
+
+    def seed(fake: FakeITFlow) -> Any:
+        planted = case.seed(fake)
+        row = row_of(fake, planted)
+        row[_updated_key(row)] = STAMP
+        return planted
+
+    return replace(case, seed=seed, arguments={**case.arguments, EXPECTED: STAMP})
+
+
+async def expected_right(kit: ToolKit, case: MutationCase) -> None:
+    if not await _takes_expected(kit, case):
+        return
+    stamped = _stamped(case)
+    seed = stamped.seed(kit.fake)
+    result = await kit.call(case.tool, **_args(stamped, operation_id=stamped.operation_id))
+    _expect(
+        result.ok,
+        "expected-right",
+        f"the entity's real updated_at must be accepted: {_brief(result)} "
+        f"{result.error.message if result.error else ''}",
+    )
+    _expect(
+        len(_posts(kit)) == case.posts,
+        "expected-right",
+        f"expected {case.posts} POST(s), saw {len(_posts(kit))}",
+    )
+    _expect(case.effect(kit.fake, seed) == 1, "expected-right", "expected exactly one effect")
+
+
+async def expected_stale(kit: ToolKit, case: MutationCase) -> None:
+    if not await _takes_expected(kit, case):
+        return
+    stamped = _stamped(case)
+    seed = stamped.seed(kit.fake)
+    args = _args(stamped, operation_id=stamped.operation_id, **{EXPECTED: STALE})
+    result = await kit.call(case.tool, **args)
+    _expect(
+        not result.ok and result.error and result.error.code is ErrorCode.CONFLICT,
+        "expected-stale",
+        f"a stale expected_updated_at must give conflict, got {_brief(result)}",
+    )
+    error_text_safe(result, kit, args, tag="expected-stale")
+    _expect(not _posts(kit), "expected-stale", "a POST was sent for a stale expected_updated_at")
+    _expect(
+        case.effect(kit.fake, seed) == _effect_after(case, kit.fake, seed, 0),
+        "expected-stale",
+        "ITFlow changed although expected_updated_at was stale",
+    )
+
+
+async def expected_lost(kit: ToolKit, case: MutationCase) -> None:
+    """The write committed (updated_at moved), the answer was lost: the same operation
+    repeated with the same, now outdated, expected_updated_at must still succeed."""
+    if not await _takes_expected(kit, case):
+        return
+    await uncertain_retry(kit, _stamped(case), after=True, step_index=0)
+
+
+async def expected_hidden(kit: ToolKit, case: MutationCase) -> None:
+    """A stale expected_updated_at on a hidden entity answers like a missing entity."""
+    if not await _takes_expected(kit, case):
+        return
+    if not case.scope_checks:
+        _fail(
+            "expected-hidden",
+            f"{case.tool} takes expected_updated_at, so the case needs scope_checks",
+        )
+    first = case.scope_checks[0]
+    await out_of_scope_equals_missing(
+        kit,
+        case,
+        scope_arg=first[0],
+        missing_value=first[1],
+        hidden_value=first[2],
+        overrides=first[3] if len(first) > 3 else None,
+        state=HiddenState("stale expected_updated_at", None, {EXPECTED: STALE}),
+    )
+
+
+@contextmanager
+def _change_after_read(fake: FakeITFlow, key: str, old: str, new: str) -> Iterator[dict[str, bool]]:
+    """Change column ``key`` of the row holding ``old`` right after the first GET that
+    returned it: a second writer acting between the tool's reads."""
+    original = fake._dispatch
+    state = {"done": False}
+
+    async def wrapper(request: Any, path: str, body: Any, params: Any, entry: Any) -> Any:
+        response = await original(request, path, body, params, entry)
+        if not state["done"] and request.method == "GET":
+            text = bytes(getattr(response, "body", b"")).decode("utf-8", "ignore")
+            if key in text and old in text:
+                for rows in fake.rows.values():
+                    for row in rows:
+                        if row.get(key) == old:
+                            row[key] = new
+                state["done"] = True
+        return response
+
+    fake._dispatch = wrapper
+    try:
+        yield state
+    finally:
+        del fake._dispatch
+
+
+async def expected_race(kit: ToolKit, case: MutationCase) -> None:
+    """The entity changes between prepare and precheck: conflict and no POST."""
+    if not await _takes_expected(kit, case):
+        return
+    stamped = _stamped(case)
+    seed = stamped.seed(kit.fake)
+    assert stamped.updated_row is not None
+    key = _updated_key(stamped.updated_row(kit.fake, seed))
+    with _change_after_read(kit.fake, key, STAMP, CHANGED) as state:
+        result = await kit.call(case.tool, **_args(stamped, operation_id=stamped.operation_id))
+    _expect(
+        state["done"],
+        "expected-race",
+        "KIT problem, not the tool: no read of the entity was seen to change it after",
+    )
+    _expect(
+        not result.ok and result.error and result.error.code is ErrorCode.CONFLICT,
+        "expected-race",
+        f"a change between prepare and precheck must give conflict, got {_brief(result)}",
+    )
+    _expect(not _posts(kit), "expected-race", "a POST was sent after the entity changed")
 
 
 # --------------------------------------------------------------------------- suites
@@ -1284,6 +1561,7 @@ def mutation_checks(case: MutationCase) -> list[tuple[str, _Check]]:
         "satisfied_arguments": case.satisfied_arguments is not None,
         "coerced_arguments": case.coerced_arguments is not None,
         "hidden_states": bool(case.hidden_states),
+        "embedded_seed": case.embedded_seed is not None,
     }
     missing = [
         name for name, given in required.items() if not given and name not in case.not_applicable
@@ -1313,6 +1591,14 @@ def mutation_checks(case: MutationCase) -> list[tuple[str, _Check]]:
         ("concurrency", concurrent_calls),
         ("concurrent_retry", concurrent_retries),
         ("output", output_safe),
+        ("annotations", annotations),
+        ("ref_declared", ref_declared),
+        ("embedded_mutation", embedded_in_mutation),
+        ("expected_right", expected_right),
+        ("expected_stale", expected_stale),
+        ("expected_lost", expected_lost),
+        ("expected_hidden", expected_hidden),
+        ("expected_race", expected_race),
     ]
 
     def bind(function: Callable[..., Awaitable[None]], **kwargs: Any) -> _Check:
@@ -1416,6 +1702,7 @@ def read_checks(case: ReadCase) -> list[tuple[str, Callable[[ToolKit, ReadCase],
     checks: list[tuple[str, Callable[[ToolKit, ReadCase], Awaitable[None]]]] = [
         ("read_roles", read_roles),
         ("read_scope", read_listing_hides_rows),
+        ("read_annotations", read_annotations),
     ]
     if case.missing_arguments is not None:
         checks.append(("read_hidden_equals_missing", read_hidden_equals_missing))
