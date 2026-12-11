@@ -6,6 +6,7 @@ import gzip
 import json
 import logging
 import ssl
+import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import replace
@@ -186,8 +187,52 @@ async def test_process_request_slots_cap_concurrent_upstream_calls() -> None:
 
 
 @pytest.mark.anyio
+async def test_process_request_slots_are_shared_between_event_loops() -> None:
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active >= 4:
+                entered.set()
+        await asyncio.to_thread(release.wait)
+        with lock:
+            active -= 1
+        return httpx.Response(200, json={"success": True, "count": 0, "data": []})
+
+    transport = transport_for(handler)
+
+    def worker() -> None:
+        async def run() -> None:
+            async with HttpxITFlowApi(settings(), transport=transport) as api:
+                await api.read(ReadEndpoint.CLIENTS)
+
+        asyncio.run(run())
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    assert await asyncio.to_thread(entered.wait, 2)
+    await asyncio.sleep(0.05)
+    with lock:
+        assert active == 4 and peak == 4
+    release.set()
+    for thread in threads:
+        await asyncio.to_thread(thread.join, 3)
+        assert not thread.is_alive()
+    assert peak == 4
+
+
+@pytest.mark.anyio
 async def test_write_that_times_out_waiting_for_a_slot_is_never_sent() -> None:
-    settings_with_short_deadline = configured_settings(itflow_timeout_seconds=0.02)
+    settings_with_long_read_deadline = configured_settings(itflow_timeout_seconds=0.5)
+    settings_with_short_write_deadline = configured_settings(itflow_timeout_seconds=0.02)
     release = asyncio.Event()
     entered = 0
     posts = 0
@@ -204,13 +249,15 @@ async def test_write_that_times_out_waiting_for_a_slot_is_never_sent() -> None:
         await release.wait()
         return httpx.Response(200, json={"success": True, "count": 0, "data": []})
 
-    async with HttpxITFlowApi(
-        settings_with_short_deadline, transport=transport_for(handler)
-    ) as api:
-        reads = [asyncio.create_task(api.read(ReadEndpoint.CLIENTS)) for _ in range(4)]
+    transport = transport_for(handler)
+    async with (
+        HttpxITFlowApi(settings_with_long_read_deadline, transport=transport) as read_api,
+        HttpxITFlowApi(settings_with_short_write_deadline, transport=transport) as write_api,
+    ):
+        reads = [asyncio.create_task(read_api.read(ReadEndpoint.CLIENTS)) for _ in range(4)]
         await asyncio.wait_for(enough.wait(), timeout=1)
         with pytest.raises(UpstreamRejected):
-            await api.write(WriteEndpoint.PROJECTS_UPDATE, {"project_id": 1})
+            await write_api.write(WriteEndpoint.PROJECTS_UPDATE, {"project_id": 1})
         assert posts == 0
         release.set()
         await asyncio.gather(*reads, return_exceptions=True)
@@ -229,6 +276,35 @@ async def test_document_listing_has_a_total_response_byte_limit(monkeypatch) -> 
     async with HttpxITFlowApi(settings(), transport=transport_for(handler)) as api:
         with pytest.raises(AppError, match="document listing reached its response-size limit"):
             await api.read_all(ReadEndpoint.DOCUMENTS)
+
+
+@pytest.mark.anyio
+async def test_document_listing_stops_streaming_at_remaining_byte_budget(monkeypatch) -> None:
+    monkeypatch.setattr(client_module, "_MAX_DOCUMENT_LIST_BYTES", 80)
+    consumed = 0
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal consumed
+            for _ in range(256):
+                chunk = b"x" * 4096
+                consumed += len(chunk)
+                yield chunk
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=OversizedStream(),
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler)) as api:
+        with pytest.raises(AppError, match="document listing reached its response-size limit"):
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    assert consumed < 256 * 4096
 
 
 @pytest.mark.anyio
