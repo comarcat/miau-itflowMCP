@@ -30,13 +30,14 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
     async def probe(_identity: Any) -> ReadOutcome:
         results: dict[str, str] = {}
         denial_reasons: dict[str, str] = {}
+        probe_timed_out = False
         connection_failed = asyncio.Event()
         semaphore = asyncio.Semaphore(_HEALTH_PROBE_CONCURRENCY)
 
         async def probe_endpoint(endpoint: ReadEndpoint) -> None:
             async with semaphore:
                 if connection_failed.is_set():
-                    results[endpoint.value] = "unavailable"
+                    results[endpoint.value] = "not_checked"
                     return
                 params = {"limit": 1}
                 if endpoint is ReadEndpoint.TASKS:
@@ -78,7 +79,7 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                             task.cancel()
                         await asyncio.gather(*pending, return_exceptions=True)
                         for endpoint in tasks.values():
-                            results.setdefault(endpoint.value, "unavailable")
+                            results.setdefault(endpoint.value, "not_checked")
                         return
             finally:
                 for task in pending:
@@ -89,8 +90,9 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
             async with asyncio.timeout(_HEALTH_PROBE_TIMEOUT_SECONDS):
                 await probe_all()
         except TimeoutError:
+            probe_timed_out = True
             for endpoint in ReadEndpoint:
-                results.setdefault(endpoint.value, "unavailable")
+                results.setdefault(endpoint.value, "not_checked")
 
         return ReadOutcome.unscoped(
             "health",
@@ -104,6 +106,7 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                 "read_only": app.settings.read_only,
                 "read_endpoints": results,
                 "read_endpoint_denial_reasons": denial_reasons,
+                "probe_timed_out": probe_timed_out,
             },
         )
 

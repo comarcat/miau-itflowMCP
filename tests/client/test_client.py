@@ -94,6 +94,43 @@ async def test_read_errors_distinguish_transport_failure_from_answered_520() -> 
 
 
 @pytest.mark.anyio
+async def test_malformed_gzip_error_drops_httpx_request_from_exception_chain() -> None:
+    secret = "fake-test-key"
+
+    async def malformed_gzip(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"not a gzip stream",
+            headers={"content-encoding": "gzip"},
+        )
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(malformed_gzip), sleep=no_sleep
+    ) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read(ReadEndpoint.CLIENTS)
+
+    error = caught.value
+    assert error.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert error.retryable is True
+    assert error.message == "ITFlow answered with an error."
+    chain = []
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        chain.append(current)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert all(not isinstance(item, (httpx.Request, httpx.Headers)) for item in chain)
+    assert secret not in repr(error)
+    assert secret not in "".join(repr(item) for item in chain)
+
+
+@pytest.mark.anyio
 async def test_read_parses_data_and_exact_no_results_message() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["X-API-Key"] == "fake-test-key"

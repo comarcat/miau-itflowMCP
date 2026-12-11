@@ -253,6 +253,7 @@ class HttpxITFlowApi:
         for attempt in range(_MAX_RETRIES + 1):
             failure = False
             certificate_error = False
+            decoding_error = False
             try:
                 safe_params = {
                     key: value for key, value in params.items() if key.lower() != "api_key"
@@ -261,13 +262,15 @@ class HttpxITFlowApi:
                 response = await self._send_bounded(request)
             except AppError:
                 raise
-            except httpx.DecodingError as exc:
-                raise AppError(
-                    ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True
-                ) from exc
+            except httpx.DecodingError:
+                decoding_error = True
             except Exception as exc:
                 failure = True
                 certificate_error = self._has_certificate_error(exc)
+            if decoding_error:
+                # Raise after leaving the exception handler so the HTTPX error,
+                # including its request and credential headers, is not chained.
+                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True)
             if certificate_error:
                 raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _COULD_NOT_REACH_ITFLOW)
             if failure:

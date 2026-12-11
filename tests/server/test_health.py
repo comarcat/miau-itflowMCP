@@ -119,10 +119,9 @@ async def test_health_stops_on_unavailable_and_bounds_total_duration(monkeypatch
     assert result.structured_content["ok"] is True
     assert result.structured_content["data"]["itflow_available"] is False
     assert len(api.calls) <= 3
-    assert all(
-        value == "unavailable"
-        for value in result.structured_content["data"]["read_endpoints"].values()
-    )
+    statuses = result.structured_content["data"]["read_endpoints"]
+    assert statuses[ReadEndpoint.CLIENTS.value] == "unavailable"
+    assert sum(value == "not_checked" for value in statuses.values()) == 5
 
 
 @pytest.mark.anyio
@@ -180,7 +179,8 @@ async def test_health_review_states_are_bounded_and_classified(
         assert set(data["read_endpoints"].values()) == {"available"}
     elif state == "closed_port":
         assert data["itflow_available"] is False
-        assert set(data["read_endpoints"].values()) == {"unavailable"}
+        assert data["read_endpoints"][ReadEndpoint.CLIENTS.value] == "unavailable"
+        assert sum(value == "not_checked" for value in data["read_endpoints"].values()) == 5
     elif state == "wrong_key":
         assert data["itflow_available"] is True
         assert set(data["read_endpoints"].values()) == {"denied"}
@@ -191,6 +191,8 @@ async def test_health_review_states_are_bounded_and_classified(
         assert sum(value == "available" for value in data["read_endpoints"].values()) == 5
     elif state == "slow":
         assert data["itflow_available"] is False
+        assert data["probe_timed_out"] is True
+        assert set(data["read_endpoints"].values()) == {"not_checked"}
     elif state == "html_520":
         assert data["itflow_available"] is True
         assert data["read_endpoints"][ReadEndpoint.CLIENTS.value] == "unavailable"
@@ -199,10 +201,46 @@ async def test_health_review_states_are_bounded_and_classified(
         assert state == "html_403"
         assert data["itflow_available"] is False
         assert set(data["read_endpoints"].values()) == {"denied"}
+    if state != "slow":
+        assert data["probe_timed_out"] is False
 
 
 def test_health_probe_deadline_is_ten_seconds() -> None:
     assert health_module._HEALTH_PROBE_TIMEOUT_SECONDS == 10.0
+
+
+@pytest.mark.anyio
+async def test_health_expiry_marks_unfinished_probes_not_checked(monkeypatch) -> None:
+    monkeypatch.setattr(health_module, "_HEALTH_PROBE_TIMEOUT_SECONDS", 0.05)
+
+    class DelayedApi(_Api):
+        async def read(self, endpoint: ReadEndpoint, params=None):
+            self.calls.append((endpoint, dict(params or {})))
+            await asyncio.sleep(
+                0.04
+                if endpoint
+                in {
+                    ReadEndpoint.CLIENTS,
+                    ReadEndpoint.PROJECTS,
+                    ReadEndpoint.TICKETS,
+                }
+                else 0.2
+            )
+            return []
+
+    api = DelayedApi()
+    started = time.perf_counter()
+    async with Client(create_server(_app(api))) as client:
+        result = await client.call_tool("itflow_health", {})
+    elapsed = time.perf_counter() - started
+    data = result.structured_content["data"]
+
+    assert elapsed < 0.15, f"probe deadline took {elapsed:.3f}s"
+    assert data["probe_timed_out"] is True
+    statuses = data["read_endpoints"]
+    assert sum(value == "available" for value in statuses.values()) == 3
+    assert sum(value == "not_checked" for value in statuses.values()) == 3
+    assert data["itflow_available"] is True
 
 
 @pytest.mark.anyio
