@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+import pytest
+
+import miautrix_itflow_mcp.__main__ as entrypoint
+from miautrix_itflow_mcp.config import Settings
+from miautrix_itflow_mcp.errors import AppError, ErrorCode
+from miautrix_itflow_mcp.ports import AppContext
+
+
+class _Context:
+    def __init__(self, events: list[str], *, fail: bool = False) -> None:
+        self.events = events
+        self.fail = fail
+
+    async def __aenter__(self) -> AppContext:
+        self.events.append("enter")
+        if self.fail:
+            raise AppError(ErrorCode.UNSUPPORTED, "safe entry failure")
+        return cast(AppContext, SimpleNamespace())
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.events.append("exit")
+
+
+def _factory(events: list[str]):
+    def provide(_settings: Settings) -> _Context:
+        return _Context(events)
+
+    return provide
+
+
+def test_build_context_fails_closed_until_integration() -> None:
+    async def enter() -> None:
+        async with entrypoint._build_context(cast(Settings, SimpleNamespace())):
+            pytest.fail("the incomplete runtime must not yield a partial service")
+
+    with pytest.raises(AppError, match="pending integration"):
+        asyncio.run(enter())
+
+
+def test_injected_context_wraps_normal_transport() -> None:
+    events: list[str] = []
+
+    async def transport(_app: AppContext, _settings: Settings) -> None:
+        events.append("transport")
+
+    entrypoint._run(
+        cast(Settings, SimpleNamespace(transport="stdio")),
+        context_factory=_factory(events),
+        transport_runner=transport,
+    )
+    assert events == ["enter", "transport", "exit"]
+
+
+def test_context_exits_when_transport_raises() -> None:
+    events: list[str] = []
+
+    async def transport(_app: AppContext, _settings: Settings) -> None:
+        events.append("transport")
+        raise RuntimeError("transport failure")
+
+    with pytest.raises(RuntimeError, match="transport failure"):
+        entrypoint._run(
+            cast(Settings, SimpleNamespace(transport="stdio")),
+            context_factory=_factory(events),
+            transport_runner=transport,
+        )
+    assert events == ["enter", "transport", "exit"]
+
+
+def test_context_exits_when_transport_is_cancelled() -> None:
+    events: list[str] = []
+
+    async def transport(_app: AppContext, _settings: Settings) -> None:
+        events.append("transport")
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        entrypoint._run(
+            cast(Settings, SimpleNamespace(transport="stdio")),
+            context_factory=_factory(events),
+            transport_runner=transport,
+        )
+    assert events == ["enter", "transport", "exit"]
+
+
+@pytest.mark.parametrize("received_signal", [signal.SIGTERM, signal.SIGINT])
+def test_http_signal_shutdown_exits_context(received_signal, monkeypatch) -> None:
+    events: list[str] = []
+    import uvicorn
+
+    monkeypatch.setattr("miautrix_itflow_mcp.server.create_server", lambda _app: object())
+    monkeypatch.setattr(
+        "miautrix_itflow_mcp.server.create_http_app", lambda _mcp, _settings: object()
+    )
+
+    class _Server:
+        def __init__(self, _config) -> None:
+            self.should_exit = False
+
+        def handle_exit(self, sig, _frame) -> None:
+            events.append(f"signal:{sig}")
+            self.should_exit = True
+
+        async def serve(self) -> None:
+            assert events[-1] == "enter"
+            self.handle_exit(received_signal, None)
+
+    monkeypatch.setattr(uvicorn, "Config", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(uvicorn, "Server", _Server)
+    entrypoint._run(
+        cast(
+            Settings,
+            SimpleNamespace(
+                transport="http", bind="127.0.0.1", port=8765, tls_cert_file=None, tls_key_file=None
+            ),
+        ),
+        context_factory=_factory(events),
+    )
+    assert events == ["enter", f"signal:{received_signal}", "exit"]
+
+
+def test_context_entry_failure_logs_safe_reason_and_returns_nonzero(
+    monkeypatch, caplog, capsys
+) -> None:
+    settings = cast(Settings, SimpleNamespace())
+
+    def fail_on_entry(_settings: Settings) -> _Context:
+        return _Context([], fail=True)
+
+    monkeypatch.setattr(entrypoint, "load_settings", lambda: settings)
+    monkeypatch.setattr(entrypoint, "_build_context", fail_on_entry)
+    monkeypatch.setattr(sys, "argv", ["miautrix-itflow-mcp", "run"])
+    caplog.set_level("ERROR", logger="miautrix_itflow_mcp")
+    code = entrypoint.main()
+    assert code == 1
+    assert "AppError" in caplog.text
+    assert "safe entry failure" in caplog.text
+    assert "secret" not in caplog.text.lower()
+    assert capsys.readouterr().out == ""
+
+
+def test_untrusted_exception_text_is_not_logged(monkeypatch, caplog) -> None:
+    settings = cast(Settings, SimpleNamespace())
+
+    class SecretContext:
+        async def __aenter__(self) -> AppContext:
+            raise RuntimeError("FAKE_BEARER_SECRET")
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    def fail_on_entry(_settings: Settings) -> SecretContext:
+        return SecretContext()
+
+    monkeypatch.setattr(entrypoint, "load_settings", lambda: settings)
+    monkeypatch.setattr(entrypoint, "_build_context", fail_on_entry)
+    monkeypatch.setattr(sys, "argv", ["miautrix-itflow-mcp", "run"])
+    caplog.set_level("ERROR", logger="miautrix_itflow_mcp")
+    assert entrypoint.main() == 1
+    assert "RuntimeError" in caplog.text
+    assert "FAKE_BEARER_SECRET" not in caplog.text
+
+
+def test_main_logs_to_stderr_only_in_a_subprocess() -> None:
+    script = textwrap.dedent(
+        """
+        import miautrix_itflow_mcp.__main__ as entry
+        from miautrix_itflow_mcp.errors import AppError, ErrorCode
+        class Context:
+            async def __aenter__(self):
+                raise AppError(ErrorCode.UNSUPPORTED, 'safe startup reason')
+            async def __aexit__(self, *args): pass
+        entry.load_settings = lambda: object()
+        entry._build_context = lambda _settings: Context()
+        raise SystemExit(entry.main())
+        """
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "safe startup reason" in result.stderr
+
+
+def _process_env(tmp_path: Path, transport: str, port: int) -> dict[str, str]:
+    import hashlib
+    import os
+
+    identities = tmp_path / "identities.toml"
+    identities.write_text(
+        "[[identity]]\nname='reader'\nrole='reader'\n"
+        f"token_sha256='{hashlib.sha256(b'fake-token').hexdigest()}'\nclient_ids=[0]\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    values = {
+        "ITFLOW_BASE_URL": "https://itflow.example.invalid",
+        "ITFLOW_API_KEY": "fake-example-key",
+        "MCP_IDENTITIES_FILE": str(identities),
+        "MCP_STDIO_IDENTITY": "reader",
+        "MCP_ALLOWED_CLIENT_IDS": "0",
+        "MCP_DB_PATH": str(tmp_path / "operations.sqlite3"),
+        "MCP_TRANSPORT": transport,
+    }
+    if port:
+        values["MCP_PORT"] = str(port)
+        values["MCP_ALLOWED_HOSTS"] = f"127.0.0.1:{port}"
+    env.update(values)
+    return env
+
+
+def _main_script(marker: Path) -> str:
+    return textwrap.dedent(
+        f"""
+        from pathlib import Path
+        from types import SimpleNamespace
+        import miautrix_itflow_mcp.__main__ as entry
+        class Api:
+            async def read(self, endpoint, params=None): return []
+        class Runner:
+            async def read(self, tool, call): raise RuntimeError('unused')
+        class Context:
+            def __init__(self, settings): self.settings = settings
+            async def __aenter__(self):
+                return SimpleNamespace(settings=self.settings, api=Api(), runner=Runner())
+            async def __aexit__(self, *args): Path({str(marker)!r}).write_text('closed')
+        entry._build_context = lambda settings: Context(settings)
+        original_stdio = entry._run_stdio
+        async def signal_ready(mcp):
+            Path({str(marker.with_suffix(".ready"))!r}).write_text('ready')
+            await original_stdio(mcp)
+        entry._run_stdio = signal_ready
+        raise SystemExit(entry.main())
+        """
+    )
+
+
+@pytest.mark.parametrize("received_signal", ["term", "interrupt"])
+def test_real_http_process_exits_context_on_signal(tmp_path: Path, received_signal: str) -> None:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    marker = tmp_path / "context-exited"
+    env = _process_env(tmp_path, "http", port)
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    process = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", _main_script(marker)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=flags,
+    )
+    try:
+        import httpx2
+
+        for _ in range(100):
+            try:
+                if httpx2.get(f"http://127.0.0.1:{port}/healthz", timeout=0.2).status_code == 200:
+                    break
+            except httpx2.HTTPError:
+                time.sleep(0.05)
+        else:
+            pytest.fail("HTTP subprocess did not start")
+        if os.name == "nt":
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        elif received_signal == "term":
+            process.send_signal(signal.SIGTERM)
+        else:
+            process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, stderr
+        assert marker.read_text(encoding="utf-8") == "closed"
+        assert stdout == ""
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not expose graceful SIGTERM")
+def test_real_stdio_process_exits_context_on_signal(tmp_path: Path) -> None:
+    marker = tmp_path / "stdio-context-exited"
+    env = _process_env(tmp_path, "stdio", 0)
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    process = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", _main_script(marker)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=flags,
+    )
+    try:
+        ready = marker.with_suffix(".ready")
+        for _ in range(200):
+            if ready.exists():
+                break
+            if process.poll() is not None:
+                pytest.fail("stdio subprocess exited before starting the transport")
+            time.sleep(0.05)
+        else:
+            pytest.fail("stdio subprocess did not start")
+        if os.name == "nt":
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, stderr
+        assert marker.read_text(encoding="utf-8") == "closed"
+        assert stdout == ""
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
