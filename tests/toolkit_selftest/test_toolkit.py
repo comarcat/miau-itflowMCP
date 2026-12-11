@@ -369,3 +369,18 @@ def test_case_fields_are_documented() -> None:
             assert name in readme or name in {"operation_id"}, name
     for name in ReadCase.__dataclass_fields__:
         assert name in readme or name == "kit", name
+
+
+@pytest.mark.anyio
+async def test_warnings_are_checked_for_upstream_text_and_arguments(tmp_path: Path) -> None:
+    from miautrix_itflow_mcp.models import ToolResult
+
+    async with _make(tmp_path) as kit:
+        seed_world(kit.fake)
+        leaked = ToolResult(ok=True, warnings=("Quarterly firewall review differs.",))
+        with pytest.raises(AssertionError, match="error message contains"):
+            error_text_safe(leaked, kit, {})
+        error_text_safe(
+            ToolResult(ok=True, warnings=("assigned_to: stored differently.",)), kit, {}
+        )
+        read_output_safe(leaked.model_dump(mode="json"), declared={"x"})
