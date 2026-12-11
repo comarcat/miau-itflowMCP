@@ -1182,12 +1182,11 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
     ]
     if exposed:
         tls_dir = system.paths.etc / "tls"
-        tls_path = system.paths.resolve(tls_dir)
         tls_old = system.snapshot([tls_dir])
         tls_actions = [
             Action(
                 "create TLS directory",
-                lambda: tls_path.mkdir(parents=True, exist_ok=True, mode=0o755),
+                lambda: system.make_directory(tls_dir, parents=True, exist_ok=True, mode=0o755),
                 lambda: system.restore_snapshot(tls_old),
                 {"type": "snapshot", "state": tls_old},
             ),
