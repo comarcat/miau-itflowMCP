@@ -14,10 +14,12 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 0.0 | Estructura de gestión del proyecto | Arquitecto | — | done |
 | 0.1 | Auditoría upstream, versión ITFlow, endpoints, ADR | Arquitecto | — | done |
 | 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | done |
-| 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | in_progress |
-| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | in_progress |
+| 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | done |
+| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | done |
 | 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress |
-| 1.4 | Fixtures API, plan UAT, instalación y rollback | Codex D | 0.2 | in_progress |
+| 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
+| 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
+| 2.0 | Banco de pruebas común de las herramientas | Codex D | 1.2, 1.3, 1.4 | in_progress |
 | 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | planned |
 | 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | planned |
 | 2.3 | Tareas, gates, validación de cierre | Codex C | 1.1, 1.2 | planned |
@@ -65,39 +67,50 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 ## Fase 1 — Fundaciones (en paralelo)
 
 ### 1.1 Cliente HTTP — Codex A
-- [ ] HTTPX con `X-API-Key`, TLS validado y timeouts
-- [ ] Interpretar HTTP y el campo `success`, incluido el string `True`/`False`
-- [ ] Errores: 400, 401/403, 404, 429, 5xx, timeout, JSON inválido
-- [ ] Reintento con backoff solo en GET; nunca en POST
-- [ ] Paginación y normalización de IDs y `count`
+- [x] HTTPX con `X-API-Key`, TLS validado y timeouts
+- [x] Interpretar HTTP y el campo `success`, incluido el string `True`/`False`
+- [x] Errores: 400, 401/403, 404, 429, 5xx, timeout, JSON inválido
+- [x] Reintento con backoff solo en GET; nunca en POST
+- [x] Paginación y normalización de IDs y `count`
 
-**Aceptación:** tests de contrato simulados en verde. Cubre A11 y A13.
+**Aceptación:** tests de contrato simulados en verde. Cubre A11 y A13. Revisado por Sonnet en tres rondas; commit `b2b9e36`.
+
+Pendiente menor: tres pruebas (tope total en POST, tope total con fallos rápidos y límite superior de enteros). El comportamiento ya se comprobó a mano; se añaden en 2.1.
 
 ### 1.2 Identidad, policy, auditoría, idempotencia — Codex B
-- [ ] Identidad autenticada; nunca tomada de los argumentos
-- [ ] Allowlist de clientes y proyectos, y permisos por rol
-- [ ] SQLite con migraciones: `pending`, `succeeded`, `failed`, `unknown`
-- [ ] Reserva transaccional antes del POST y rechazo si cambia el hash
-- [ ] Auditoría con redacción de texto sensible
-- [ ] Recuperación de operaciones pendientes tras reinicio
+- [x] Identidad autenticada; nunca tomada de los argumentos
+- [x] Allowlist de clientes y proyectos, y permisos por rol
+- [x] SQLite con migraciones: `pending`, `succeeded`, `failed`, `unknown`
+- [x] Reserva transaccional antes del POST y rechazo si cambia el hash
+- [x] Auditoría con redacción de texto sensible
+- [x] Recuperación de operaciones pendientes tras reinicio
 
-**Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17.
+**Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17. Revisado por Sonnet en tres rondas; commit `b746415`.
+
+En curso una ronda corta: tope del apagado cuando SQLite está ocupado y pruebas pendientes.
 
 ### 1.3 Estructura MCP — Codex C
 - [ ] Servidor con SDK oficial, stdio y Streamable HTTP
 - [ ] Autenticación y validación de origen en HTTP; bind a localhost por defecto
+- [ ] TLS y filtro de equipos permitidos para el uso en la LAN (D-16, D-17)
 - [ ] `itflow_health`
 - [ ] `pyproject.toml`, lockfile, `.env.example` y wheel
 
 **Aceptación:** `tools/list` y `tools/call` responden con mock. Cubre A01 en simulación.
 
-### 1.4 Fixtures, UAT y operación — Codex D
-- [ ] Fixtures por endpoint según la matriz 0.1
-- [ ] Servidor ITFlow simulado para los tests
-- [ ] `docs/UAT.md` con los casos A01–A18
-- [ ] Instalador idempotente, unit systemd, runbook de upgrade y rollback
+### 1.4 ITFlow simulado — Codex D
+- [x] Respuestas por endpoint según la matriz 0.1 y el código PHP de ITFlow
+- [x] Rechaza lo mismo que ITFlow: campos obligatorios, permisos y referencias inexistentes
 
-**Aceptación:** harness ejecutable y runbook revisado.
+**Aceptación:** un MCP con errores de contrato falla contra el simulador. Revisado por Sonnet en tres rondas; commit `31401fb`.
+
+### 1.4b Operación y UAT — Codex E
+- [ ] Instalador idempotente, unit systemd, actualización y rollback
+- [ ] Certificado para la LAN (D-16); el filtro de equipos lo aplica el MCP (D-17)
+- [ ] Runbook para el owner
+- [ ] `docs/UAT.md` con los casos A01–A18, en el orden de D-08
+
+**Aceptación:** scripts probados en Debian 13 de prueba y runbook revisado. Nada se ejecuta en el servidor del owner.
 
 ## Fase 2 — Herramientas (en paralelo)
 

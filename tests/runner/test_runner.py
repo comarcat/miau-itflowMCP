@@ -1,0 +1,1086 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from miautrix_itflow_mcp.endpoints import WriteEndpoint
+from miautrix_itflow_mcp.errors import AppError, ErrorCode, UpstreamRejected, UpstreamUncertain
+from miautrix_itflow_mcp.models import Identity, Role, Scope, ToolName, Verification
+from miautrix_itflow_mcp.ports import (
+    Plan,
+    ReadOutcome,
+    ScopedItem,
+    Step,
+    VerifiedEntity,
+    WriteResult,
+)
+from miautrix_itflow_mcp.runner import OperationRunner
+from miautrix_itflow_mcp.storage import Database
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+_CRASH_CHILD = r"""
+import asyncio, json, os
+from pathlib import Path
+from miautrix_itflow_mcp.endpoints import WriteEndpoint
+from miautrix_itflow_mcp.errors import AppError, ErrorCode
+from miautrix_itflow_mcp.models import Identity, Role, Scope, ToolName
+from miautrix_itflow_mcp.ports import Plan, Step, VerifiedEntity, WriteResult
+from miautrix_itflow_mcp.runner import OperationRunner
+from miautrix_itflow_mcp.storage import Database
+
+stage = os.environ['CRASH_STAGE']
+db_path = Path(os.environ['CRASH_DB'])
+marker_path = Path(os.environ['CRASH_MARKER'])
+def stop(name):
+    if stage == name: os._exit(87)
+class CrashDB(Database):
+    async def reserve(self, *args, **kwargs):
+        result = await super().reserve(*args, **kwargs); stop('reserved'); return result
+    async def set_step(self, identity, op_id, name, status, *args, **kwargs):
+        await super().set_step(identity, op_id, name, status, *args, **kwargs)
+        stop(f'{status}:{name}')
+class IDs:
+    def current(self): return Identity('matrix', Role.ORCHESTRATOR, frozenset({0}))
+class Policy:
+    def authorize_tool(self, identity, tool): pass
+    def authorize_scope(self, identity, tool, scope):
+        if scope.client_id != 0: raise AppError(ErrorCode.NOT_FOUND, 'missing')
+    def allows(self, identity, scope): return scope.client_id == 0
+class API:
+    async def write(self, endpoint, body):
+        values = json.loads(marker_path.read_text()) if marker_path.exists() else {}
+        name = body['step']; values[name] = values.get(name, 0) + 1
+        marker_path.write_text(json.dumps(values)); stop(f'post:{name}')
+        return WriteResult(100 + int(name[-1]), 1)
+async def main():
+    db = CrashDB(db_path); await db.start(); api = API(); steps = []
+    for index in (1, 2):
+        name = f'step{index}'
+        async def verify(wr, name=name, index=index):
+            stop(f'verify:{name}'); return VerifiedEntity(100 + index, {'id': 100 + index})
+        async def reconcile(name=name, index=index):
+            values = json.loads(marker_path.read_text()) if marker_path.exists() else {}
+            return VerifiedEntity(100 + index, {'id': 100 + index}) if values.get(name) else None
+        steps.append(Step(name, next(iter(WriteEndpoint)), {'step': name}, verify, reconcile))
+    plan = Plan('project', Scope(0), steps)
+    runner = OperationRunner(IDs(), Policy(), api, db)
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT,
+        'matrix-operation',
+        {'v': 1},
+        lambda identity, ref: asyncio.sleep(0, result=plan),
+    )
+    await runner.shutdown(); await db.close()
+    raise SystemExit(0 if result.ok else 2)
+asyncio.run(main())
+"""
+
+
+class Identities:
+    def current(self):
+        return Identity("fake-orchestrator", Role.ORCHESTRATOR, frozenset({0}))
+
+
+class MissingIdentity:
+    def current(self):
+        raise AppError(ErrorCode.UNAUTHENTICATED, "Authentication is required.")
+
+
+class Policy:
+    def authorize_tool(self, identity, tool):
+        return None
+
+    def authorize_scope(self, identity, tool, scope):
+        if not self.allows(identity, scope):
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+
+    def allows(self, identity, scope):
+        return scope.client_id == 0
+
+
+class API:
+    def __init__(self, *, fail_verify=False, fail_write=None):
+        self.posts = 0
+        self.fail_verify = fail_verify
+        self.fail_write = fail_write
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def write(self, endpoint, body):
+        self.posts += 1
+        self.entered.set()
+        if self.release.is_set():
+            await self.release.wait()
+        if self.fail_write:
+            raise self.fail_write
+        return WriteResult(301, 1)
+
+
+def build_step(api, name="create"):
+    async def verify(write_result):
+        if api.fail_verify:
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "Read failed.", True)
+        return VerifiedEntity(
+            write_result.insert_id or 301, {"project_id": write_result.insert_id or 301}
+        )
+
+    async def reconcile():
+        return None
+
+    return Step(
+        name, next(iter(WriteEndpoint)), {"client_id": 0, "project_id": 301}, verify, reconcile
+    )
+
+
+def build_plan(api, steps=None, precheck=None):
+    return Plan("project", Scope(0), steps or [build_step(api)], precheck=precheck)
+
+
+async def make_runner(tmp_path, api):
+    db = Database(tmp_path / "runner.sqlite")
+    await db.start()
+    runner = OperationRunner(Identities(), Policy(), api, db)
+    return runner, db
+
+
+@pytest.mark.anyio
+async def test_denied_and_unauthenticated_calls_are_audited(tmp_path):
+    api = API()
+    db = Database(tmp_path / "denied.sqlite")
+    await db.start()
+
+    class DeniedPolicy(Policy):
+        def authorize_tool(self, identity, tool):
+            raise AppError(ErrorCode.FORBIDDEN, "This operation is not permitted.")
+
+    denied_runner = OperationRunner(Identities(), DeniedPolicy(), api, db)
+    read = await denied_runner.read(ToolName.GET_TICKET, lambda identity: _outcome(None))
+    assert read.error.code is ErrorCode.FORBIDDEN
+    denied_mutation = await denied_runner.mutate(
+        ToolName.CREATE_PROJECT,
+        "denied-op-001",
+        {"x": 1},
+        lambda identity, ref: _outcome(None),
+    )
+    assert denied_mutation.error.code is ErrorCode.FORBIDDEN
+    unauth_runner = OperationRunner(MissingIdentity(), Policy(), api, db)
+    unauth = await unauth_runner.mutate(
+        ToolName.CREATE_PROJECT,
+        "unauth-op-001",
+        {"x": 1},
+        lambda identity, ref: _outcome(None),
+    )
+    assert unauth.error.code is ErrorCode.UNAUTHENTICATED
+    rows = await asyncio.to_thread(
+        lambda: db._connection.execute(
+            "SELECT identity,tool,outcome,error_code FROM audit ORDER BY id"
+        ).fetchall()
+    )
+    assert [(row[0], row[2], row[3]) for row in rows] == [
+        ("fake-orchestrator", "denied", "forbidden"),
+        ("fake-orchestrator", "denied", "forbidden"),
+        ("unauthenticated", "denied", "unauthenticated"),
+    ]
+    await denied_runner.shutdown()
+    await unauth_runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_A10_A17_many_concurrent_same_operation_posts_once_and_mismatch_rejected(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    prepare_calls = 0
+
+    async def prepare(identity, ref):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return build_plan(api)
+
+    results = await asyncio.gather(
+        *[
+            runner.mutate(ToolName.CREATE_PROJECT, "same-op-001", {"name": "x"}, prepare)
+            for _ in range(24)
+        ]
+    )
+    assert api.posts == 1
+    assert all(
+        result.ok or result.error.code is ErrorCode.OPERATION_IN_PROGRESS for result in results
+    )
+    assert all(
+        result.error.code is ErrorCode.OPERATION_IN_PROGRESS for result in results if not result.ok
+    )
+    audit_count = await asyncio.to_thread(
+        lambda: db._connection.execute(
+            "SELECT COUNT(*) FROM audit WHERE operation_id='same-op-001'"
+        ).fetchone()[0]
+    )
+    assert audit_count == len(results)
+    mismatch = await runner.mutate(ToolName.CREATE_PROJECT, "same-op-001", {"name": "y"}, prepare)
+    assert mismatch.error.code is ErrorCode.OPERATION_MISMATCH
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_success_replay_skips_prepare_and_reauthorizes_saved_scope(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    first = await runner.mutate(ToolName.CREATE_PROJECT, "replay-op-001", {"x": 1}, prepare)
+
+    async def forbidden_prepare(identity, ref):
+        pytest.fail("replay must not call prepare")
+
+    replay = await runner.mutate(
+        ToolName.CREATE_PROJECT, "replay-op-001", {"x": 1}, forbidden_prepare
+    )
+    assert first.ok and replay.ok and api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_success_replay_denies_after_scope_access_is_revoked(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    assert (await runner.mutate(ToolName.CREATE_PROJECT, "replay-denied", {"x": 1}, prepare)).ok
+
+    class DeniedReplayPolicy(Policy):
+        def authorize_scope(self, identity, tool, scope):
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+
+    runner.policy = DeniedReplayPolicy()
+
+    async def forbidden_prepare(identity, ref):
+        pytest.fail("replay must use stored scope without prepare")
+
+    replay = await runner.mutate(
+        ToolName.CREATE_PROJECT, "replay-denied", {"x": 1}, forbidden_prepare
+    )
+    assert replay.error.code is ErrorCode.NOT_FOUND
+    assert api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_unknown_reconcile_miss_never_posts_again(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    api.fail_write = UpstreamUncertain()
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "unknown-op-001", {"x": 1}, prepare)
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert api.posts == 1
+    assert await db.step_status("fake-orchestrator", "unknown-op-001", "create") == "unknown"
+    api.fail_write = None
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "unknown-op-001", {"x": 1}, prepare)
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert api.posts == 1
+    assert (await db.lookup("fake-orchestrator", "unknown-op-001"))["status"] == "unknown"
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_unknown_reconcile_error_stays_unknown_without_post(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def reconcile_error():
+        raise AppError(ErrorCode.CONFLICT, "Multiple matches need review.")
+
+    async def prepare(identity, ref):
+        step = build_step(api)
+        return build_plan(
+            api,
+            [Step(step.name, step.endpoint, step.body, step.verify, reconcile_error)],
+        )
+
+    api.fail_write = UpstreamUncertain()
+    first = await runner.mutate(ToolName.CREATE_PROJECT, "reconcile-op-001", {"x": 1}, prepare)
+    assert first.error.code is ErrorCode.OUTCOME_UNKNOWN
+    api.fail_write = None
+    second = await runner.mutate(ToolName.CREATE_PROJECT, "reconcile-op-001", {"x": 1}, prepare)
+    assert second.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert api.posts == 1
+    assert (await db.lookup("fake-orchestrator", "reconcile-op-001"))["status"] == "unknown"
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_unknown_operation_with_no_step_row_runs_precheck_and_finishes(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    from miautrix_itflow_mcp.runner import _payload_hash
+
+    digest = _payload_hash(ToolName.CREATE_PROJECT, {"x": 1})
+    await db.reserve(
+        "fake-orchestrator",
+        "unknown-empty-001",
+        ToolName.CREATE_PROJECT.value,
+        digest,
+        {"client_id": 0, "project_id": None, "ticket_id": None},
+        {
+            "identity": "fake-orchestrator",
+            "tool": "create_project",
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.set_status("fake-orchestrator", "unknown-empty-001", "unknown")
+    prechecks = 0
+
+    async def precheck():
+        nonlocal prechecks
+        prechecks += 1
+
+    async def prepare(identity, ref):
+        return build_plan(api, precheck=precheck)
+
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "unknown-empty-001", {"x": 1}, prepare)
+    assert result.ok and api.posts == 1 and prechecks == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_failed_step_does_not_suppress_precheck_on_retry(tmp_path):
+    api = API(fail_write=UpstreamRejected(retryable=True))
+    runner, db = await make_runner(tmp_path, api)
+    checks = 0
+
+    async def precheck():
+        nonlocal checks
+        checks += 1
+
+    async def prepare(identity, ref):
+        return build_plan(api, precheck=precheck)
+
+    first = await runner.mutate(ToolName.CREATE_TASK, "failed-step-001", {"x": 1}, prepare)
+    assert (
+        not first.ok
+        and await db.step_status("fake-orchestrator", "failed-step-001", "create") == "failed"
+    )
+    api.fail_write = None
+    api.release.set()
+    second = await runner.mutate(ToolName.CREATE_TASK, "failed-step-001", {"x": 1}, prepare)
+    assert second.ok and checks == 2 and api.posts == 2
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_reconcile_conflict_is_unknown_and_explains_human_review(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    from miautrix_itflow_mcp.runner import _payload_hash
+
+    digest = _payload_hash(ToolName.CREATE_PROJECT, {"x": 1})
+    await db.reserve(
+        "fake-orchestrator",
+        "conflict-reconcile-001",
+        "create_project",
+        digest,
+        {"client_id": 0, "project_id": None, "ticket_id": None},
+        {
+            "identity": "fake-orchestrator",
+            "tool": "create_project",
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.set_step("fake-orchestrator", "conflict-reconcile-001", "create", "attempting")
+    await db.set_status("fake-orchestrator", "conflict-reconcile-001", "unknown")
+
+    async def prepare(identity, ref):
+        step = build_step(api)
+
+        async def conflict():
+            raise AppError(ErrorCode.CONFLICT, "Several candidates.")
+
+        return build_plan(api, [Step(step.name, step.endpoint, step.body, step.verify, conflict)])
+
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "conflict-reconcile-001", {"x": 1}, prepare
+    )
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert "Several candidates match" in result.error.message
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_shutdown_refuses_new_mutations_before_reservation(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    await runner.shutdown()
+
+    async def forbidden_prepare(identity, ref):
+        pytest.fail("shutdown must reject before prepare")
+
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "shutdown-op-001", {"x": 1}, forbidden_prepare
+    )
+    assert result.error.code is ErrorCode.OPERATION_IN_PROGRESS
+    assert result.error.retryable
+    assert await db.lookup("fake-orchestrator", "shutdown-op-001") is None
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_mutation_authorizes_scope_after_prepare_before_reservation(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        plan = build_plan(api)
+        return Plan(plan.entity_type, Scope(99), plan.steps)
+
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "scope-after-prepare", {"x": 1}, prepare)
+    assert result.error.code is ErrorCode.NOT_FOUND
+    assert api.posts == 0
+    assert await db.lookup("fake-orchestrator", "scope-after-prepare") is None
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_stored_nonretryable_rejection_is_not_retried(tmp_path):
+    api = API(fail_write=UpstreamRejected())
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    first = await runner.mutate(ToolName.CREATE_PROJECT, "definitive-failure", {"x": 1}, prepare)
+    api.fail_write = None
+    second = await runner.mutate(ToolName.CREATE_PROJECT, "definitive-failure", {"x": 1}, prepare)
+    assert first.error.code is ErrorCode.UPSTREAM_REJECTED
+    assert second.error.code is ErrorCode.UPSTREAM_REJECTED
+    assert api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_listing_parent_is_authorized_before_items_are_returned(tmp_path):
+    runner, db = await make_runner(tmp_path, API())
+    result = await runner.read(
+        ToolName.LIST_PROJECTS,
+        lambda identity: _outcome(
+            ReadOutcome.listing("projects", [ScopedItem(Scope(0), {"id": 1})], parent=Scope(9))
+        ),
+    )
+    assert result.error.code is ErrorCode.NOT_FOUND
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_audit_records_client_project_and_ticket_scope(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        plan = build_plan(api)
+        return Plan(plan.entity_type, Scope(0, project_id=41, ticket_id=73), plan.steps)
+
+    result = await runner.mutate(ToolName.COMPLETE_TASK, "audit-scope", {"x": 1}, prepare)
+    assert result.ok
+    row = await asyncio.to_thread(
+        lambda: dict(db._connection.execute("SELECT * FROM audit").fetchone())
+    )
+    assert (row["client_id"], row["project_id"], row["ticket_id"]) == (0, 41, 73)
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_shutdown_timeout_cancels_owned_operation_into_unknown(tmp_path):
+    class BlockingAPI(API):
+        async def write(self, endpoint, body):
+            self.posts += 1
+            self.entered.set()
+            await asyncio.Event().wait()
+
+    api = BlockingAPI()
+    runner, db = await make_runner(tmp_path, api)
+    runner.shutdown_timeout = 0.01
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    request = asyncio.create_task(
+        runner.mutate(ToolName.CREATE_PROJECT, "shutdown-inflight", {"x": 1}, prepare)
+    )
+    await api.entered.wait()
+    await runner.shutdown()
+    assert request.done(), "shutdown must cancel work left after its drain limit"
+    result = await request
+    row = await db.lookup("fake-orchestrator", "shutdown-inflight")
+    assert api.posts == 1
+    assert row["status"] == "unknown"
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_written_crash_checkpoint_reconciles_and_never_reposts(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    payload = {"x": 1}
+    import miautrix_itflow_mcp.runner as runner_module
+
+    digest = runner_module._payload_hash(ToolName.CREATE_PROJECT, payload)
+    await db.reserve(
+        "fake-orchestrator",
+        "written-op-001",
+        ToolName.CREATE_PROJECT.value,
+        digest,
+        {"client_id": 0, "project_id": 301, "ticket_id": None},
+        {
+            "identity": "fake-orchestrator",
+            "tool": "create_project",
+            "operation_id": "written-op-001",
+            "payload_hash": digest,
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.set_step("fake-orchestrator", "written-op-001", "create", "written", 301, {})
+    await db.set_status("fake-orchestrator", "written-op-001", "unknown")
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "written-op-001", payload, prepare)
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_reconciled_project_after_pre_written_crash_is_registered(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    payload = {"x": 1}
+    import miautrix_itflow_mcp.runner as runner_module
+
+    digest = runner_module._payload_hash(ToolName.CREATE_PROJECT, payload)
+    await db.reserve(
+        "fake-orchestrator",
+        "project-reconcile-001",
+        ToolName.CREATE_PROJECT.value,
+        digest,
+        {"client_id": 0, "project_id": None, "ticket_id": None},
+        {
+            "identity": "fake-orchestrator",
+            "tool": "create_project",
+            "operation_id": "project-reconcile-001",
+            "payload_hash": digest,
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.set_step("fake-orchestrator", "project-reconcile-001", "create", "attempting")
+    await db.set_status("fake-orchestrator", "project-reconcile-001", "unknown")
+
+    async def reconcile():
+        return VerifiedEntity(777, {"project_id": 777})
+
+    async def prepare(identity, ref):
+        step = build_step(api)
+        return build_plan(
+            api,
+            [Step(step.name, step.endpoint, step.body, step.verify, reconcile)],
+        )
+
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "project-reconcile-001", payload, prepare)
+    assert result.ok and result.entity_id == 777
+    assert api.posts == 0
+    assert db.is_created_by_mcp(777)
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_result_persistence_failure_is_recoverable_without_post(tmp_path, monkeypatch):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    original = db.set_status
+    fail_once = True
+
+    async def flaky_status(identity, op_id, status, **fields):
+        nonlocal fail_once
+        if status == "succeeded" and fail_once:
+            fail_once = False
+            raise OSError("database write error private details")
+        await original(identity, op_id, status, **fields)
+
+    monkeypatch.setattr(db, "set_status", flaky_status)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    first = await runner.mutate(ToolName.CREATE_PROJECT, "persist-op-001", {"x": 1}, prepare)
+    assert first.ok and first.verification is Verification.PENDING and first.entity_id == 301
+    assert (await db.lookup("fake-orchestrator", "persist-op-001"))["status"] == "unknown"
+    second = await runner.mutate(ToolName.CREATE_PROJECT, "persist-op-001", {"x": 1}, prepare)
+    assert second.ok and api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_last_written_entity_does_not_invent_id_zero(tmp_path):
+    runner, db = await make_runner(tmp_path, API())
+    from miautrix_itflow_mcp.runner import _last_written_entity
+
+    await db.reserve(
+        "fake-orchestrator",
+        "zero-id",
+        "create_project",
+        "hash",
+        {"client_id": 0, "project_id": None, "ticket_id": None},
+        {
+            "identity": "fake-orchestrator",
+            "tool": "create_project",
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.set_step("fake-orchestrator", "zero-id", "create", "written", 0, {})
+    assert await _last_written_entity(db, "fake-orchestrator", "zero-id") is None
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_precheck_failure_is_audited_without_reservation_or_post(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def precheck():
+        raise AppError(ErrorCode.CONFLICT, "The task name is already used.")
+
+    async def prepare(identity, ref):
+        return build_plan(api, precheck=precheck)
+
+    result = await runner.mutate(ToolName.CREATE_TASK, "precheck-op-001", {"name": "same"}, prepare)
+    assert result.error.code is ErrorCode.CONFLICT
+    assert api.posts == 0
+    assert await db.lookup("fake-orchestrator", "precheck-op-001") is None
+    rows = await asyncio.to_thread(
+        lambda: db._connection.execute("SELECT outcome FROM audit").fetchall()
+    )
+    assert len(rows) == 1 and rows[0][0] == "failed"
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_already_satisfied_returns_without_post_or_precheck(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def precheck():
+        pytest.fail("precheck must not run for already satisfied state")
+
+    async def prepare(identity, ref):
+        return Plan(
+            "task",
+            Scope(0, ticket_id=25),
+            [],
+            already_satisfied=VerifiedEntity(99, {"task_id": 99, "completed": True}),
+            precheck=precheck,
+        )
+
+    result = await runner.mutate(
+        ToolName.COMPLETE_TASK, "satisfied-op-001", {"task_id": 99}, prepare
+    )
+    assert result.ok and result.verification is Verification.NOT_APPLICABLE
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_verify_failure_returns_pending_with_known_id_and_persists_written(tmp_path):
+    api = API(fail_verify=True)
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "verify-op-001", {"x": 1}, prepare)
+    assert result.ok and result.entity_id == 301
+    assert result.verification is Verification.PENDING
+    assert await db.step_status("fake-orchestrator", "verify-op-001", "create") == "succeeded"
+    assert api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_unexpected_write_exception_is_unknown_not_failed(tmp_path, caplog):
+    api = API(fail_write=RuntimeError("unsafe upstream detail secret"))
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "exception-op-001", {"x": 1}, prepare)
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert "Do not retry with a new operation ID" in result.error.message
+    operation = await db.lookup("fake-orchestrator", "exception-op-001")
+    assert operation["status"] == "unknown"
+    assert "unsafe upstream detail secret" not in caplog.text
+    assert "unsafe upstream detail secret" not in json.dumps(operation)
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_cancellation_during_post_does_not_cancel_reserved_operation(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    request = asyncio.create_task(
+        runner.mutate(ToolName.CREATE_PROJECT, "cancel-op-001", {"x": 1}, prepare)
+    )
+    await api.entered.wait()
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    api.release.set()
+    await runner.shutdown()
+    row = await db.lookup("fake-orchestrator", "cancel-op-001")
+    assert api.posts == 1
+    assert row["status"] == "succeeded"
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_audit_never_contains_tokens_notes_or_evidence_and_payload_rejects_non_json(
+    tmp_path, caplog
+):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    token, note, evidence = "FAKE_TOKEN_X9", "private note text", "evidence details"
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    with caplog.at_level(logging.DEBUG):
+        result = await runner.mutate(
+            ToolName.CREATE_PROJECT,
+            "secret-op-001",
+            {"token": token, "note": note, "evidence": evidence},
+            prepare,
+        )
+        assert result.ok
+    audit_rows = await asyncio.to_thread(
+        lambda: db._connection.execute("SELECT * FROM audit").fetchall()
+    )
+    assert len(audit_rows) == 1
+    stored_rows = await asyncio.to_thread(
+        lambda: [
+            dict(db._connection.execute("SELECT * FROM operations").fetchone()),
+            *[
+                dict(row)
+                for row in db._connection.execute("SELECT * FROM operation_steps").fetchall()
+            ],
+        ]
+    )
+    serialized = json.dumps([dict(row) for row in audit_rows] + stored_rows) + caplog.text
+    assert all(secret not in serialized for secret in (token, note, evidence))
+    latest_audit = dict(audit_rows[-1])
+    assert latest_audit["client_id"] == 0
+    assert latest_audit["project_id"] == 301
+    assert latest_audit["entity_id"] == 301
+    assert latest_audit["correlation_id"] == "secret-op-001"
+    bad = await runner.mutate(ToolName.CREATE_PROJECT, "nonjson-op-001", {"x": object()}, prepare)
+    assert bad.error.code is ErrorCode.INVALID_INPUT
+    bad_key = await runner.mutate(ToolName.CREATE_PROJECT, "bad-key-op-001", {1: "value"}, prepare)
+    assert bad_key.error.code is ErrorCode.INVALID_INPUT
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_two_step_resume_skips_written_step(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    first = build_step(api, "evidence")
+    second = build_step(api, "complete")
+
+    async def prepare(identity, ref):
+        return build_plan(api, [first, second])
+
+    result = await runner.mutate(ToolName.COMPLETE_TASK, "multi-op-001", {"x": 1}, prepare)
+    assert result.ok
+    assert api.posts == 2
+    # A succeeded operation replays without posting either step again.
+    replay = await runner.mutate(ToolName.COMPLETE_TASK, "multi-op-001", {"x": 1}, prepare)
+    assert replay.ok and api.posts == 2
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_retry_resumes_second_step_without_reposting_first_or_precheck(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def prepare(identity, ref):
+        async def forbidden_precheck():
+            pytest.fail("precheck must skip an operation with a completed step")
+
+        return build_plan(
+            api, [build_step(api, "evidence"), build_step(api, "complete")], forbidden_precheck
+        )
+
+    payload = {"x": 1}
+    import miautrix_itflow_mcp.runner as runner_module
+
+    digest = runner_module._payload_hash(ToolName.COMPLETE_TASK, payload)
+    await db.reserve(
+        "fake-orchestrator",
+        "resume-op-001",
+        ToolName.COMPLETE_TASK.value,
+        digest,
+        {"client_id": 0, "project_id": None, "ticket_id": None},
+        {
+            "identity": "fake-orchestrator",
+            "tool": "complete_task",
+            "operation_id": "resume-op-001",
+            "payload_hash": digest,
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.set_step(
+        "fake-orchestrator", "resume-op-001", "evidence", "succeeded", 10, {"reply_id": 10}
+    )
+    await db.set_step("fake-orchestrator", "resume-op-001", "complete", "failed")
+    await db.set_status("fake-orchestrator", "resume-op-001", "failed", retryable=1)
+    result = await runner.mutate(ToolName.COMPLETE_TASK, "resume-op-001", payload, prepare)
+    assert result.ok
+    assert api.posts == 1
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "crash_at",
+    [
+        "reserved",
+        "attempting:step1",
+        "post:step1",
+        "written:step1",
+        "verify:step1",
+        "succeeded:step1",
+        "attempting:step2",
+        "post:step2",
+        "written:step2",
+        "verify:step2",
+        "succeeded:step2",
+    ],
+)
+async def test_subprocess_crash_matrix_never_reposts_and_resumes_safe_steps(tmp_path, crash_at):
+    db_path = tmp_path / "crash-matrix.sqlite"
+    marker = tmp_path / "side-effects.json"
+    repo = REPO_ROOT
+    environment = os.environ.copy()
+    environment.update(
+        CRASH_STAGE=crash_at,
+        CRASH_DB=str(db_path),
+        CRASH_MARKER=str(marker),
+        PYTHONPATH=str(repo / "src") + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    )
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _CRASH_CHILD,
+        cwd=repo,
+        env=environment,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await child.communicate()
+    assert child.returncode == 87, stderr.decode(errors="replace")
+
+    db = Database(db_path)
+    await db.start()
+
+    class MarkerAPI(API):
+        async def write(self, endpoint, body):
+            counts = json.loads(marker.read_text()) if marker.exists() else {}
+            name = body["step"]
+            counts[name] = counts.get(name, 0) + 1
+            marker.write_text(json.dumps(counts))
+            return WriteResult(100 + int(name[-1]), 1)
+
+    api = MarkerAPI()
+    resumed_steps = []
+    for index in (1, 2):
+        name = f"step{index}"
+
+        async def verify(write_result, index=index):
+            return VerifiedEntity(100 + index, {"id": 100 + index})
+
+        async def reconcile(name=name, index=index):
+            counts = json.loads(marker.read_text()) if marker.exists() else {}
+            return VerifiedEntity(100 + index, {"id": 100 + index}) if counts.get(name) else None
+
+        resumed_steps.append(
+            Step(name, next(iter(WriteEndpoint)), {"step": name}, verify, reconcile)
+        )
+    plan = Plan("project", Scope(0), resumed_steps)
+
+    class MatrixIdentities:
+        def current(self):
+            return Identity("matrix", Role.ORCHESTRATOR, frozenset({0}))
+
+    runner = OperationRunner(MatrixIdentities(), Policy(), api, db)
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "matrix-operation", {"v": 1}, lambda identity, ref: _plan(plan)
+    )
+    should_finish = crash_at not in {"attempting:step1", "attempting:step2"}
+    assert result.ok is should_finish
+    counts = json.loads(marker.read_text()) if marker.exists() else {}
+    assert all(value <= 1 for value in counts.values())
+    if crash_at == "succeeded:step1":
+        assert counts == {"step1": 1, "step2": 1}
+    await runner.shutdown()
+    await db.close()
+
+
+async def _plan(plan):
+    return plan
+
+
+@pytest.mark.anyio
+async def test_audit_reservation_failure_blocks_post(tmp_path, caplog):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    await asyncio.to_thread(
+        db._connection.execute,
+        "CREATE TRIGGER reject_audit BEFORE INSERT ON audit "
+        "BEGIN SELECT RAISE(FAIL, 'secret marker'); END",
+    )
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    with caplog.at_level(logging.ERROR):
+        result = await runner.mutate(
+            ToolName.CREATE_PROJECT, "audit-fail-001", {"text": "private"}, prepare
+        )
+    assert not result.ok
+    assert api.posts == 0
+    assert "secret marker" not in caplog.text and "private" not in caplog.text
+    assert await db.lookup("fake-orchestrator", "audit-fail-001") is None
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_late_audit_failure_does_not_hide_write_result(tmp_path, caplog):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    await asyncio.to_thread(
+        db._connection.execute,
+        "CREATE TRIGGER reject_final_audit BEFORE UPDATE ON audit "
+        "BEGIN SELECT RAISE(FAIL, 'private upstream response'); END",
+    )
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    with caplog.at_level(logging.ERROR):
+        result = await runner.mutate(ToolName.CREATE_PROJECT, "late-audit-001", {"x": 1}, prepare)
+    assert result.ok and result.entity_id == 301
+    assert api.posts == 1
+    assert db.is_created_by_mcp(301)
+    assert "private upstream response" not in caplog.text
+    assert "audit persistence failed" in caplog.text
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_A12_read_single_scope_and_listing_filter_are_runner_enforced(tmp_path):
+    runner, db = await make_runner(tmp_path, API())
+    denied = await runner.read(
+        ToolName.GET_TICKET,
+        lambda identity: _outcome(ReadOutcome.single("ticket", 8, {"id": 8}, Scope(7))),
+    )
+    assert denied.error.code is ErrorCode.NOT_FOUND
+    listing = await runner.read(
+        ToolName.LIST_PROJECTS,
+        lambda identity: _outcome(
+            ReadOutcome.listing(
+                "projects",
+                [
+                    ScopedItem(Scope(0), {"id": 1}),
+                    ScopedItem(Scope(9), {"id": 2}),
+                ],
+            )
+        ),
+    )
+    assert listing.ok and listing.data == {"items": [{"id": 1}]}
+    invalid_health = await runner.read(
+        ToolName.GET_TICKET,
+        lambda identity: _outcome(ReadOutcome.unscoped("health", {"alive": True})),
+    )
+    assert invalid_health.error.code is ErrorCode.INTERNAL
+    await runner.shutdown()
+    await db.close()
+
+
+async def _outcome(value):
+    return value
