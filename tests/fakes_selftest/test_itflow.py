@@ -1129,3 +1129,32 @@ async def test_strip_tags_only_on_the_columns_where_php_uses_escape_sql():
         stored = f.rows["documents"][-1]
         assert (stored["document_name"], stored["document_description"]) == ("nm", "de")
         assert stored["document_content"] == "<p>c</p>"
+
+
+@pytest.mark.anyio
+async def test_every_write_to_an_existing_row_moves_its_updated_at_column():
+    """MySQL ``ON UPDATE current_timestamp()`` (db.sql): the kit's expected_updated_at checks
+    rely on the fake moving the column on each write, whatever the endpoint."""
+    stamp = "2026-01-01 00:00:00"
+    cases = [
+        ("projects/update.php", "projects", "project_updated_at", {"project_name": "New"}),
+        ("tickets/update.php", "tickets", "ticket_updated_at", {"ticket_subject": "New"}),
+        ("tickets/resolve.php", "tickets", "ticket_updated_at", {}),
+        ("tasks/update.php", "tasks", "task_updated_at", {"task_name": "New"}),
+        ("tasks/complete.php", "tasks", "task_updated_at", {}),
+        ("documents/update.php", "documents", "document_updated_at", {"document_name": "New"}),
+    ]
+    for endpoint, table, column, fields in cases:
+        fake = FakeITFlow()
+        project = fake.seed_project(project_id=1, project_client_id=17)
+        ticket = fake.seed_ticket(ticket_id=1, ticket_client_id=17, ticket_status=2)
+        task = fake.seed_task(task_id=1, task_ticket_id=1)
+        document = fake.seed_document(document_id=1, document_client_id=17)
+        row = {"projects": project, "tickets": ticket, "tasks": task, "documents": document}[table]
+        row[column] = stamp
+        keys = {"projects": "project_id", "tickets": "ticket_id", "tasks": "task_id"}
+        body = {"client_id": 17, keys.get(table, "document_id"): 1, **fields}
+        async with api(fake) as c:
+            answer = (await c.post("/api/v1/" + endpoint, json=body)).json()
+        assert answer.get("success") in (True, "True"), (endpoint, answer)
+        assert row[column] != stamp, f"{endpoint} left {column} unchanged"

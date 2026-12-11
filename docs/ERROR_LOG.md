@@ -31,6 +31,9 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-017 | 2026-12-10 | 1.2 | Media | En un caso raro, una operación de varios pasos respondía «hecho» con el ID de un paso anterior | Resuelto (`d31f8f7`) |
 | ERR-018 | 2026-12-10 | 0.2e | Baja | El aviso «no se pudo registrar» podía perderse si ya había diez avisos | Resuelto (`d31f8f7`) |
 | ERR-019 | 2026-12-11 | 2.4 | Alta | Un documento podía incluir imágenes externas que se cargan al abrirlo en ITFlow | En corrección |
+| ERR-020 | 2026-12-11 | 2.2 | Alta | Avisar de un bloqueo podía enviar un correo a las personas en copia del ticket | En corrección |
+| ERR-021 | 2026-12-11 | 2.1 | Alta | La respuesta al modificar un proyecto interno mostraba tickets de otros clientes | En corrección |
+| ERR-022 | 2026-12-11 | 2.1, 2.4 | Media | Al repetir una edición tras perder la respuesta, salía un conflicto falso | En corrección |
 
 Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 

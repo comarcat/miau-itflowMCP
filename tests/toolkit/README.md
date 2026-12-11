@@ -30,7 +30,27 @@ operation id; `only="lost_after"` (or `"lost_after:1"`) runs one. The case is a 
   `expected_updated_at`, pending approval: the hidden entity must still answer like a missing
   one), `refusals` (`Refusal(name, code, arguments, seed, requests)`), `body_keys` (exact POST
   keys per step), `client_id`, `ref_steps` (creations that reconcile by `MCP-REF`),
-  `satisfied_arguments`, `coerced_arguments` (values ITFlow changes: result must be pending).
+  `satisfied_arguments`, `coerced_arguments` (values ITFlow changes: result must be pending),
+  `embedded_seed(fake, seed)` with `embedded_scopes`, `embedded_hidden_strings` and
+  `embedded_hidden_numbers` (items of another client held by the target or its project: none
+  of their texts, ids or totals may appear in the first result, the replay, an already
+  satisfied repeat or the retry after a lost answer; required for every tool that returns a
+  project or a ticket, `not_applicable` only with a reason).
+- `ref_steps` cannot be `not_applicable` when a step's POST body contains `MCP-REF` (the
+  `ref_declared` check runs the tool and looks). `foreign_arguments` lets the reconcile-foreign
+  check use another entity when the same arguments would already be satisfied.
+- `updated_row(fake, seed)`: the row of the entity the tool updates. Required, with no way to
+  opt out, when the tool's input schema has `expected_updated_at`: the kit stamps the row and
+  checks `expected_right` (the right value works), `expected_stale` (conflict, no POST),
+  `expected_lost` (right value, answer lost after the commit, same operation repeated: ok,
+  one POST per step, although `updated_at` moved), `expected_hidden` (stale value on a hidden
+  entity answers like a missing one; needs `scope_checks`) and `expected_race` (the entity is
+  changed right after the tool's first read: conflict, no POST, so the check must be repeated
+  in the precheck against a fresh read). The fake sets the `*_updated_at` column on every
+  write as MySQL `ON UPDATE current_timestamp()` does (`fakes_selftest` checks it).
+- Annotations: every case checks `readOnlyHint` false and `destructiveHint` equal to
+  `tests/toolkit/annotations.py`, one table for all 26 tools (reads: `readOnlyHint` true, never
+  destructive). The table follows the rule in `docs/ARCHITECTURE.md`.
 - Optional: `spoof_arguments` (a `client_id` that must not widen scope), `unsatisfied_arguments`,
   `unsatisfied_posts`, `unsatisfied_body_keys`, `mismatch_arguments`, `declared_fields`
   (allowed keys in `data`), `reconciliation_supported=False` (then `outcome_unknown` is the only
