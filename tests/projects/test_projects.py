@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -359,7 +360,7 @@ def _create_case(kit: ToolKit) -> MutationCase:
         client_id=17,
         ref_steps=(0,),
         mismatch_arguments={"project_name": "Changed payload"},
-        declared_fields=set(Project.model_fields) | set(ProjectStats.model_fields),
+        declared_fields=set(Project.model_fields) - {"tickets", "stats"},
         not_applicable={
             "hidden_states": "client existence has no state-based creation refusal",
             "satisfied_arguments": "create_project intentionally creates a new entity each time",
@@ -373,7 +374,12 @@ def _update_case(kit: ToolKit) -> MutationCase:
     def seed(fake):
         fake.seed_client(17, name="Client 17")
         fake.seed_client(18, name="Hidden Client")
-        fake.seed_project(project_client_id=17, project_id=1, project_name="Before")
+        fake.seed_project(
+            project_client_id=17,
+            project_id=1,
+            project_name="Before",
+            project_updated_at="2026-12-10 00:00:00",
+        )
         fake.seed_project(project_client_id=18, project_id=18, project_name="Hidden")
 
     return MutationCase(
@@ -382,6 +388,7 @@ def _update_case(kit: ToolKit) -> MutationCase:
             "project_id": 1,
             "operation_id": "project-update-case-001",
             "project_name": "Mutation Updated",
+            "description": "Updated project description",
         },
         posts=1,
         seed=seed,
@@ -427,11 +434,20 @@ def _update_case(kit: ToolKit) -> MutationCase:
                     project_archived_at="2026-12-01 00:00:00"
                 ),
             ),
-            Refusal("no_fields", ErrorCode.INVALID_INPUT, {"project_name": None}, requests=0),
+            Refusal(
+                "no_fields",
+                ErrorCode.INVALID_INPUT,
+                {"project_name": None, "description": None, "expected_updated_at": None},
+                requests=0,
+            ),
             Refusal(
                 "only_expected_updated_at",
                 ErrorCode.INVALID_INPUT,
-                {"project_name": None, "expected_updated_at": "2026-12-10 00:00:00"},
+                {
+                    "project_name": None,
+                    "description": None,
+                    "expected_updated_at": "2026-12-10 00:00:00",
+                },
                 requests=0,
             ),
             Refusal(
@@ -461,18 +477,18 @@ def _update_case(kit: ToolKit) -> MutationCase:
         ),
         body_keys=(frozenset({"project_id", "client_id", "project_name", "project_description"}),),
         client_id=17,
-        satisfied_arguments={},
-        unsatisfied_arguments={"project_name": "Mutation Updated Again"},
-        unsatisfied_body_keys=frozenset(
-            {"project_id", "client_id", "project_name", "project_description"}
-        ),
+        satisfied_arguments={"description": None, "expected_updated_at": None},
+        unsatisfied_arguments={
+            "project_name": "Mutation Updated Again",
+            "description": None,
+            "expected_updated_at": None,
+        },
+        unsatisfied_body_keys=frozenset({"project_id", "client_id", "project_name"}),
         mismatch_arguments={"project_name": "Different update"},
-        declared_fields=set(Project.model_fields) | set(ProjectStats.model_fields),
+        declared_fields=set(Project.model_fields) - {"tickets", "stats"},
         is_update=True,
+        ref_steps=(0,),
         not_applicable={
-            "ref_steps": (
-                "updates reconcile the target state; ref_steps covers creation reconciliation"
-            ),
             "coerced_arguments": "values that ITFlow would alter are rejected before POST",
         },
         kit=kit,
@@ -558,9 +574,7 @@ def _template_case(kit: ToolKit) -> MutationCase:
         body_keys=(frozenset({"project_id", "client_id", "project_template_id"}),),
         client_id=17,
         mismatch_arguments={"template_id": 102},
-        declared_fields=set(Project.model_fields)
-        | set(ProjectStats.model_fields)
-        | {"tickets_raised"},
+        declared_fields=(set(Project.model_fields) - {"tickets", "stats"}) | {"tickets_raised"},
         not_applicable={
             "ref_steps": (
                 "apply_template has no reference field; uncertain outcomes require human review"
@@ -627,6 +641,201 @@ async def test_project_update_connect_failure_is_retryable_and_posts_once_per_at
 
         await uncertain_retry(kit, case, "projects/update.php", after=False)
         kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_update_without_description_preserves_lines_and_write_result_is_project_only(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        original = "First line\nSecond line MCP-REF:aaaaaaaaaaaaaaaa"
+        project = kit.fake.seed_project(
+            project_id=1,
+            project_client_id=17,
+            project_name="Before",
+            project_description=original,
+            project_contact_id=0,
+        )
+        kit.fake.seed_ticket(ticket_id=701, ticket_client_id=17, ticket_project_id=1)
+        result = await kit.call(
+            "update_project",
+            project_id=1,
+            operation_id="update-name-preserve-description-001",
+            project_name="After",
+        )
+        assert result.ok and result.data is not None
+        assert "tickets" not in result.data and "stats" not in result.data
+        assert project["project_description"] == original
+        post = next(row for row in kit.fake.requests if row["method"] == "POST")
+        assert "project_description" not in post["body"]
+        assert kit.fake.rows["projects"][0]["project_description"] == original
+        already_satisfied = await kit.call(
+            "update_project",
+            project_id=1,
+            operation_id="update-name-already-satisfied-001",
+            project_name="After",
+        )
+        assert already_satisfied.ok and already_satisfied.data is not None
+        assert "tickets" not in already_satisfied.data and "stats" not in already_satisfied.data
+
+
+@pytest.mark.anyio
+async def test_update_keeps_each_stored_ref_and_removes_caller_ref_case_insensitively(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        kit.fake.seed_project(
+            project_id=1,
+            project_client_id=17,
+            project_name="Before",
+            project_description="Existing description MCP-REF:aaaaaaaaaaaaaaaa",
+            project_contact_id=0,
+        )
+        result = await kit.call(
+            "update_project",
+            project_id=1,
+            operation_id="update-ref-retention-001",
+            description="New first line\nNew second line mCp-ReF:bbbbbbbbbbbbbbbb",
+        )
+        assert result.ok and result.data is not None
+        description = result.data["project_description"]
+        refs = re.findall(r"MCP-REF:[0-9a-f]{16}", description, re.IGNORECASE)
+        assert len(refs) == 2
+        assert sum(ref.casefold() == "mcp-ref:aaaaaaaaaaaaaaaa" for ref in refs) == 1
+        assert "bbbbbbbbbbbbbbbb" not in description
+        assert "New first line\nNew second line" in description
+        assert "tickets" not in result.data and "stats" not in result.data
+
+
+@pytest.mark.anyio
+async def test_update_lost_answer_retries_same_operation_without_second_post(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        kit.fake.seed_project(
+            project_id=1,
+            project_client_id=17,
+            project_name="Before",
+            project_updated_at="2026-12-10 00:00:00",
+        )
+        arguments = {
+            "project_id": 1,
+            "operation_id": "update-lost-answer-001",
+            "project_name": "After",
+            "expected_updated_at": "2026-12-10 00:00:00",
+        }
+        kit.fake.inject_fault("projects/update.php", "drop", after=True)
+        first = await kit.call("update_project", **arguments)
+        assert not first.ok and first.error is not None
+        assert first.error.code is ErrorCode.OUTCOME_UNKNOWN
+        second = await kit.call("update_project", **arguments)
+        assert second.ok and second.data is not None
+        assert "tickets" not in second.data and "stats" not in second.data
+        assert sum(row["method"] == "POST" for row in kit.fake.requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("project_dates", "arguments"),
+    [
+        ({"project_start": "2026-03-15", "project_due": "2026-04-15"}, {"due": "2026-03-14"}),
+        ({"project_start": "2026-03-15", "project_due": "2026-04-15"}, {"start": "2026-04-16"}),
+    ],
+)
+async def test_update_checks_order_against_stored_date_when_only_one_is_supplied(
+    tmp_path: Path, project_dates: dict[str, str], arguments: dict[str, str]
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        kit.fake.seed_project(project_id=1, project_client_id=17, **project_dates)
+        result = await kit.call(
+            "update_project",
+            project_id=1,
+            operation_id="update-stored-date-order-001",
+            **arguments,
+        )
+        assert not result.ok and result.error is not None
+        assert result.error.code is ErrorCode.INVALID_INPUT
+        assert not any(row["method"] == "POST" for row in kit.fake.requests)
+
+
+@pytest.mark.anyio
+async def test_project_mutation_annotations_remain_destructive(tmp_path: Path) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR) as kit:
+        assert kit._client is not None
+        listed = await kit._client.list_tools()
+        tools = {tool.name: tool for tool in listed.tools}
+        assert tools["update_project"].annotations is not None
+        assert tools["apply_project_template"].annotations is not None
+        assert tools["update_project"].annotations.destructive_hint is True
+        assert tools["apply_project_template"].annotations.destructive_hint is True
+
+
+@pytest.mark.anyio
+async def test_apply_template_description_warns_about_uncertain_ticket_count(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR) as kit:
+        assert kit._client is not None
+        listed = await kit._client.list_tools()
+        tool = next(item for item in listed.tools if item.name == "apply_project_template")
+        assert tool.description is not None
+        assert "compare the project's ticket count in ITFlow first" in tool.description
+        assert "Do not repeat it with allow_existing_tickets" in tool.description
+
+
+@pytest.mark.anyio
+async def test_expected_updated_at_match_passes_and_stale_timestamp_refuses(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        kit.fake.seed_project(
+            project_id=1,
+            project_client_id=17,
+            project_name="Before",
+            project_updated_at="2026-12-09 00:00:00",
+        )
+        matching = await kit.call(
+            "update_project",
+            project_id=1,
+            operation_id="update-expected-match-001",
+            project_name="After",
+            expected_updated_at="2026-12-09 00:00:00",
+        )
+        assert matching.ok
+        before_posts = sum(row["method"] == "POST" for row in kit.fake.requests)
+        stale = await kit.call(
+            "update_project",
+            project_id=1,
+            operation_id="update-expected-stale-001",
+            project_name="Changed again",
+            expected_updated_at="2026-12-09 00:00:00",
+        )
+        assert not stale.ok and stale.error is not None
+        assert stale.error.code is ErrorCode.CONFLICT
+        assert sum(row["method"] == "POST" for row in kit.fake.requests) == before_posts
 
 
 @pytest.mark.anyio

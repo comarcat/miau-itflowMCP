@@ -29,6 +29,7 @@ from . import register_tool
 
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PLAIN_INVALID = re.compile(r"[\x00-\x1f\x7f]|<(?!\s)")
+_PROJECT_REF_TOKEN = re.compile(r"MCP-REF:[0-9a-f]{16}", re.IGNORECASE)
 
 
 class _Args(BaseModel):
@@ -180,10 +181,10 @@ def _validate_description(value: str) -> str:
         raise AppError(
             ErrorCode.INVALID_INPUT, "Project description contains unsupported characters."
         )
-    normalized = " ".join(value.split())
-    if len(normalized) > 65535:
+    trimmed = value.strip()
+    if len(trimmed) > 65535:
         raise AppError(ErrorCode.INVALID_INPUT, "Description is too long.")
-    return normalized
+    return trimmed
 
 
 def _validate_budget(value: float | None) -> float | None:
@@ -238,6 +239,35 @@ def _same_value(field: str, actual: Any, wanted: Any) -> bool:
         except (InvalidOperation, ValueError):
             return False
     return bool(actual == wanted)
+
+
+def _project_write_data(project: Project) -> dict[str, Any]:
+    """Return project fields only; embedded tickets and their aggregate stats are private."""
+    return {
+        key: value for key, value in project.to_data().items() if key not in {"tickets", "stats"}
+    }
+
+
+def _unique_project_refs(description: str | None) -> list[str]:
+    refs: list[str] = []
+    seen: set[str] = set()
+    for ref in _PROJECT_REF_TOKEN.findall(description or ""):
+        key = ref.casefold()
+        if key not in seen:
+            seen.add(key)
+            refs.append(ref)
+    return refs
+
+
+def _without_project_refs(description: str) -> str:
+    return _PROJECT_REF_TOKEN.sub("", description).strip()
+
+
+def _append_project_refs(description: str, refs: list[str]) -> str:
+    result = description
+    for ref in refs:
+        result += (" " if result else "") + ref
+    return result
 
 
 async def _list_clients(app: AppContext, args: _ListClients) -> ToolResult:
@@ -453,7 +483,7 @@ def _verified_project(project: Project, body: Mapping[str, Any]) -> VerifiedEnti
             warnings.append(f"{key}: ITFlow stored a different value.")
     return VerifiedEntity(
         project.project_id,
-        project.to_data(),
+        _project_write_data(project),
         verified=not warnings,
         warnings=tuple(warnings),
     )
@@ -488,17 +518,13 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
             raise AppError(
                 ErrorCode.PRECONDITION_FAILED, "Completed or archived projects cannot be updated."
             )
+        description_supplied = args.description is not None
         description_input = (
-            _validate_description(args.description)
-            if "description" in args.model_fields_set and args.description is not None
-            else _normalized_text(project.project_description)
+            _validate_description(args.description) if args.description is not None else ""
         )
-        retained_refs = re.findall(r"MCP-REF:[0-9a-f]{16}", project.project_description or "")
         values: dict[str, Any] = {}
         if args.project_name is not None:
             values["project_name"] = _validate_plain(args.project_name)
-        if "description" in args.model_fields_set and args.description is not None:
-            values["project_description"] = description_input
         if args.start is not None:
             values["project_start"] = args.start or ""
         if args.due is not None:
@@ -513,10 +539,17 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
         desired_start = args.start if "start" in args.model_fields_set else project.project_start
         desired_due = args.due if "due" in args.model_fields_set else project.project_due
         _validate_date_order(desired_start, desired_due)
-        if args.expected_updated_at is not None and (
-            project.project_updated_at != args.expected_updated_at
-        ):
-            raise AppError(ErrorCode.CONFLICT, "Project changed since expected_updated_at.")
+        if description_supplied:
+            clean_description = _without_project_refs(description_input)
+            refs = _unique_project_refs(project.project_description)
+            if not any(existing.casefold() == ref.casefold() for existing in refs):
+                refs.append(ref)
+            description_target = _append_project_refs(clean_description, refs)
+            if len(description_target) > 65535:
+                raise AppError(
+                    ErrorCode.INVALID_INPUT, "Description is too long after references are kept."
+                )
+            values["project_description"] = description_target
         actual = {
             "project_name": project.project_name,
             "project_description": project.project_description,
@@ -532,23 +565,8 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
                 "project",
                 project.scope(),
                 [],
-                already_satisfied=VerifiedEntity(project.project_id, project.to_data()),
+                already_satisfied=VerifiedEntity(project.project_id, _project_write_data(project)),
             )
-        # References are stored only when a real update is needed, so a second operation
-        # asking for the already-current values remains a no-op. Any actual update has a
-        # stable reconciliation marker, including updates to dates, name, or budget.
-        parts = [description_input] if description_input else []
-        for old_ref in retained_refs:
-            if old_ref not in parts:
-                parts.append(old_ref)
-        if ref not in parts:
-            parts.append(ref)
-        full_description = " ".join(parts)
-        if len(full_description) > 65535:
-            raise AppError(
-                ErrorCode.INVALID_INPUT, "Description is too long after references are kept."
-            )
-        values["project_description"] = full_description
         body = {"project_id": project.project_id, "client_id": project.project_client_id, **values}
 
         async def verify(_written: Any) -> VerifiedEntity:
@@ -557,7 +575,7 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
 
         async def reconcile() -> VerifiedEntity | None:
             current = await _read_project(app, project.project_id)
-            if not contains_ref(current.project_description, ref):
+            if description_supplied and not contains_ref(current.project_description, ref):
                 return None
             return _verified_project(current, body)
 
@@ -624,11 +642,9 @@ async def _apply_template(app: AppContext, args: _ApplyTemplate) -> ToolResult:
                 raise AppError(
                     ErrorCode.INTERNAL, "ITFlow did not confirm the expected template ticket count."
                 )
-            data = current.to_data()
-            data.pop("tickets", None)
             return VerifiedEntity(
                 current.project_id,
-                {**data, "tickets_raised": raised},
+                {**_project_write_data(current), "tickets_raised": raised},
             )
 
         async def reconcile() -> None:
@@ -777,7 +793,9 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         description=(
             "Apply a template only after confirming its ID in Admin > Templates > Projects. "
             "Existing tickets require explicit permission; duplicate applies add tickets, "
-            "uncertain outcomes need owner review. It never applies when a contact is "
+            "For an uncertain outcome, compare the project's ticket count in ITFlow first. "
+            "Do not repeat it with allow_existing_tickets; that creates all the template "
+            "tickets again. It never applies when a contact is "
             "attached; the result includes the number of tickets raised. On outcome_unknown, "
             f"do not use a new operation_id; the owner reviews it in ITFlow. {common}"
         ),
