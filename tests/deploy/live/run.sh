@@ -74,6 +74,12 @@ if systemctl is-active --quiet miautrix-itflow-mcp.service; then
   exit 1
 fi
 echo "PASS fresh install and idempotent re-run; service remained stopped"
+if python3 -I "$DEPLOYER" rollback; then
+  echo "Rollback without a previous release unexpectedly succeeded." >&2
+  exit 1
+fi
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+echo "PASS refused rollback left no interrupted marker"
 
 python3 - "$ETC/server.env" <<'PY'
 import sys
@@ -188,6 +194,19 @@ python3 -I "$DEPLOYER" rollback
 systemctl is-active --quiet miautrix-itflow-mcp.service
 python3 -I "$DEPLOYER" check
 echo "PASS same-schema rollback restored the previous release"
+
+cp -a "$BUNDLE" "$WORK/bundle-stopped-upgrade"
+printf 'variant=stopped-upgrade\n' >> "$WORK/bundle-stopped-upgrade/TARGET"
+(cd "$WORK/bundle-stopped-upgrade" && sha256sum -- *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
+systemctl stop miautrix-itflow-mcp.service
+python3 -I "$DEPLOYER" upgrade --bundle "$WORK/bundle-stopped-upgrade"
+if systemctl is-active --quiet miautrix-itflow-mcp.service; then
+  echo "An upgrade started a service that was stopped before the upgrade." >&2
+  exit 1
+fi
+echo "PASS upgrade preserved the stopped service state"
+python3 -I "$DEPLOYER" start
+systemctl is-active --quiet miautrix-itflow-mcp.service
 
 database_schema() {
   runuser -u "$SERVICE_USER" -- "$BASE/current/venv/bin/python" -I \
