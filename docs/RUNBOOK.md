@@ -19,6 +19,8 @@ bash deploy/assemble-release.sh --output dist/miautrix-itflow-mcp-release-final4
 
 Use `--arch aarch64` si esa es la arquitectura confirmada del LXC. El ensamblador exporta `uv.lock` sin dependencias de desarrollo, descarga únicamente wheels binarios compatibles con CPython 3.13 y la arquitectura seleccionada, verifica hashes y registra el destino en `TARGET`. La descarga de PyPI pasa por `uv run` con pip fijado a 24.3.1; no ejecuta ni compila sdists. Si no existe un wheel binario adecuado, el ensamblado falla. La salida debe estar en un directorio ignorado por Git. Transfiera todo el directorio `dist/miautrix-itflow-mcp-release-final4` al LXC por un canal seguro; el servidor verifica `SHA256SUMS` y usa `pip --no-index --find-links wheelhouse --require-hashes`, sin descargar ni compilar como root.
 
+Para repetir la prueba local de bundle en WSL Debian 13 (Python 3.13), ejecute `bash deploy/wsl-bundle-proof.sh` desde la raíz del worktree; requiere `uv` en WSL y no usa `sudo` ni contacta ITFlow.
+
 ## Instalar en modo loopback
 
 Como root en el LXC, especifique las rutas reales detectadas para evitar ambigüedad. El modo de prueba no cambia archivos, usuarios, servicios ni permisos:
