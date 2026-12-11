@@ -108,7 +108,7 @@ Cada módulo de `tools/` expone `def register(mcp: MCPServer, app: AppContext) -
 
 - `to_itflow_html(text)`: escapa HTML y convierte saltos de línea.
 - `from_itflow_html(html)`: texto plano, sin ejecutar ni cargar nada.
-- `operation_ref(identity, operation_id)`: `MCP-REF:` y 16 caracteres de SHA-256.
+- `operation_ref(identity, operation_id, secret)`: `MCP-REF:` y 16 caracteres hexadecimales de HMAC-SHA-256. La clave aleatoria de 32 bytes se guarda en `meta` de SQLite. `strip_operation_refs(text)` elimina referencias aportadas por quien llama antes de enviar cualquier texto a ITFlow.
 
 ## 5. Operaciones de escritura
 

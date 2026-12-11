@@ -44,6 +44,7 @@ class Database:
         self._guard = threading.RLock()
         self._lock_handle: Any = None
         self._projects: set[int] = set()
+        self._reference_secret: bytes | None = None
 
     async def start(self) -> None:
         await asyncio.to_thread(self._start)
@@ -151,6 +152,19 @@ class Database:
                     int(row[0])
                     for row in connection.execute("SELECT project_id FROM projects_created")
                 }
+                secret_row = connection.execute(
+                    "SELECT value FROM meta WHERE key='operation_ref_secret'"
+                ).fetchone()
+                if secret_row is None:
+                    secret = os.urandom(32)
+                    connection.execute(
+                        "INSERT INTO meta(key,value) VALUES('operation_ref_secret',?)", (secret,)
+                    )
+                else:
+                    secret = bytes(secret_row[0])
+                if len(secret) != 32:
+                    raise RuntimeError("Database reference secret is invalid.")
+                self._reference_secret = secret
             self._connection = connection
         except BaseException:
             if connection is not None:
@@ -188,6 +202,15 @@ class Database:
         if self._connection is None:
             raise RuntimeError("Database is not started.")
         return self._connection
+
+    async def reference_secret(self) -> bytes:
+        return await asyncio.to_thread(self._get_reference_secret)
+
+    def _get_reference_secret(self) -> bytes:
+        with self._guard:
+            if self._reference_secret is None:
+                raise RuntimeError("Database reference secret is unavailable.")
+            return self._reference_secret
 
     async def lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._lookup, identity, op_id)

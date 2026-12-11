@@ -202,7 +202,7 @@ class OperationRunner:
                     stored_warnings = load_warnings(prior.get("warnings_json"))
                     raise _stored_error(prior)
 
-            ref = operation_ref(identity, operation_id)
+            ref = operation_ref(identity, operation_id, await self.database.reference_secret())
             plan = await prepare(identity, ref)
             scope = plan.scope
             self.policy.authorize_scope(identity, tool, plan.scope)

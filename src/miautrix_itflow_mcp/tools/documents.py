@@ -16,7 +16,7 @@ from ..entities import Document
 from ..errors import AppError, ErrorCode
 from ..models import OperationId, Scope, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity, WriteResult
-from ..text import contains_ref
+from ..text import contains_ref, find_operation_refs, strip_operation_refs
 from . import register_tool
 
 _MAX_MARKDOWN_CHARS = 1_000_000
@@ -54,7 +54,6 @@ _FORBIDDEN_HTML_TAGS = frozenset(
         "button",
     }
 )
-_REF_TOKEN = re.compile(r"MCP-REF:[^\s]+", re.IGNORECASE)
 _TAG_LIKE = re.compile(r"<\S")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -188,6 +187,7 @@ class _UpdateArgs(BaseModel):
 
 
 def _validate_plain(value: str, field: str, *, allow_empty: bool = True) -> str:
+    value = strip_operation_refs(value)
     cleaned = value.strip()
     if _CONTROL.search(value):
         raise ValueError(f"{field} cannot contain control characters; remove them.")
@@ -204,7 +204,7 @@ def _validate_plain(value: str, field: str, *, allow_empty: bool = True) -> str:
 
 
 def _validate_markdown(value: str, *, allow_empty: bool = False) -> str:
-    normalized = _normalize_markdown(value)
+    normalized = _normalize_markdown(strip_operation_refs(value))
     # markdownToHtml() uses League\CommonMark's GitHubFlavoredMarkdownConverter with raw HTML
     # enabled, unsafe-link filtering, nesting=50 and LF soft breaks (markdown.php:45-68).
     # markdownSaveImages() rewrites data:image inputs into uploads (markdown.php:207-225),
@@ -355,12 +355,12 @@ async def _read(app: AppContext, args: _ListArgs) -> ToolResult:
 
 
 def _refs(description: str | None) -> list[str]:
-    return _REF_TOKEN.findall(description or "")
+    return find_operation_refs(description)
 
 
 def _with_ref(description: str | None, ref: str) -> str:
     text = " ".join((description or "").split())
-    body = " ".join(_REF_TOKEN.sub("", text).split())
+    body = " ".join(strip_operation_refs(text).split())
     return " ".join(part for part in (body, ref) if part)
 
 
@@ -370,7 +370,7 @@ def _preserve_refs(description: str, previous_description: str) -> str:
     for existing in _refs(previous_description):
         if existing not in lines:
             lines.append(existing)
-    body = " ".join(_REF_TOKEN.sub("", text).split())
+    body = " ".join(strip_operation_refs(text).split())
     return " ".join(part for part in (body, *lines) if part)
 
 
