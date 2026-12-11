@@ -69,24 +69,48 @@ def register_tool[ArgsT: BaseModel](
             identity = app.identities.current()
             app.policy.authorize_tool(identity, name)
         except AppError as exc:
-            await cast(Any, app.runner).audit_refusal(identity, name, exc, started)
-            return ToolResult.failure(exc)
+            if await cast(Any, app.runner).audit_refusal(identity, name, exc, started):
+                return ToolResult.failure(exc)
+            return ToolResult.failure(
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
+            )
         try:
             parsed = args_model.model_validate(arguments)
         except (ValidationError, TypeError, ValueError):
             error = AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments.")
-            await cast(Any, app.runner).audit_refusal(identity, name, error, started)
-            return ToolResult.failure(error)
+            if await cast(Any, app.runner).audit_refusal(identity, name, error, started):
+                return ToolResult.failure(error)
+            return ToolResult.failure(
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
+            )
         try:
             return await handler(parsed)
         except AppError as exc:
-            await cast(Any, app.runner).audit_refusal(identity, name, exc, started)
-            return ToolResult.failure(exc)
+            if await cast(Any, app.runner).audit_refusal(identity, name, exc, started):
+                return ToolResult.failure(exc)
+            return ToolResult.failure(
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
+            )
         except Exception as exc:
             logger.error("Tool %s failed unexpectedly (%s).", name.value, type(exc).__name__)
             error = AppError(ErrorCode.INTERNAL, "The request could not be completed.")
-            await cast(Any, app.runner).audit_refusal(identity, name, error, started)
-            return ToolResult.failure(error)
+            if await cast(Any, app.runner).audit_refusal(identity, name, error, started):
+                return ToolResult.failure(error)
+            return ToolResult.failure(
+                AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
+                )
+            )
 
     mcp.add_tool(
         invoke,

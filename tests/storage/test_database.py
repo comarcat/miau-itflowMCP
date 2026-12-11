@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -93,11 +95,20 @@ async def test_refuses_newer_schema_and_releases_lock_on_start_failure(tmp_path)
     connection = sqlite3.connect(path)
     connection.execute("PRAGMA user_version=99")
     connection.close()
+    if os.name == "posix":
+        os.chmod(path, 0o644)
+        original_mode = path.stat().st_mode & 0o777
     db = Database(path)
-    with pytest.raises(RuntimeError, match="newer"):
+    with pytest.raises(RuntimeError, match="unsupported"):
         await db.start()
     with sqlite3.connect(path) as reopened:
-        reopened.execute("PRAGMA user_version=0")
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 99
+        assert reopened.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == original_mode
+    assert not await asyncio.to_thread(Path(str(path) + "-wal").exists)
+    with sqlite3.connect(path) as reset:
+        reset.execute("PRAGMA user_version=0")
     next_db = Database(path)
     await next_db.start()
     await next_db.close()
@@ -172,6 +183,30 @@ async def test_synthetic_second_migration_is_atomic_and_retryable(tmp_path, monk
             == "synthetic_migration"
         )
     await recovered.close()
+
+
+@pytest.mark.anyio
+async def test_refuses_schema_with_a_missing_migration_path_without_touching_it(
+    tmp_path, monkeypatch
+) -> None:
+    migration_dir = tmp_path / "gapped-migrations"
+    migration_dir.mkdir()
+    (migration_dir / "001_initial.sql").write_text(
+        "CREATE TABLE first (id INTEGER);", encoding="utf-8"
+    )
+    (migration_dir / "003_last.sql").write_text("CREATE TABLE last (id INTEGER);", encoding="utf-8")
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", migration_dir)
+    path = tmp_path / "gapped.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA user_version=1")
+    db = Database(path)
+    with pytest.raises(RuntimeError, match="unsupported"):
+        await db.start()
+    with sqlite3.connect(path) as reopened:
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert reopened.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+        tables = reopened.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        assert tables == []
 
 
 @pytest.mark.anyio
@@ -337,6 +372,123 @@ async def test_retention_scrubs_completed_results_but_preserves_unknown(tmp_path
     wal_bytes = await asyncio.to_thread(wal.read_bytes) if wal_exists else b""
     assert b"retention-marker-unique" not in file_bytes
     assert b"retention-marker-unique" not in wal_bytes
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_retention_catches_up_across_many_batches(tmp_path) -> None:
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    path = tmp_path / "retention-backlog.sqlite"
+    db = Database(path, clock=lambda: now)
+    await db.start()
+    stale = "2026-01-01T00:00:00+00:00"
+    await asyncio.to_thread(
+        lambda: db._connection.executemany(
+            "INSERT INTO operations(identity,operation_id,tool,payload_hash,status,result_json,"
+            "created_at,updated_at,client_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            [
+                ("many", f"old-{index}", "create_project", "h", "succeeded", "{}", stale, stale, 0)
+                for index in range(235)
+            ],
+        )
+    )
+    await db.run_retention_once()
+    remaining = await asyncio.to_thread(
+        lambda: db._connection.execute(
+            "SELECT count(*) FROM operations WHERE result_json IS NOT NULL AND updated_at<=?",
+            ("2026-11-10T00:00:00+00:00",),
+        ).fetchone()[0]
+    )
+    assert remaining == 0
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_retention_checkpoint_is_bounded_when_reader_pins_wal(tmp_path, caplog) -> None:
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    path = tmp_path / "retention-pinned.sqlite"
+    db = Database(path, clock=lambda: now)
+    await db.start()
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("PRAGMA journal_mode=WAL")
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM operations").fetchone()
+    stale = "2026-01-01T00:00:00+00:00"
+    await asyncio.to_thread(
+        db._connection.execute,
+        "INSERT INTO operations(identity,operation_id,tool,payload_hash,status,result_json,"
+        "created_at,updated_at,client_id) VALUES('pin','expired','create_project','h',"
+        "'succeeded','{}',?, ?,0)",
+        (stale, stale),
+    )
+    started = time.monotonic()
+    await db.run_retention_once()
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    assert "checkpoint remained busy after bounded retries" in caplog.text
+    reader.execute("ROLLBACK")
+    reader.close()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_checkpoint_retry_wait_does_not_hold_database_guard(tmp_path, monkeypatch) -> None:
+    db = Database(tmp_path / "retention-guard.sqlite")
+    await db.start()
+    calls = 0
+
+    def busy_once() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls == 1
+
+    def assert_guard_available(_delay: float) -> None:
+        acquired = threading.Event()
+
+        def lock_probe() -> None:
+            with db._guard:
+                acquired.set()
+
+        thread = threading.Thread(target=lock_probe)
+        thread.start()
+        thread.join(timeout=0.5)
+        assert acquired.is_set()
+
+    monkeypatch.setattr(db, "_checkpoint_once", busy_once)
+    monkeypatch.setattr(database_module.time, "sleep", assert_guard_available)
+    await db.run_retention_once()
+    assert calls == 2
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_retention_loop_survives_a_failed_daily_pass(tmp_path, monkeypatch, caplog) -> None:
+    db = Database(tmp_path / "retention-retry.sqlite")
+    await db.start()
+    called = threading.Event()
+    sleep_calls = 0
+    blocker = asyncio.Event()
+
+    def flaky_pass() -> None:
+        called.set()
+        raise sqlite3.OperationalError("locked")
+
+    async def immediate_once(seconds: float) -> None:
+        nonlocal sleep_calls
+        assert seconds == 24 * 60 * 60
+        sleep_calls += 1
+        if sleep_calls > 1:
+            await blocker.wait()
+
+    monkeypatch.setattr(db, "_retention_pass", flaky_pass)
+    monkeypatch.setattr(database_module.asyncio, "sleep", immediate_once)
+    task = asyncio.create_task(db._retention_loop())
+    assert await asyncio.to_thread(called.wait, 1)
+    assert not task.done()
+    assert "SQLite retention pass failed" in caplog.text
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
     await db.close()
 
 

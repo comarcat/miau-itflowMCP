@@ -14,12 +14,13 @@ from miautrix_itflow_mcp.tools import register_tool
 
 
 class _TestApp:
-    def __init__(self, denied=()):
+    def __init__(self, denied=(), audit_available=True):
         self.identities = self
         self.policy = self
         self.runner = self
         self.denied = set(denied)
         self.audit_rows = []
+        self.audit_available = audit_available
 
     def current(self):
         return Identity("test-agent", Role.ORCHESTRATOR, frozenset({0}))
@@ -30,6 +31,7 @@ class _TestApp:
 
     async def audit_refusal(self, identity, tool, error, started):
         self.audit_rows.append((identity.name if identity else None, tool, error.code))
+        return self.audit_available
 
 
 class _Input(BaseModel):
@@ -232,3 +234,33 @@ async def test_refusal_order_audits_bad_arguments_and_denies_writes_first() -> N
         ("test-agent", ToolName.UPDATE_PROJECT, ErrorCode.FORBIDDEN),
     ]
     assert "secret" not in repr(app.audit_rows)
+
+
+@pytest.mark.anyio
+async def test_refusal_stays_refused_and_reports_audit_failure() -> None:
+    app = _TestApp(denied={ToolName.UPDATE_PROJECT}, audit_available=False)
+    server = MCPServer(name="audit-failure", version="1")
+    handler_calls = 0
+
+    async def handler(args: BaseModel) -> ToolResult:
+        nonlocal handler_calls
+        handler_calls += 1
+        return ToolResult(ok=True, data=args.model_dump())
+
+    register_tool(
+        server,
+        app,
+        ToolName.UPDATE_PROJECT,
+        _MutationInput,
+        handler,
+        description="Write tool",
+        destructive=True,
+    )
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "update_project", {"count": 1, "operation_id": "denied-audit-failure"}
+        )
+    assert result.structured_content["ok"] is False
+    assert result.structured_content["error"]["code"] == "internal"
+    assert "request was refused" in result.structured_content["error"]["message"]
+    assert handler_calls == 0

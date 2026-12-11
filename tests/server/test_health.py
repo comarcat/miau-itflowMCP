@@ -39,7 +39,7 @@ class _Runner:
         return ToolResult(ok=True, entity_type=outcome.entity_type, data=outcome.data)
 
     async def audit_refusal(self, *_args):
-        return None
+        return True
 
 
 class _Identities:
