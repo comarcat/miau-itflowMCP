@@ -30,6 +30,7 @@ La key de ITFlow (con permisos del owner), los datos de clientes, la integridad 
 | S-11 | Un MCP comprometido ataca ITFlow en el mismo LXC | Usuario de sistema propio sin acceso a `config.php`, `uploads` ni MariaDB; aislamiento de systemd |
 | S-12 | Uso accidental en producción | `MCP_READ_ONLY=true` por defecto |
 | S-13 | Lectura del token Bearer en la LAN | Fuera de loopback el MCP no arranca sin TLS (`MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`); `0.0.0.0`, `::` y direcciones públicas se rechazan; la clave TLS exige permisos 0600 |
+| S-14 | Conexión desde un equipo de la LAN no previsto | Fuera de loopback, `MCP_ALLOWED_SOURCES` obligatorio (redes privadas estrictas, no más anchas que /16 o /48); el servidor filtra por la dirección real del par, antes de autenticar, sin confiar en `X-Forwarded-For`; no se usa firewall del host (D-17). El token y TLS siguen siendo obligatorios |
 
 ## Auditoría
 
