@@ -80,12 +80,13 @@ def register_tool[ArgsT: BaseModel](
         try:
             return await handler(parsed)
         except AppError as exc:
+            await cast(Any, app.runner).audit_refusal(identity, name, exc, started)
             return ToolResult.failure(exc)
         except Exception as exc:
             logger.error("Tool %s failed unexpectedly (%s).", name.value, type(exc).__name__)
-            return ToolResult.failure(
-                AppError(ErrorCode.INTERNAL, "The request could not be completed.")
-            )
+            error = AppError(ErrorCode.INTERNAL, "The request could not be completed.")
+            await cast(Any, app.runner).audit_refusal(identity, name, error, started)
+            return ToolResult.failure(error)
 
     mcp.add_tool(
         invoke,

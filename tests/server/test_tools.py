@@ -167,6 +167,7 @@ async def test_errors_are_safe_and_unexpected_failures_are_logged(caplog) -> Non
     async with Client(server) as client:
         result = await client.call_tool("get_ticket", {"count": 1})
     assert result.structured_content["error"]["code"] == "conflict"
+    assert app.audit_rows == [("test-agent", ToolName.GET_TICKET, ErrorCode.CONFLICT)]
 
     server = MCPServer(name="test", version="1")
 
@@ -189,6 +190,10 @@ async def test_errors_are_safe_and_unexpected_failures_are_logged(caplog) -> Non
     assert "get_ticket" in caplog.text and "RuntimeError" in caplog.text
     assert "secret in repr" not in caplog.text
     assert "secret in repr" not in str(result.structured_content)
+    assert app.audit_rows == [
+        ("test-agent", ToolName.GET_TICKET, ErrorCode.CONFLICT),
+        ("test-agent", ToolName.GET_TICKET, ErrorCode.INTERNAL),
+    ]
 
 
 @pytest.mark.anyio
