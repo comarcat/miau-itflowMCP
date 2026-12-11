@@ -18,8 +18,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_FILE_IO_FUNCTIONS = {
-    "_upgrade",
-    "_upgrade_actions",
     "_prune",
     "_rollback",
     "_status",

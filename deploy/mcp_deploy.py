@@ -1251,15 +1251,14 @@ def _check_cli(system: System) -> None:
 
 def _upgrade(system: System, args: argparse.Namespace) -> None:
     _preflight(system, args, require_root=True)
-    bundle = Path(args.bundle).resolve()
+    bundle = system.resolve_external(Path(args.bundle))
     _load_bundle(system, bundle)
-    current_target = system.paths.resolve(system.paths.base / "current")
-    if not current_target.is_symlink():
+    current_link = system.paths.base / "current"
+    current_target = system.paths.resolve(current_link)
+    if not system.is_symlink(current_target):
         raise DeployError("No current release to upgrade.")
-    current = current_target.resolve(strict=True)
-    releases_dir = system.paths.resolve(system.paths.base / "releases").resolve()
-    if current.parent != releases_dir:
-        raise DeployError("Current release resolves outside releases directory.")
+    current_name = system.resolve_link(current_link).name
+    current = _resolved_release(system.paths, system, current_name)
     release_name = args.release or system.release_timestamp()
     _check_release_name(release_name)
     release_path = system.paths.base / "releases" / release_name
@@ -1346,7 +1345,7 @@ def _upgrade_actions(
     release_dir = paths.resolve(release)
 
     def build() -> None:
-        release_dir.mkdir(parents=True, exist_ok=False)
+        system.make_directory(release, parents=True, exist_ok=False)
         if system.run(["python3", "-m", "venv", str(release_dir / "venv")]).returncode:
             raise DeployError("Could not create the release virtual environment.")
         pip = str(release_dir / "venv/bin/pip")
@@ -1379,7 +1378,7 @@ def _upgrade_actions(
         _file_action(
             system,
             paths.database_helper,
-            (bundle / "database_helper.py").read_bytes(),
+            system.read_external(bundle / "database_helper.py"),
             0o755,
         )
     )
