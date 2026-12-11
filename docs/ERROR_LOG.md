@@ -21,7 +21,7 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-007 | 2026-12-10 | 1.4 | Alta | El simulador aceptaba peticiones que ITFlow rechaza, y ocultaba errores del MCP | Resuelto (`d7fa917`) |
 | ERR-008 | 2026-12-10 | 1.4b | Alta | El servicio instalado no podía leer su clave y el rollback automático no funcionaba | En corrección |
 | ERR-009 | 2026-12-10 | 1.2 | Alta | Tras una caída entre dos pasos, la operación no podía terminar y empujaba a duplicar la nota | Resuelto (`b746415`) |
-| ERR-010 | 2026-12-10 | 1.2 | Media | Con la base de datos ocupada, el apagado tardaba 32 s | En corrección |
+| ERR-010 | 2026-12-10 | 1.2 | Media | Con la base de datos ocupada, el apagado tardaba 32 s | Resuelto (`9dde02b`) |
 | ERR-011 | 2026-12-10 | 1.3 | Alta | Con un cliente MCP conectado, el servicio no se detenía nunca | Resuelto (`61610fb`) |
 | ERR-012 | 2026-12-10 | 1.4b | Alta | La instalación nueva no podía terminar y una actualización fallida dejaba el servicio caído | En corrección, con diseño nuevo (D-17) |
 | ERR-013 | 2026-12-10 | 0.2d | Media | Un valor vacío como `,` se aceptaba como lista de equipos permitidos | Resuelto (`e2e133c`) |
