@@ -25,8 +25,11 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-011 | 2026-12-10 | 1.3 | Alta | Con un cliente MCP conectado, el servicio no se detenía nunca | Resuelto (`61610fb`) |
 | ERR-012 | 2026-12-10 | 1.4b | Alta | La instalación nueva no podía terminar y una actualización fallida dejaba el servicio caído | En corrección, con diseño nuevo (D-17) |
 | ERR-013 | 2026-12-10 | 0.2d | Media | Un valor vacío como `,` se aceptaba como lista de equipos permitidos | Resuelto (`e2e133c`) |
+| ERR-014 | 2026-12-10 | 1.2 | Alta | En operaciones de varios pasos se podía responder «hecho» sin saber si el último paso llegó a ITFlow | Resuelto (`d0e4777`) |
+| ERR-015 | 2026-12-10 | 2.1 | Alta | El mensaje de error revelaba que existía un proyecto de otro cliente | En corrección |
+| ERR-016 | 2026-12-10 | 2.1 | Alta | Un proyecto interno mostraba tickets y totales de otros clientes | En corrección |
 
-Todos se detectaron en revisión antes de integrar en `main`, salvo ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, que se detectó y corrigió minutos después de integrarlo. Ninguno llegó a producción.
+Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013 y ERR-014, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 
 ## Plantilla
 
