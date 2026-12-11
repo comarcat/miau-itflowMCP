@@ -159,7 +159,16 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "operation",
-        choices=("init", "remove-empty", "schema", "backup", "restore", "delete", "integrity"),
+        choices=(
+            "init",
+            "remove-empty",
+            "list",
+            "schema",
+            "backup",
+            "restore",
+            "delete",
+            "integrity",
+        ),
     )
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--database", type=Path)
@@ -186,6 +195,21 @@ def main() -> int:
                     raise ValueError("Backup directory must not be a symlink.")
                 backups.rmdir()
             print(json.dumps({"removed": True}))  # noqa: T201 -- machine-readable helper response.
+            return 0
+        if args.operation == "list":
+            backups = state / "backups"
+            if backups.exists() and (backups.is_symlink() or not backups.is_dir()):
+                raise ValueError("Backup directory is not a real directory.")
+            names = (
+                sorted(
+                    (path.name for path in backups.glob("*.sqlite3") if _regular_file(path)),
+                    key=lambda name: (backups / name).stat().st_mtime,
+                    reverse=True,
+                )
+                if backups.exists()
+                else []
+            )
+            print(json.dumps({"backups": names}))  # noqa: T201 -- machine-readable helper response.
             return 0
         if database is None:
             raise ValueError("Database path is required.")

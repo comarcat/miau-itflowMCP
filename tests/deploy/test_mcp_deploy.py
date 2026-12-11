@@ -17,6 +17,20 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+ALLOWED_FILE_IO_FUNCTIONS = {
+    "_strict_env",
+    "_resolved_release",
+    "_load_bundle",
+    "_actions_for_install",
+    "_owner_action",
+    "_install",
+    "_configure",
+    "_upgrade",
+    "_upgrade_actions",
+    "_prune",
+    "_rollback",
+    "_status",
+}
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -32,8 +46,8 @@ from deploy.mcp_deploy import (  # noqa: E402
     _file_action,
     _parser,
     _rollback_actions,
-    _unfinished_rollback,
     _upgrade_actions,
+    main,
 )
 
 
@@ -109,6 +123,13 @@ class FakeSystem(System):
             elif operation == "remove-empty":
                 if backups.exists():
                     backups.rmdir()
+            elif operation == "list":
+                names = (
+                    sorted(path.name for path in backups.glob("*.sqlite3"))
+                    if backups.exists()
+                    else []
+                )
+                return Result(0, stdout=json.dumps({"backups": names}))
             elif operation == "schema":
                 if database is None or not database.exists():
                     return Result(0, stdout='{"schema": null}')
@@ -301,9 +322,15 @@ def _configure_plan(
     captured: list[Action] = []
 
     def capture_plan(
-        self: Runner, operation: str, actions: list[Action], *, dry_run: bool = False
+        self: Runner,
+        operation: str,
+        actions: list[Action],
+        *,
+        dry_run: bool = False,
+        release: str = "",
     ) -> None:
         del self
+        del release
         assert operation == "configure" and dry_run
         captured.extend(actions)
 
@@ -346,7 +373,9 @@ def test_every_fresh_install_action_rolls_back(failure_kind: str, tmp_path: Path
         else:
             fake.fail_after_action_at = action_index
         with pytest.raises(DeployError) as failure:
-            Runner(fake, fake.paths.metadata / "journal.json").execute("install", failure_actions)
+            Runner(fake, fake.paths.metadata / "interrupted.json").execute(
+                "install", failure_actions
+            )
         assert _tree(case_root) == initial, (
             failure_kind,
             action_index,
@@ -423,7 +452,7 @@ def test_every_upgrade_action_rolls_back(
         else:
             fake.fail_after_action_at = index
         with pytest.raises(DeployError) as failure:
-            Runner(fake, fake.paths.metadata / "journal.json").execute("upgrade", case_actions)
+            Runner(fake, fake.paths.metadata / "interrupted.json").execute("upgrade", case_actions)
         assert _tree(case_root) == initial, (
             was_active,
             failure_kind,
@@ -466,7 +495,9 @@ def test_every_loopback_configure_action_rolls_back(
         else:
             fake.fail_after_action_at = index
         with pytest.raises(DeployError) as failure:
-            Runner(fake, fake.paths.metadata / "journal.json").execute("configure", case_actions)
+            Runner(fake, fake.paths.metadata / "interrupted.json").execute(
+                "configure", case_actions
+            )
         assert _tree(case_root) == initial, (
             failure_kind,
             index,
@@ -546,7 +577,9 @@ def test_configure_mode_transitions_and_tls_rotation_are_transactional(
         else:
             fake.fail_after_action_at = index
         with pytest.raises(DeployError) as failure:
-            Runner(fake, fake.paths.metadata / "journal.json").execute("configure", case_actions)
+            Runner(fake, fake.paths.metadata / "interrupted.json").execute(
+                "configure", case_actions
+            )
         assert _tree(case_root) == initial, (
             scenario,
             failure_kind,
@@ -634,7 +667,7 @@ def test_every_rollback_action_restores_full_state(
         else:
             fake.fail_after_action_at = index
         with pytest.raises(DeployError) as failure:
-            Runner(fake, fake.paths.metadata / "journal.json").execute("rollback", case_actions)
+            Runner(fake, fake.paths.metadata / "interrupted.json").execute("rollback", case_actions)
         assert _tree(case_root) == initial, (
             schema_changed,
             was_active,
@@ -668,34 +701,11 @@ def test_runner_continues_undo_after_one_undo_fails(tmp_path: Path) -> None:
         ),
     ]
     with pytest.raises(DeployError):
-        Runner(fake, paths.metadata / "journal.json").execute("configure", actions)
+        Runner(fake, paths.metadata / "interrupted.json").execute("configure", actions)
     assert events[-2:] == ["undo-three", "undo-one"]
 
 
-def test_unfinished_journal_restores_state_after_simulated_power_cut(tmp_path: Path) -> None:
-    paths = Paths(root=tmp_path / "system")
-    paths.root.mkdir()
-    (paths.root / "var/lib").mkdir(parents=True)
-    fake = FakeSystem(paths)
-    file = paths.etc / "deploy.env"
-    old = fake.snapshot([file])
-    fake.write_atomic(file, b"MCP_BIND=10.1.2.3\n")
-    journal = paths.metadata / "journal.json"
-    local_journal = fake.paths.resolve(journal)
-    local_journal.parent.mkdir(parents=True)
-    local_journal.write_text(
-        '{"operation":"configure","actions":[{"name":"env","recovery":{"type":"snapshot","state":{"'
-        + str(file)
-        + '":{"type":"missing"}}}}]}',
-        encoding="utf-8",
-    )
-    _unfinished_rollback(fake)
-    assert fake.read(file) is None
-    assert not local_journal.exists()
-    assert old[str(file)]["type"] == "missing"  # type: ignore[index]
-
-
-def test_power_cut_keeps_journal_for_new_process_recovery(tmp_path: Path) -> None:
+def test_power_cut_keeps_simple_interrupted_marker(tmp_path: Path) -> None:
     root = tmp_path / "powercut"
     paths = Paths(root=root)
     (root / "etc").mkdir(parents=True)
@@ -712,12 +722,31 @@ def test_power_cut_keeps_journal_for_new_process_recovery(tmp_path: Path) -> Non
         Action("later action", lambda: None, lambda: None, {"type": "noop"}),
     ]
     with pytest.raises(SystemExit, match="Injected power cut"):
-        Runner(fake, paths.metadata / "journal.json").execute("configure", actions)
-    assert paths.resolve(paths.metadata / "journal.json").is_file()
-    restarted = FakeSystem(paths)
-    _unfinished_rollback(restarted)
-    assert _tree(root) == initial
-    assert not paths.resolve(paths.metadata / "journal.json").exists()
+        Runner(fake, paths.metadata / "interrupted.json").execute(
+            "configure", actions, release="test-release"
+        )
+    marker = paths.resolve(paths.metadata / "interrupted.json")
+    assert marker.is_file()
+    marker_value = json.loads(marker.read_text(encoding="utf-8"))
+    assert marker_value["operation"] == "configure"
+    assert marker_value["release"] == "test-release"
+    assert isinstance(marker_value["time"], float)
+    assert _tree(root) != initial
+
+
+def test_clear_interrupted_only_removes_marker(tmp_path: Path) -> None:
+    root = tmp_path / "clear-marker"
+    paths = Paths(root=root)
+    (root / "var/lib/miautrix-itflow-mcp-deploy").mkdir(parents=True)
+    paths.resolve(paths.metadata / "interrupted.json").write_text(
+        '{"operation":"upgrade","release":"next","time":1}', encoding="utf-8"
+    )
+    sentinel = paths.resolve(paths.metadata / "keep.txt")
+    sentinel.write_text("keep", encoding="utf-8")
+    fake = FakeSystem(paths)
+    assert main(["clear-interrupted"], system=fake) == 0
+    assert not paths.resolve(paths.metadata / "interrupted.json").exists()
+    assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
 @pytest.mark.parametrize("interrupt", ["keyboard", "sigterm"])
@@ -751,7 +780,7 @@ def test_interrupts_roll_back_applied_actions(interrupt: str, tmp_path: Path) ->
         interrupt_action,
     ]
     with pytest.raises(DeployError, match="failed at"):
-        Runner(fake, paths.metadata / "journal.json").execute("configure", actions)
+        Runner(fake, paths.metadata / "interrupted.json").execute("configure", actions)
     assert _tree(root) == initial
 
 
@@ -779,7 +808,7 @@ def test_cli_parser_accepts_documented_deploy_commands() -> None:
         ],
         ["--dry-run", "upgrade", "--bundle", "deploy"],
         ["rollback", "--yes"],
-        ["rollback", "--unfinished"],
+        ["clear-interrupted"],
         ["status"],
         ["check"],
     ]
@@ -794,7 +823,7 @@ def test_failure_matrix_covers_every_mutating_cli_subcommand() -> None:
         for action in command_parser._actions
         if isinstance(action, argparse._SubParsersAction)
     )
-    mutating_commands = set(subparsers.choices) - {"status", "check"}
+    mutating_commands = set(subparsers.choices) - {"status", "check", "clear-interrupted"}
     failure_matrix_operations = {"install", "configure", "upgrade", "rollback"}
     assert failure_matrix_operations == mutating_commands
 
@@ -848,6 +877,76 @@ def test_system_boundary_owns_process_and_platform_io() -> None:
 
     BoundaryVisitor().visit(tree)
     assert not violations, "System boundary violations: " + ", ".join(violations)
+
+
+def test_filesystem_calls_are_routed_through_system() -> None:
+    source = (ROOT / "deploy/mcp_deploy.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    forbidden = {
+        "mkdir",
+        "unlink",
+        "rename",
+        "replace",
+        "chmod",
+        "exists",
+        "is_file",
+        "is_dir",
+        "is_symlink",
+        "stat",
+        "lstat",
+        "iterdir",
+        "glob",
+        "rglob",
+        "symlink_to",
+        "readlink",
+        "touch",
+        "rmdir",
+        "read_text",
+        "read_bytes",
+        "write_text",
+        "write_bytes",
+    }
+    violations: set[str] = set()
+
+    class FileBoundaryVisitor(ast.NodeVisitor):
+        function = "module"
+        system_class = False
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            previous = self.system_class
+            self.system_class = self.system_class or node.name == "System"
+            self.generic_visit(node)
+            self.system_class = previous
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            previous = self.function
+            if previous == "module":
+                self.function = node.name
+            self.generic_visit(node)
+            self.function = previous
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if not self.system_class and isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+                is_string_replace = (
+                    name == "replace"
+                    and self.function == "resolve"
+                    and isinstance(node.func.value, ast.Call)
+                    and isinstance(node.func.value.func, ast.Name)
+                    and node.func.value.func.id == "str"
+                )
+                if name in forbidden and not is_string_replace:
+                    violations.add(self.function)
+                if name == "resolve" and not node.args:
+                    violations.add(self.function)
+                if name == "resolve" and any(keyword.arg == "strict" for keyword in node.keywords):
+                    violations.add(self.function)
+            self.generic_visit(node)
+
+    FileBoundaryVisitor().visit(tree)
+    assert violations <= ALLOWED_FILE_IO_FUNCTIONS, (
+        "Unexpected filesystem access outside System: " + ", ".join(sorted(violations))
+    )
 
 
 def test_runbook_deploy_cli_commands_parse() -> None:

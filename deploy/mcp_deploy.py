@@ -170,6 +170,13 @@ class System:
     def remove_empty_backup_directory(self, release: Path) -> None:
         self.run_database_helper(release, "remove-empty")
 
+    def list_backups(self, release: Path) -> list[str]:
+        result = self.run_database_helper(release, "list")
+        backups = result.get("backups")
+        if not isinstance(backups, list) or any(not isinstance(name, str) for name in backups):
+            raise DeployError("Database helper returned invalid backup metadata.")
+        return backups
+
     def read(self, path: Path) -> bytes | None:
         target = self.paths.resolve(path)
         try:
@@ -191,6 +198,21 @@ class System:
 
     def is_dir(self, path: Path) -> bool:
         return path.is_dir()
+
+    def list_dirs(self, path: Path) -> list[Path]:
+        return [item for item in path.iterdir() if item.is_dir()]
+
+    def modification_time(self, path: Path) -> float:
+        return path.stat().st_mtime
+
+    def resolved(self, path: Path, *, strict: bool = False) -> Path:
+        return path.resolve(strict=strict)
+
+    def is_symlink(self, path: Path) -> bool:
+        return path.is_symlink()
+
+    def remove_external_file(self, path: Path) -> None:
+        path.unlink(missing_ok=True)
 
     def write_atomic(self, path: Path, data: bytes, mode: int = 0o644) -> None:
         target = self.paths.resolve(path)
@@ -245,6 +267,9 @@ class System:
 
         if target.exists():
             shutil.rmtree(target, onerror=writable)
+
+    def remove_file(self, path: Path) -> None:
+        self.paths.resolve(path).unlink(missing_ok=True)
 
     def user_exists(self, username: str) -> bool:
         return self.run(["getent", "passwd", username]).returncode == 0
@@ -341,33 +366,22 @@ class Action:
 
 
 class Runner:
-    """Write-ahead action journal and reverse-order, best-effort undo."""
+    """Apply actions with reverse-order undo and a small interruption marker."""
 
-    def __init__(self, system: System, journal: Path) -> None:
+    def __init__(self, system: System, marker: Path) -> None:
         self.system = system
-        self.journal = journal
+        self.marker = marker
         self.applied: list[Action] = []
         self.undo_errors: list[str] = []
-        self.initial_active: bool | None = None
 
-    def _journal(self, operation: str, actions: Sequence[Action], active: int | None) -> None:
-        if self.initial_active is None:
-            self.initial_active = (
-                self.system.run(
-                    ["systemctl", "is-active", "--quiet", "miautrix-itflow-mcp.service"]
-                ).returncode
-                == 0
-            )
-        payload = {
-            "operation": operation,
-            "time": self.system.now(),
-            "active_action": active,
-            "service_was_active": self.initial_active,
-            "actions": [{"name": a.name, "recovery": a.recovery} for a in actions],
-        }
-        self.system.write_atomic(self.journal, json.dumps(payload, sort_keys=True).encode(), 0o600)
-
-    def execute(self, operation: str, actions: Sequence[Action], *, dry_run: bool = False) -> None:
+    def execute(
+        self,
+        operation: str,
+        actions: Sequence[Action],
+        *,
+        dry_run: bool = False,
+        release: str = "",
+    ) -> None:
         if dry_run:
             for action in actions:
                 sys.stdout.write(f"Would {action.name}\n")
@@ -379,9 +393,20 @@ class Runner:
 
         signal.signal(signal.SIGTERM, interrupt)
         try:
-            self._journal(operation, actions, None)
+            if self.system.read(self.marker) is not None:
+                raise DeployError(
+                    "The last operation was interrupted; restore the LXC snapshot, "
+                    "or inspect the host and use clear-interrupted."
+                )
+            self.system.write_atomic(
+                self.marker,
+                json.dumps(
+                    {"operation": operation, "release": release, "time": self.system.now()},
+                    sort_keys=True,
+                ).encode(),
+                0o600,
+            )
             for index, action in enumerate(actions):
-                self._journal(operation, actions, index)
                 # Add before apply so the half-completed action is always undone.
                 self.applied.append(action)
                 before = getattr(self.system, "before_action", None)
@@ -391,19 +416,18 @@ class Runner:
                 after = getattr(self.system, "after_action", None)
                 if after is not None:
                     after(index)
-                self._journal(operation, actions, index + 1)
                 after_checkpoint = getattr(self.system, "after_checkpoint", None)
                 if after_checkpoint is not None:
                     after_checkpoint(index)
-            self.system.paths.resolve(self.journal).unlink(missing_ok=True)
+            self.system.remove_file(self.marker)
         except (Exception, KeyboardInterrupt) as exc:
-            action_name = self.applied[-1].name if self.applied else "journal"
+            action_name = self.applied[-1].name if self.applied else "marker"
             errors = self.undo() if self.applied else []
             detail = f"{operation} failed at {action_name}: {exc}"
             if errors:
                 detail += "; undo failures: " + "; ".join(errors)
             else:
-                self.system.paths.resolve(self.journal).unlink(missing_ok=True)
+                self.system.remove_file(self.marker)
             raise DeployError(detail) from exc
         finally:
             signal.signal(signal.SIGTERM, old_term)
@@ -948,12 +972,12 @@ def _install(system: System, args: argparse.Namespace) -> None:
         raise DeployError("An installation exists; use configure or upgrade.")
     actions = _actions_for_install(system, bundle, release)
     if args.dry_run:
-        Runner(system, system.paths.metadata / "journal.json").execute(
-            "install", actions, dry_run=True
+        Runner(system, system.paths.metadata / "interrupted.json").execute(
+            "install", actions, dry_run=True, release=release
         )
         return
-    runner = Runner(system, system.paths.metadata / "journal.json")
-    runner.execute("install", actions)
+    runner = Runner(system, system.paths.metadata / "interrupted.json")
+    runner.execute("install", actions, release=release)
     sys.stdout.write("Installed. The service remains stopped until configuration is completed.\n")
 
 
@@ -964,6 +988,14 @@ def _checked(system: System, argv: Sequence[str]) -> None:
 
 
 def _preflight(system: System, args: argparse.Namespace, *, require_root: bool) -> None:
+    marker = system.paths.metadata / "interrupted.json"
+    if args.command in {"install", "configure", "upgrade", "rollback"}:
+        if system.read(marker) is not None and not args.dry_run:
+            raise DeployError(
+                "The last operation was interrupted; restore the LXC snapshot, or inspect "
+                "the host and use clear-interrupted."
+            )
+        sys.stderr.write("Take an LXC snapshot before continuing.\n")
     if (
         require_root
         and not system.is_root()
@@ -1146,11 +1178,13 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
             Action("leave service stopped", lambda: None, lambda: None, {"type": "noop"})
         )
     if args.dry_run:
-        Runner(system, system.paths.metadata / "journal.json").execute(
-            "configure", actions, dry_run=True
+        Runner(system, system.paths.metadata / "interrupted.json").execute(
+            "configure", actions, dry_run=True, release="current"
         )
         return
-    Runner(system, system.paths.metadata / "journal.json").execute("configure", actions)
+    Runner(system, system.paths.metadata / "interrupted.json").execute(
+        "configure", actions, release="current"
+    )
     sys.stdout.write("Configuration applied.\n")
 
 
@@ -1210,11 +1244,13 @@ def _upgrade(system: System, args: argparse.Namespace) -> None:
         env,
     )
     if args.dry_run:
-        Runner(system, system.paths.metadata / "journal.json").execute(
-            "upgrade", actions, dry_run=True
+        Runner(system, system.paths.metadata / "interrupted.json").execute(
+            "upgrade", actions, dry_run=True, release=release_name
         )
         return
-    Runner(system, system.paths.metadata / "journal.json").execute("upgrade", actions)
+    Runner(system, system.paths.metadata / "interrupted.json").execute(
+        "upgrade", actions, release=release_name
+    )
     _prune(system, keep=3)
     sys.stdout.write(f"Upgrade to {release_name} succeeded.\n")
 
@@ -1383,23 +1419,41 @@ def _upgrade_actions(
 
 
 def _prune(system: System, keep: int) -> None:
-    releases = system.paths.resolve(system.paths.base / "releases")
-    if not releases.exists():
+    releases_path = system.paths.base / "releases"
+    releases = system.paths.resolve(releases_path)
+    if not system.path_exists(releases_path):
         return
-    current = system.paths.resolve(system.paths.base / "current").resolve()
-    directories = sorted(
-        (p for p in releases.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True
-    )
-    retain = {current, *directories[:keep]}
+    current = system.resolved(system.paths.resolve(system.paths.base / "current"), strict=True)
+    directories = sorted(system.list_dirs(releases), key=system.modification_time, reverse=True)
+    previous = current
+    current_metadata = system.read(system.paths.metadata / "releases" / f"{current.name}.json")
+    if current_metadata is not None:
+        try:
+            previous_name = json.loads(current_metadata).get("previous")
+            if isinstance(previous_name, str):
+                previous = releases / Path(previous_name).name
+        except (TypeError, ValueError):
+            pass
+    retain = {current, previous, *directories[:keep]}
     for release in directories:
         if release not in retain:
             system.remove_tree(system.paths.base / "releases" / release.name)
-            meta = system.paths.resolve(system.paths.metadata / "releases" / f"{release.name}.json")
-            meta.unlink(missing_ok=True)
-            backup = system.paths.resolve(
-                system.paths.metadata / "backups" / f"{release.name}.sqlite3"
-            )
-            backup.unlink(missing_ok=True)
+            meta_path = system.paths.metadata / "releases" / f"{release.name}.json"
+            raw_meta = system.read(meta_path)
+            if raw_meta is not None:
+                try:
+                    metadata = json.loads(raw_meta)
+                    backup_name = metadata.get("backup")
+                    backup_digest = metadata.get("sha256")
+                    if (
+                        isinstance(backup_name, str)
+                        and Path(backup_name).name == backup_name
+                        and isinstance(backup_digest, str)
+                    ):
+                        system.delete_backup(current, backup_name, backup_digest)
+                except (DeployError, TypeError, ValueError):
+                    pass
+            system.remove_file(meta_path)
 
 
 def _rollback_actions(
@@ -1527,80 +1581,44 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
         was_active,
     )
     if args.dry_run:
-        Runner(system, paths.metadata / "journal.json").execute("rollback", actions, dry_run=True)
+        Runner(system, paths.metadata / "interrupted.json").execute(
+            "rollback", actions, dry_run=True, release=target.name
+        )
         return
-    Runner(system, paths.metadata / "journal.json").execute("rollback", actions)
+    Runner(system, paths.metadata / "interrupted.json").execute(
+        "rollback", actions, release=target.name
+    )
 
 
 def _status(system: System) -> None:
     paths = system.paths
     current = paths.resolve(paths.base / "current")
-    version = current.resolve().name if current.is_symlink() else "not installed"
+    version = system.resolved(current).name if system.is_symlink(current) else "not installed"
     env = _strict_env(paths.resolve(paths.etc / "deploy.env"))
-    journal = paths.resolve(paths.metadata / "journal.json")
-    unfinished = "none"
-    if journal.is_file():
+    marker = system.read(paths.metadata / "interrupted.json")
+    interrupted = "no"
+    if marker is not None:
         try:
-            unfinished = str(
-                json.loads(journal.read_text(encoding="utf-8")).get("operation", "unknown")
-            )
+            operation = str(json.loads(marker).get("operation", "unknown"))
+            interrupted = f"yes ({operation})"
         except (ValueError, OSError):
-            unfinished = "invalid journal"
-    backup_dir = paths.resolve(paths.metadata / "backups")
-    backups = (
-        sorted(backup_dir.glob("*.sqlite3"), key=lambda path: path.stat().st_mtime, reverse=True)
-        if backup_dir.exists()
-        else []
-    )
+            interrupted = "yes (invalid marker)"
+    try:
+        backups = (
+            system.list_backups(paths.base / "releases" / version)
+            if version != "not installed"
+            else []
+        )
+    except DeployError:
+        backups = []
     isolation = "configured" if paths.resolve(paths.dropin).is_file() else "not configured"
     sys.stdout.write(f"version: {version}\n")
     sys.stdout.write(f"service: {'active' if _service_active(system) else 'stopped'}\n")
     sys.stdout.write(f"mode: {'TLS/LAN' if env.get('MCP_TLS_CERT_FILE') else 'loopback'}\n")
     sys.stdout.write(f"address: {env.get('MCP_BIND', '127.0.0.1')}\n")
     sys.stdout.write(f"isolation: {isolation}\n")
-    sys.stdout.write(f"last backup: {backups[0].name if backups else 'none'}\n")
-    sys.stdout.write(f"unfinished operation: {unfinished}\n")
-
-
-def _unfinished_rollback(system: System) -> None:
-    journal = system.paths.resolve(system.paths.metadata / "journal.json")
-    if not journal.is_file():
-        raise DeployError("No unfinished deployment journal exists.")
-    data = json.loads(journal.read_text(encoding="utf-8"))
-    errors: list[str] = []
-    for entry in reversed(data.get("actions", [])):
-        recovery = entry.get("recovery", {})
-        try:
-            if recovery.get("type") == "snapshot":
-                system.restore_snapshot(recovery["state"])
-            elif recovery.get("type") in {"remove", "delete"}:
-                system.remove_tree(Path(recovery["path"]))
-            elif recovery.get("type") == "service":
-                command = "start" if recovery.get("active") else "stop"
-                _checked(system, ["systemctl", command, "miautrix-itflow-mcp.service"])
-            elif recovery.get("type") == "user":
-                username = str(recovery["name"])
-                if system.user_exists(username):
-                    _checked(system, ["userdel", username])
-            elif recovery.get("type") == "database":
-                system.restore_database(
-                    system.paths.resolve(Path(str(recovery["backup"]))),
-                    system.paths.resolve(Path(str(recovery["database"]))),
-                )
-        except Exception as exc:
-            errors.append(f"{entry.get('name', 'unknown action')}: {exc}")
-    if errors:
-        raise DeployError("Unfinished rollback errors: " + "; ".join(errors))
-    _checked(system, ["systemctl", "daemon-reload"])
-    _checked(
-        system,
-        [
-            "systemctl",
-            "start" if data.get("service_was_active") else "stop",
-            "miautrix-itflow-mcp.service",
-        ],
-    )
-    journal.unlink(missing_ok=True)
+    sys.stdout.write(f"last backup: {backups[0] if backups else 'none'}\n")
+    sys.stdout.write(f"interrupted operation: {interrupted}\n")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1626,7 +1644,7 @@ def _parser() -> argparse.ArgumentParser:
     upgrade.add_argument("--release")
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--yes", action="store_true")
-    rollback.add_argument("--unfinished", action="store_true")
+    sub.add_parser("clear-interrupted")
     sub.add_parser("status")
     sub.add_parser("check")
     return parser
@@ -1643,10 +1661,12 @@ def main(argv: Sequence[str] | None = None, *, system: System | None = None) -> 
         elif args.command == "upgrade":
             _upgrade(active_system, args)
         elif args.command == "rollback":
-            if args.unfinished:
-                _unfinished_rollback(active_system)
-            else:
-                _rollback(active_system, args)
+            _rollback(active_system, args)
+        elif args.command == "clear-interrupted":
+            if not active_system.is_root() and active_system.paths.root == Path("/"):
+                raise DeployError("Run this operation as root.")
+            active_system.remove_file(active_system.paths.metadata / "interrupted.json")
+            sys.stdout.write("Interrupted marker cleared. Review the host state first.\n")
         elif args.command == "status":
             _status(active_system)
         elif args.command == "check":
