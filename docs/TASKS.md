@@ -20,11 +20,11 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
 | 2.0 | Banco de pruebas común de las herramientas | Codex D + Sonnet | 1.2, 1.3, 1.4 | done |
-| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | in_progress |
-| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
-| 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | in_progress |
-| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | in_progress |
-| 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | planned |
+| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | done |
+| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | done |
+| 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | done |
+| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | done |
+| 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | in_progress |
 | 3.2 | Instalación LXC y smoke tests | Codex | 3.1 | planned |
 | 3.3 | UAT en proyecto piloto y autorización de producción | Owner | 3.2 | planned |
 
@@ -116,27 +116,27 @@ El tope del apagado con SQLite ocupado se corrigió en `9dde02b`. Faltan dos pru
 ## Fase 2 — Herramientas (en paralelo)
 
 ### 2.1 Proyectos y clientes — Codex A
-- [ ] `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`
-- [ ] `create_project`, `update_project`, `apply_project_template`
+- [x] `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`
+- [x] `create_project`, `update_project`, `apply_project_template`
 
 Cubre A02, A04 y A09.
 
 ### 2.2 Tickets — Codex B
-- [ ] `get_ticket`, `create_work_package`, `update_work_package`, `resolve_work_package`
-- [ ] `add_internal_note`, `log_work`, `report_blocker` (siempre Internal)
+- [x] `get_ticket`, `create_work_package`, `update_work_package`, `resolve_work_package`
+- [x] `add_internal_note`, `log_work`, `report_blocker` (siempre Internal)
 
 Cubre A03, A05 y A06.
 
 ### 2.3 Tareas y gates — Codex A
-- [ ] `list_tasks`, `create_task`, `update_task`, `complete_task`
-- [ ] `request_approval`, `get_approval_status`
-- [ ] `prepare_project_closure` (sin mutar)
+- [x] `list_tasks`, `create_task`, `update_task`, `complete_task`
+- [x] `request_approval`, `get_approval_status`
+- [x] `prepare_project_closure` (sin mutar)
 
 Cubre A03, A07 y A14.
 
 ### 2.4 Documentos — Codex D
-- [ ] `list_documents`, `create_document`, `update_document`
-- [ ] Filtro por cliente y proyecto, y verificación de visibilidad
+- [x] `list_documents`, `create_document`, `update_document`
+- [x] Filtro por cliente y proyecto, y verificación de visibilidad
 
 Cubre A08 y A18.
 
@@ -146,7 +146,7 @@ Cubre A08 y A18.
 
 ### 3.1 Integración
 - [ ] Integrar ramas y resolver conflictos
-- [ ] Revisión de seguridad y de dependencias
+- [x] Revisión de seguridad y de dependencias (sin vulnerabilidades conocidas el 2026-12-11; cuatro refuerzos en curso, 3.1b)
 - [ ] Suite completa en verde y build único
 - [ ] Entregables de la sección 10: wheel, ZIP, checksums, release notes, licencias
 

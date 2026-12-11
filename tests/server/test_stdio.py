@@ -9,6 +9,8 @@ import pytest
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
+from miautrix_itflow_mcp.models import ToolName
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -65,7 +67,10 @@ async def test_stdio_subprocess_lists_and_calls_health_tool(tmp_path: Path) -> N
     )
     async with Client(params) as client:
         listed = await client.list_tools()
-        assert [tool.name for tool in listed.tools] == ["itflow_health"]
+        names = [tool.name for tool in listed.tools]
+        assert "itflow_health" in names
+        assert len(names) == len(set(names))
+        assert set(names) <= {tool.value for tool in ToolName}
         result = await client.call_tool("itflow_health", {})
         assert result.structured_content["ok"] is True
         assert result.structured_content["data"]["transport"] == "stdio"

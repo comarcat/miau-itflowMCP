@@ -20,9 +20,9 @@ from tests.toolkit.checks import (
 )
 from tests.toolkit_selftest.samples import CASES, install, register_samples, seed_world
 
-from miautrix_itflow_mcp.endpoints import WriteEndpoint
+from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
 from miautrix_itflow_mcp.errors import ErrorCode
-from miautrix_itflow_mcp.models import Role, ToolName
+from miautrix_itflow_mcp.models import MUTATIONS, Role, ToolName
 from miautrix_itflow_mcp.tools import register_tool
 
 READS = {"get_ticket", "list_project_tickets", "get_project"}
@@ -91,7 +91,12 @@ VARIANTS = (
         "hidden_state",
         r"hidden entity is 'closed'|\bclosed\b",
     ),
-    Variant("stale_before_authorize", "update_work_package", "hidden_state:stale", r"'stale'"),
+    Variant(
+        "stale_before_authorize",
+        "update_work_package",
+        "expected_hidden",
+        r"stale expected_updated_at",
+    ),
     Variant(
         "payload_not_hashed",
         "add_internal_note",
@@ -114,6 +119,50 @@ VARIANTS = (
     Variant("embedded_total_leak", "get_project", "read_embedded", r"number\(s\)"),
     Variant("update_extra_fields", "update_work_package", "request_bodies", r"body keys"),
     Variant("late_validation", "add_internal_note", "refusal:blank_note", r"at most 0 request"),
+    Variant(
+        "mutation_embedded_leak",
+        "update_project",
+        "embedded_mutation",
+        r"first call: 'Secret customer.*another client",
+    ),
+    Variant("mutation_total_leak", "update_project", "embedded_mutation", r"first call: number"),
+    Variant(
+        "satisfied_embedded_leak",
+        "update_project",
+        "embedded_mutation",
+        r"already-satisfied repeat: 'Secret",
+    ),
+    Variant(
+        "expected_ignored",
+        "update_work_package",
+        "expected_stale",
+        r"stale expected_updated_at must give conflict",
+    ),
+    Variant(
+        "expected_wrong_field",
+        "update_work_package",
+        "expected_right",
+        r"real updated_at must be accepted",
+    ),
+    Variant("stale_check_in_prepare", "update_work_package", "expected_lost", r"code=conflict"),
+    Variant(
+        "expected_prepare_only",
+        "update_work_package",
+        "expected_race",
+        r"between prepare and precheck",
+    ),
+    Variant(
+        "update_not_destructive",
+        "update_work_package",
+        "annotations",
+        r"destructiveHint is False, expected True",
+    ),
+    Variant(
+        "create_destructive",
+        "create_task",
+        "annotations",
+        r"destructiveHint is True, expected False",
+    ),
 )
 
 
@@ -123,10 +172,18 @@ def _make(tmp_path: Path, defect: str | None = None, **settings: Any) -> ToolKit
     return kit
 
 
+PROJECT_SCOPES = {"scopes": {"client_ids": [0, 17], "project_ids": [80, 90]}}
+
+
+def _settings(tool: str) -> dict[str, Any]:
+    """update_project needs project ids in the orchestrator's scope (ARCHITECTURE.md 6)."""
+    return PROJECT_SCOPES if tool == "update_project" else {}
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("tool", sorted(CASES))
 async def test_correct_sample_passes_the_whole_suite(tool: str, tmp_path: Path) -> None:
-    async with _make(tmp_path) as kit:
+    async with _make(tmp_path, **_settings(tool)) as kit:
         case = CASES[tool](kit)
         if tool in READS:
             await run_read_suite(case)
@@ -137,7 +194,7 @@ async def test_correct_sample_passes_the_whole_suite(tool: str, tmp_path: Path) 
 @pytest.mark.anyio
 @pytest.mark.parametrize("variant", VARIANTS, ids=lambda v: v.defect)
 async def test_broken_variant_fails_the_named_check(variant: Variant, tmp_path: Path) -> None:
-    async with _make(tmp_path, variant.defect) as kit:
+    async with _make(tmp_path, variant.defect, **_settings(variant.tool)) as kit:
         case = CASES[variant.tool](kit)
         runner = run_read_suite if variant.tool in READS else run_mutation_suite
         with pytest.raises(AssertionError, match=variant.reason) as failure:
@@ -149,9 +206,9 @@ async def test_broken_variant_fails_the_named_check(variant: Variant, tmp_path: 
 
 def test_every_variant_names_a_real_check_and_defect() -> None:
     source = Path(__file__).with_name("samples.py").read_text(encoding="utf-8")
-    assert len({v.defect for v in VARIANTS}) == len(VARIANTS) >= 18
+    assert len({(v.defect, v.check) for v in VARIANTS}) == len(VARIANTS) >= 18
     for variant in VARIANTS:
-        assert f'is_("{variant.defect}")' in source, variant.defect
+        assert f'"{variant.defect}"' in source, variant.defect
         family = variant.check.split(":")[0]
         if variant.tool in READS:
             assert family in {
@@ -159,6 +216,7 @@ def test_every_variant_names_a_real_check_and_defect() -> None:
                 "read_scope",
                 "read_hidden_equals_missing",
                 "read_embedded",
+                "read_annotations",
             }
         else:
             kit_less = CASES[variant.tool](None)  # type: ignore[arg-type]
@@ -384,3 +442,196 @@ async def test_warnings_are_checked_for_upstream_text_and_arguments(tmp_path: Pa
             ToolResult(ok=True, warnings=("assigned_to: stored differently.",)), kit, {}
         )
         read_output_safe(leaked.model_dump(mode="json"), declared={"x"})
+
+
+def _budget_tools(kit: ToolKit, compare: bool) -> None:
+    from pydantic import BaseModel, ConfigDict
+
+    from miautrix_itflow_mcp.entities import Project
+    from miautrix_itflow_mcp.errors import AppError
+    from miautrix_itflow_mcp.models import OperationId, ToolResult
+    from miautrix_itflow_mcp.ports import Plan, Step, VerifiedEntity
+
+    class Args(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+        project_id: int
+        budget_hours: float
+        operation_id: OperationId
+
+    async def handler(args: Args) -> ToolResult:
+        async def read() -> Project:
+            rows = await kit.app.api.read(ReadEndpoint.PROJECTS, {"project_id": args.project_id})
+            return Project.from_api(rows[0])
+
+        async def prepare(identity: Any, _ref: str) -> Plan:
+            project = await read()
+            kit.app.policy.authorize_scope(identity, ToolName.UPDATE_PROJECT, project.scope())
+
+            async def verify(_written: Any) -> VerifiedEntity:
+                current = await read()
+                if compare and current.project_budget_hours != args.budget_hours:
+                    raise AppError(ErrorCode.PRECONDITION_FAILED, "Stored value differs.")
+                return VerifiedEntity(current.project_id, {"project_id": current.project_id})
+
+            async def reconcile() -> VerifiedEntity | None:
+                current = await read()
+                if current.project_budget_hours == args.budget_hours:
+                    return VerifiedEntity(current.project_id, {"project_id": current.project_id})
+                return None
+
+            body = {
+                "project_id": args.project_id,
+                "client_id": project.project_client_id,
+                "project_budget_hours": args.budget_hours,
+            }
+            return Plan(
+                "project",
+                project.scope(),
+                (Step("update", WriteEndpoint.PROJECTS_UPDATE, body, verify, reconcile),),
+            )
+
+        return await kit.app.runner.mutate(
+            ToolName.UPDATE_PROJECT,
+            args.operation_id,
+            args.model_dump(exclude={"operation_id"}),
+            prepare,
+        )
+
+    register_tool(
+        kit.server,
+        kit.app,
+        ToolName.UPDATE_PROJECT,
+        Args,
+        handler,
+        description="Test-only float update.",
+        destructive=True,
+    )
+
+
+def _budget_case(kit: ToolKit) -> MutationCase:
+    return MutationCase(
+        "update_project",
+        {"project_id": 71, "budget_hours": 12.5, "operation_id": "toolkit-operation-0001"},
+        1,
+        lambda fake: fake.seed_project(project_id=71, project_client_id=17, project_budget_hours=8),
+        lambda fake, _s: sum(r.get("project_budget_hours") == 12.5 for r in fake.rows["projects"]),
+        step_endpoints=("projects/update.php",),
+        not_applicable=dict.fromkeys(
+            (
+                "scope_checks",
+                "refusals",
+                "body_keys",
+                "client_id",
+                "ref_steps",
+                "satisfied_arguments",
+                "coerced_arguments",
+                "hidden_states",
+                "embedded_seed",
+            ),
+            "only the verify_fields check is exercised here",
+        ),
+        kit=kit,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("compare", [True, False])
+async def test_float_fields_are_altered_and_a_tool_that_skips_them_is_caught(
+    compare: bool, tmp_path: Path
+) -> None:
+    kit = _make(tmp_path)
+    kit.register_extra = lambda stack: _budget_tools(stack, compare)
+    async with kit:
+        case = _budget_case(kit)
+        if compare:
+            await run_mutation_suite(case, only="verify_fields")
+        else:
+            with pytest.raises(AssertionError, match=r"different project_budget_hours"):
+                await run_mutation_suite(case, only="verify_fields")
+
+
+@pytest.mark.anyio
+async def test_an_unalterable_value_is_reported_as_a_kit_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.toolkit import checks
+
+    kit = _make(tmp_path)
+    kit.register_extra = lambda stack: _budget_tools(stack, True)
+    async with kit:
+        monkeypatch.setattr(
+            checks, "_alter", lambda value: (_ for _ in ()).throw(TypeError("cannot alter x"))
+        )
+        with pytest.raises(AssertionError, match=r"KIT problem, not the tool"):
+            await run_mutation_suite(_budget_case(kit), only="verify_fields")
+
+
+def test_alter_handles_every_stored_type() -> None:
+    from decimal import Decimal
+
+    from tests.toolkit.checks import _alter
+
+    assert _alter(12.5) == 13.5
+    assert _alter(Decimal("2.50")) == Decimal("3.50")
+    assert _alter(True) is False
+    assert _alter(None) == "~"
+    assert _alter(3) == 4
+    assert _alter("a") == "~a~"
+    for bad in (float("nan"), float("inf"), [1], {"a": 1}):
+        with pytest.raises(TypeError):
+            _alter(bad)
+
+
+@pytest.mark.anyio
+async def test_a_step_that_carries_an_mcp_ref_cannot_be_not_applicable(tmp_path: Path) -> None:
+    async with _make(tmp_path) as kit:
+        honest = CASES["add_internal_note"](kit)
+        hiding = replace(
+            honest, ref_steps=(), not_applicable={**honest.not_applicable, "ref_steps": "none"}
+        )
+        with pytest.raises(AssertionError, match=r"ref_declared: \[ref-declared\] step 0"):
+            await run_mutation_suite(hiding, only="ref_declared")
+        await run_mutation_suite(honest, only="ref_declared")
+
+
+@pytest.mark.anyio
+async def test_a_case_cannot_skip_the_expected_updated_at_checks(tmp_path: Path) -> None:
+    async with _make(tmp_path) as kit:
+        case = replace(CASES["update_work_package"](kit), updated_row=None)
+        with pytest.raises(AssertionError, match=r"must supply updated_row"):
+            await run_mutation_suite(case, only="expected_right")
+        base = CASES["update_work_package"](kit)
+        no_scope = replace(
+            base, scope_checks=(), not_applicable={**base.not_applicable, "scope_checks": "x"}
+        )
+        with pytest.raises(AssertionError, match=r"needs scope_checks"):
+            await run_mutation_suite(no_scope, only="expected_hidden")
+
+
+@pytest.mark.anyio
+async def test_a_case_must_state_the_embedded_items_or_say_why_not(tmp_path: Path) -> None:
+    async with _make(tmp_path, **PROJECT_SCOPES) as kit:
+        case = CASES["update_project"](kit)
+        silent = replace(case, embedded_seed=None)
+        with pytest.raises(ValueError, match="embedded_seed"):
+            await run_mutation_suite(silent, only="annotations")
+        blind = replace(case, embedded_hidden_strings=(), embedded_hidden_numbers=())
+        with pytest.raises(AssertionError, match="needs embedded_hidden_strings"):
+            await run_mutation_suite(blind, only="embedded_mutation")
+
+
+@pytest.mark.anyio
+async def test_the_annotations_table_covers_every_tool_and_reads_are_read_only(
+    tmp_path: Path,
+) -> None:
+    from tests.toolkit.annotations import EXPECTED_DESTRUCTIVE
+
+    assert set(EXPECTED_DESTRUCTIVE) == {tool.value for tool in ToolName}
+    for tool in ToolName:
+        if tool not in MUTATIONS:
+            assert EXPECTED_DESTRUCTIVE[tool.value] is False, tool
+    async with _make(tmp_path) as kit:
+        await run_read_suite(CASES["get_ticket"](kit), only="read_annotations")
+        unknown = replace(CASES["add_internal_note"](kit), tool="not_a_tool")
+        with pytest.raises(AssertionError, match="not in the annotations table"):
+            await run_mutation_suite(unknown, only="annotations")

@@ -20,3 +20,11 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - ITFlow simulado, fiel al código PHP de 26.12.9, con fallos provocables y comprobación de que nada llega a un cliente (1.4).
 - Servidor MCP por stdio y HTTP con TLS, filtro de equipos permitidos, registro automático de herramientas, apagado ordenado e `itflow_health` (1.3).
 - Banco de pruebas común para las herramientas, con 38 variantes defectuosas que demuestran que detecta los fallos; el presupuesto simulado se redondea como en ITFlow (2.0).
+- El banco de pruebas también altera números con decimales y distingue sus propios fallos de los de la herramienta (2.0c).
+- Una operación de varios pasos nunca responde «hecho» con el elemento de un paso anterior, y los avisos fijos no se pierden por el límite de diez (0.2f).
+- El banco de pruebas comprueba en todas las herramientas que las respuestas de escritura no muestran datos de otros clientes, que repetir una edición tras perder la respuesta funciona y que `destructiveHint` es correcto (2.0d).
+- Herramientas de tareas, aprobaciones y cierre: `list_tasks`, `create_task`, `update_task`, `complete_task`, `request_approval`, `get_approval_status` y `prepare_project_closure`. Ninguna puede aprobar, rechazar ni saltarse una aprobación (2.3).
+- Herramientas de clientes y proyectos: `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`, `create_project`, `update_project` y `apply_project_template`, sin mostrar datos de otros clientes (2.1).
+- Herramientas de documentos: `list_documents`, `create_document` y `update_document`. Se crean y editan solo documentos internos, sin imágenes ni HTML con atributos, que podrían cargar direcciones externas al abrirlos (2.4).
+- Herramientas de tickets y notas: `get_ticket`, `create_work_package`, `update_work_package`, `add_internal_note`, `log_work`, `report_blocker` y `resolve_work_package`, sin ningún mensaje a clientes ni a personas en copia (2.2).
+- Pruebas de aceptación A01–A18 de todo el servidor contra el ITFlow simulado, con trabajos completos y varias identidades (3.1).
