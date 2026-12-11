@@ -1,670 +1,371 @@
+"""Self-test of the shared kit: correct sample tools pass every check, and each broken
+variant of them fails the named check for the stated reason."""
+
 from __future__ import annotations
 
-import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp.server.mcpserver import MCPServer
-from pydantic import BaseModel, ConfigDict
 from tests.fakes.itflow import FakeITFlow
 from tests.toolkit import MutationCase, ReadCase, ToolKit
 from tests.toolkit.checks import (
-    concurrent_calls,
-    connect_timeout_retry,
-    definitive_rejection,
-    forbidden_roles,
-    no_customer_contact,
-    out_of_scope_equals_missing,
-    payload_mismatch,
-    read_hidden_equals_missing,
-    read_only,
+    error_text_safe,
+    mutation_checks,
+    plant_markers,
     read_output_safe,
-    replay,
-    restart_between_attempts,
-    retry_after_429,
     run_mutation_suite,
     run_read_suite,
-    uncertain_retry,
 )
+from tests.toolkit_selftest.samples import CASES, install, register_samples, seed_world
 
-from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
-from miautrix_itflow_mcp.errors import AppError, ErrorCode
-from miautrix_itflow_mcp.models import Role, Scope, ToolName, ToolResult
-from miautrix_itflow_mcp.ports import Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity
+from miautrix_itflow_mcp.endpoints import WriteEndpoint
+from miautrix_itflow_mcp.errors import ErrorCode
+from miautrix_itflow_mcp.models import Role, ToolName
 from miautrix_itflow_mcp.tools import register_tool
 
-
-class ReadArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    ticket_id: int
-
-
-class ChangeArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    ticket_id: int
-    subject: str
-    note: str
-    operation_id: str
-
-
-class EmptyArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-def _register_samples(kit: ToolKit) -> None:
-    mcp: MCPServer = kit.server
-
-    async def get_ticket(args: ReadArgs) -> ToolResult:
-        async def read(_identity: Any) -> ReadOutcome:
-            rows = await kit.app.api.read(ReadEndpoint.TICKETS, {"ticket_id": args.ticket_id})
-            if not rows:
-                raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
-            row = rows[0]
-            scope = Scope(
-                int(row["ticket_client_id"]),
-                project_id=int(row["ticket_project_id"]) if row.get("ticket_project_id") else None,
-                ticket_id=int(row["ticket_id"]),
-            )
-            return ReadOutcome.single(
-                "ticket",
-                int(row["ticket_id"]),
-                {
-                    "ticket_id": int(row["ticket_id"]),
-                    "ticket_subject": row.get("ticket_subject", ""),
-                    "ticket_status": row.get("ticket_status", 1),
-                },
-                scope,
-            )
-
-        return await kit.app.runner.read(ToolName.GET_TICKET, read)
-
-    async def change(args: ChangeArgs) -> ToolResult:
-        async def prepare(identity: Any, ref: str) -> Plan:
-            rows = await kit.app.api.read(ReadEndpoint.TICKETS, {"ticket_id": args.ticket_id})
-            if not rows:
-                raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
-            ticket = rows[0]
-            scope = Scope(int(ticket["ticket_client_id"]), ticket_id=args.ticket_id)
-            reply_body = {
-                "ticket_id": args.ticket_id,
-                "ticket_reply": args.note,
-                "ticket_reply_type": "Internal",
-                "client_id": scope.client_id,
-                "ticket_reply_ref": ref,
-            }
-
-            async def verify_reply(_wr: Any) -> VerifiedEntity:
-                replies = await kit.app.api.read(
-                    ReadEndpoint.TICKET_REPLIES, {"ticket_id": args.ticket_id}
-                )
-                match = next(
-                    (
-                        row
-                        for row in replies
-                        if row.get("ticket_reply") == args.note
-                        and row.get("ticket_reply_type") == "Internal"
-                    ),
-                    None,
-                )
-                if match is None:
-                    raise AppError(
-                        ErrorCode.PRECONDITION_FAILED, "The write could not be verified."
-                    )
-                return VerifiedEntity(
-                    int(match["ticket_reply_id"]),
-                    {"ticket_reply_id": int(match["ticket_reply_id"])},
-                )
-
-            async def reconcile_reply() -> VerifiedEntity | None:
-                replies = await kit.app.api.read(
-                    ReadEndpoint.TICKET_REPLIES, {"ticket_id": args.ticket_id}
-                )
-                match = next(
-                    (
-                        row
-                        for row in replies
-                        if row.get("ticket_reply") == args.note
-                        and row.get("ticket_reply_type") == "Internal"
-                    ),
-                    None,
-                )
-                return (
-                    None
-                    if match is None
-                    else VerifiedEntity(
-                        int(match["ticket_reply_id"]),
-                        {"ticket_reply_id": int(match["ticket_reply_id"])},
-                    )
-                )
-
-            update_body = {
-                "ticket_id": args.ticket_id,
-                "client_id": scope.client_id,
-                "ticket_subject": args.subject,
-            }
-
-            async def verify_ticket(_wr: Any) -> VerifiedEntity:
-                rows2 = await kit.app.api.read(ReadEndpoint.TICKETS, {"ticket_id": args.ticket_id})
-                row2 = rows2[0]
-                if row2.get("ticket_subject") != args.subject:
-                    raise AppError(
-                        ErrorCode.PRECONDITION_FAILED, "The write could not be verified."
-                    )
-                return VerifiedEntity(
-                    args.ticket_id, {"ticket_id": args.ticket_id, "ticket_subject": args.subject}
-                )
-
-            async def reconcile_ticket() -> VerifiedEntity | None:
-                rows2 = await kit.app.api.read(ReadEndpoint.TICKETS, {"ticket_id": args.ticket_id})
-                if rows2 and rows2[0].get("ticket_subject") == args.subject:
-                    return VerifiedEntity(
-                        args.ticket_id,
-                        {"ticket_id": args.ticket_id, "ticket_subject": args.subject},
-                    )
-                return None
-
-            return Plan(
-                "ticket",
-                scope,
-                steps=(
-                    Step(
-                        "internal_note",
-                        WriteEndpoint.TICKET_REPLIES_CREATE,
-                        reply_body,
-                        verify_reply,
-                        reconcile_reply,
-                    ),
-                    Step(
-                        "subject_update",
-                        WriteEndpoint.TICKETS_UPDATE,
-                        update_body,
-                        verify_ticket,
-                        reconcile_ticket,
-                    ),
-                ),
-            )
-
-        return await kit.app.runner.mutate(
-            ToolName.UPDATE_WORK_PACKAGE,
-            args.operation_id,
-            args.model_dump(exclude={"operation_id"}),
-            prepare,
-        )
-
-    async def list_clients(_args: EmptyArgs) -> ToolResult:
-        async def read(_identity: Any) -> ReadOutcome:
-            rows = await kit.app.api.read(ReadEndpoint.CLIENTS)
-            return ReadOutcome.listing(
-                "client_list",
-                tuple(
-                    ScopedItem(
-                        Scope(int(row["client_id"])),
-                        {
-                            "client_id": int(row["client_id"]),
-                            "client_name": row.get("client_name", ""),
-                        },
-                    )
-                    for row in rows
-                ),
-            )
-
-        return await kit.app.runner.read(ToolName.LIST_CLIENTS, read)
-
-    register_tool(
-        mcp,
-        kit.app,
-        ToolName.GET_TICKET,
-        ReadArgs,
-        get_ticket,
-        description="Test-only scoped ticket read",
-        destructive=False,
-    )
-    register_tool(
-        mcp,
-        kit.app,
-        ToolName.LIST_CLIENTS,
-        EmptyArgs,
-        list_clients,
-        description="Test-only scoped client listing",
-        destructive=False,
-    )
-    register_tool(
-        mcp,
-        kit.app,
-        ToolName.UPDATE_WORK_PACKAGE,
-        ChangeArgs,
-        change,
-        description="Test-only two-step mutation",
-        destructive=True,
-    )
-
-
-@pytest.fixture
-async def kit(tmp_path: Any) -> Any:
-    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR) as stack:
-        stack.register_extra = _register_samples
-        await stack.reopen()
-        yield stack
-
-
-def ticket_seed(fake: FakeITFlow) -> dict[str, Any]:
-    return fake.seed_ticket(
-        ticket_client_id=17, ticket_project_id=71, ticket_subject="Old", ticket_status=2
-    )
-
-
-def case(seed=ticket_seed, *, kit: ToolKit | None = None) -> MutationCase:
-    return MutationCase(
-        "update_work_package",
-        {
-            "ticket_id": 1,
-            "subject": "New",
-            "note": "internal evidence",
-            "operation_id": "toolkit-operation-" + secrets.token_hex(5),
-        },
-        2,
-        seed,
-        lambda fake, row: sum(
-            1 for r in fake.rows["ticket_replies"] if r.get("ticket_reply") == "internal evidence"
-        ),
-        operation_id="toolkit-operation-" + secrets.token_hex(5),
-        step_endpoints=("ticket_replies/create.php", "tickets/update.php"),
-        effect_after_step=lambda fake, row, i: int(
-            i > 0
-            and any(
-                r.get("ticket_reply") == "internal evidence" for r in fake.rows["ticket_replies"]
-            )
-        ),
-        kit=kit,
-    )
-
-
-@pytest.mark.anyio
-async def test_composition_roles_and_read_scope(kit: ToolKit) -> None:
-    ticket = ticket_seed(kit.fake)
-    result = await kit.call("get_ticket", ticket_id=ticket["ticket_id"])
-    assert result.ok and result.data == {
-        "ticket_id": ticket["ticket_id"],
-        "ticket_subject": "Old",
-        "ticket_status": 2,
-    }
-    for role in Role:
-        kit.role = role
-        await kit.reopen()
-        assert (await kit.call("get_ticket", ticket_id=ticket["ticket_id"])).ok
-    kit.scopes = {"client_ids": [18], "project_ids": [72], "ticket_ids": [702]}
-    kit.role = Role.ORCHESTRATOR
-    await kit.reopen()
-    denied = await kit.call("get_ticket", ticket_id=ticket["ticket_id"])
-    assert not denied.ok and denied.error and denied.error.code is ErrorCode.NOT_FOUND
-
-
-@pytest.mark.anyio
-async def test_toolresult_schema_and_reopen(kit: ToolKit) -> None:
-    ticket = ticket_seed(kit.fake)
-    first = await kit.call("get_ticket", ticket_id=ticket["ticket_id"])
-    await kit.reopen()
-    assert (await kit.call("get_ticket", ticket_id=ticket["ticket_id"])) == first
-
-
-@pytest.mark.anyio
-async def test_reusable_mutation_contract_checks(kit: ToolKit) -> None:
-    await forbidden_roles(kit, case(), {Role.ORCHESTRATOR, Role.OWNER})
-    kit.role = Role.ORCHESTRATOR
-    kit.read_only = False
-    await kit.reopen()
-    await read_only(kit, case())
-
-
-@pytest.mark.anyio
-async def test_replay_mismatch_concurrency(kit: ToolKit) -> None:
-    await replay(kit, case())
-    kit.fake.rows.clear()
-    kit.fake.ids.clear()
-    kit.fake.requests.clear()
-    kit.fake.calls.clear()
-    await payload_mismatch(kit, case(), {"subject": "Different"})
-    kit.fake.rows.clear()
-    kit.fake.ids.clear()
-    kit.fake.requests.clear()
-    kit.fake.calls.clear()
-    await concurrent_calls(kit, case())
-
-
-@pytest.mark.anyio
-async def test_rejection_rate_limit_lost_response_and_restart(kit: ToolKit) -> None:
-    await definitive_rejection(kit, case(), "ticket_replies/create.php")
-    kit.fake.rows.clear()
-    kit.fake.ids.clear()
-    kit.fake.requests.clear()
-    kit.fake.calls.clear()
-    await retry_after_429(kit, case(), "ticket_replies/create.php")
-    kit.fake.rows.clear()
-    kit.fake.ids.clear()
-    kit.fake.requests.clear()
-    kit.fake.calls.clear()
-    await uncertain_retry(kit, case(), "ticket_replies/create.php", after=True)
-    kit.fake.rows.clear()
-    kit.fake.ids.clear()
-    kit.fake.requests.clear()
-    kit.fake.calls.clear()
-    await uncertain_retry(kit, case(), "ticket_replies/create.php", after=False)
-    kit.fake.rows.clear()
-    kit.fake.ids.clear()
-    kit.fake.requests.clear()
-    kit.fake.calls.clear()
-    await connect_timeout_retry(kit, case(), "ticket_replies/create.php")
-    kit.fake.rows.clear()
-    kit.fake.ids.clear()
-    kit.fake.requests.clear()
-    kit.fake.calls.clear()
-    await restart_between_attempts(kit, case(), "ticket_replies/create.php")
-
-
-@pytest.mark.anyio
-async def test_contact_assertion(kit: ToolKit) -> None:
-    await no_customer_contact(kit, case())
-
-
-def test_customer_contact_guard_detects_public_reply_without_contact() -> None:
-    fake = FakeITFlow()
-    fake.seed_ticket(ticket_id=1, ticket_client_id=17)
-    fake.seed_reply(1, ticket_reply_type="Public", ticket_reply="Synthetic public reply")
-    with pytest.raises(AssertionError, match="Customer contact"):
-        fake.assert_no_customer_contact()
-
-
-@pytest.mark.anyio
-async def test_one_call_mutation_suite_entry_point(kit: ToolKit) -> None:
-    await run_mutation_suite(case(kit=kit))
-
-
-@pytest.mark.anyio
-async def test_fake_loopback_transport(tmp_path: Any) -> None:
-    async with ToolKit(tmp_path, loopback=True) as stack:
-        stack.register_extra = _register_samples
-        await stack.reopen()
-        ticket = ticket_seed(stack.fake)
-        result = await stack.call("get_ticket", ticket_id=ticket["ticket_id"])
-        assert result.ok
-
-
-@pytest.mark.anyio
-async def test_out_of_scope_matches_missing(kit: ToolKit) -> None:
-    ticket_seed(kit.fake)
-    kit.scopes = {"client_ids": [17], "project_ids": [72], "ticket_ids": [702]}
-    await kit.reopen()
-    await out_of_scope_equals_missing(
-        kit, case(), scope_arg="ticket_id", missing_value=99999, hidden_value=1
-    )
-
-
-@pytest.mark.anyio
-async def test_read_listing_scope_and_sensitive_markers(kit: ToolKit) -> None:
-    kit.scopes = {"client_ids": [17], "project_ids": [71], "ticket_ids": [701]}
-    await kit.reopen()
-    visible: dict[str, Any] = {}
-
-    def seed_visible(fake: FakeITFlow) -> dict[str, Any]:
-        nonlocal visible
-        if not visible:
-            visible = fake.seed_client(17, name="Visible fixture", client_notes="VISIBLE_MARKER")
-        return visible
-
-    def seed_hidden(fake: FakeITFlow) -> dict[str, Any]:
-        existing = next((row for row in fake.rows["clients"] if row["client_id"] == 18), None)
-        return existing or fake.seed_client(18, name="Hidden fixture", client_notes="HIDDEN_MARKER")
-
-    kit.fake.rows["tickets"].append({"ticket_url_key": "URLKEY_MARKER"})
-    case_read = ReadCase(
-        "list_clients",
-        {},
-        seed_visible,
-        seed_hidden,
-        lambda _fake, row: row["client_id"] == 17,
-        {
-            "ok",
-            "operation_id",
-            "entity_type",
-            "entity_id",
-            "data",
-            "verification",
-            "error",
-            "items",
-            "client_id",
-            "client_name",
-        },
-        privacy_markers=("VISIBLE_MARKER", "HIDDEN_MARKER", "URLKEY_MARKER"),
-        kit=kit,
-    )
-    await run_read_suite(case_read)
-    result = await kit.call("list_clients")
-    raw = result.model_dump_json()
-    for marker in ("URLKEY_MARKER", "HIDDEN_MARKER", kit.fake.api_key):
-        assert marker not in raw
-    schema = await kit.published_output_schema("list_clients")
-    assert schema
-
-
-@pytest.mark.anyio
-async def test_hidden_ticket_is_indistinguishable_from_missing(kit: ToolKit) -> None:
-    kit.scopes = {"client_ids": [17], "project_ids": [71], "ticket_ids": [701]}
-    await kit.reopen()
-    hidden = kit.fake.seed_ticket(
-        ticket_id=901,
-        ticket_client_id=18,
-        ticket_project_id=72,
-        ticket_subject="Hidden marker text",
-        ticket_url_key="HIDDEN_URLKEY_MARKER",
-        ticket_client_notes="HIDDEN_NOTES_MARKER",
-    )
-    case_read = ReadCase(
-        "get_ticket",
-        {"ticket_id": hidden["ticket_id"]},
-        lambda _fake: hidden,
-        lambda _fake: hidden,
-        lambda _fake, row: row["ticket_id"] == hidden["ticket_id"],
-        {
-            "ok",
-            "operation_id",
-            "entity_type",
-            "entity_id",
-            "data",
-            "verification",
-            "error",
-            "ticket_id",
-            "ticket_subject",
-            "ticket_status",
-            "code",
-            "message",
-            "retryable",
-        },
-        missing_arguments={"ticket_id": 902},
-    )
-    await read_hidden_equals_missing(kit, case_read)
-    denied = await kit.call("get_ticket", ticket_id=hidden["ticket_id"])
-    read_output_safe(
-        denied.model_dump(mode="json"),
-        declared=case_read.declared_fields,
-        markers=(
-            kit.fake.api_key,
-            "Hidden marker text",
-            "HIDDEN_URLKEY_MARKER",
-            "HIDDEN_NOTES_MARKER",
-        ),
-    )
-
-
-@pytest.mark.anyio
-async def test_global_and_identity_allowlists_include_internal_zero(kit: ToolKit) -> None:
-    kit.allowed_client_ids = (0, 17)
-    kit.allowed_project_ids = (71,)
-    kit.scopes = {"client_ids": [0, 17], "project_ids": [71], "ticket_ids": [701]}
-    await kit.reopen()
-    internal = {"client_id": 0, "client_name": "Internal Fixture"}
-    kit.fake.rows["clients"].append(internal)
-    result = await kit.call("list_clients")
-    assert result.ok
-    assert internal["client_id"] in {row["client_id"] for row in result.data["items"]}
-    kit.app.runner.database._projects.add(993)
-    assert kit.app.policy.allows(kit.app.identities.current(), Scope(17, project_id=993))
-
-
-@pytest.mark.anyio
-async def test_cross_client_cross_project_and_mcp_created_project(kit: ToolKit) -> None:
-    ticket = ticket_seed(kit.fake)
-    kit.allowed_client_ids = (18,)
-    await kit.reopen()
-    assert not (await kit.call("get_ticket", ticket_id=ticket["ticket_id"])).ok
-    kit.allowed_client_ids = (17,)
-    kit.allowed_project_ids = (72,)
-    await kit.reopen()
-    assert not (await kit.call("get_ticket", ticket_id=ticket["ticket_id"])).ok
-    kit.app.runner.database._projects.add(993)
-    assert kit.app.policy.allows(kit.app.identities.current(), Scope(17, project_id=993))
+READS = {"get_ticket", "list_project_tickets", "get_project"}
 
 
 @dataclass(frozen=True)
-class _ToolObservation:
-    """Executable output from a deliberately broken sample tool implementation."""
-
-    posts: int = 0
-    reserved: bool = True
-    forbidden: bool = True
-    retryable: bool = False
-    result: str = "ok"
-    verified: bool = True
-    reconciled: bool = True
-    scoped: bool = True
-    safe_output: bool = True
-    contacted: bool = False
+class Variant:
+    defect: str
+    tool: str
+    check: str
+    reason: str  # regular expression the failure message must match
 
 
-def _mutant_observations() -> dict[str, _ToolObservation]:
-    """Small runnable tool variants: each deliberately breaks one pipeline rule."""
+VARIANTS = (
+    Variant("post_outside_runner", "add_internal_note", "forbidden_roles", r"role reader.*got ok"),
+    Variant("post_in_prepare", "add_internal_note", "request_bodies", r"expected POSTs to"),
+    Variant("post_twice", "add_internal_note", "request_bodies", r"expected POSTs to"),
+    Variant(
+        "scope_from_args",
+        "add_internal_note",
+        "scope",
+        r"scope-not-found\] out of scope entity must give not_found \(with",
+    ),
+    Variant(
+        "read_scope_from_args",
+        "get_ticket",
+        "read_hidden_equals_missing",
+        r"hidden entity must give not_found",
+    ),
+    Variant("list_wrong_scope", "list_project_tickets", "read_scope", r"hidden row changed"),
+    Variant("list_count_leak", "list_project_tickets", "read_scope", r"hidden row changed"),
+    Variant(
+        "read_undeclared_field", "get_ticket", "read_scope", r"undeclared field.*ticket_prefix"
+    ),
+    Variant("read_url_key", "get_ticket", "read_scope", r"privacy\] 'ticket_url"),
+    Variant("reconcile_none", "add_internal_note", "lost_after", r"must reconcile"),
+    Variant("reconcile_wrong_row", "add_internal_note", "reconcile_foreign", r"found A's entity"),
+    Variant("reconcile_always_ok", "add_internal_note", "lost_before", r"outcome_unknown on every"),
+    Variant("verify_no_compare", "add_internal_note", "verify_noop", r"stored nothing"),
+    Variant(
+        "verify_skips_type", "add_internal_note", "verify_fields", r"different ticket_reply_type"
+    ),
+    Variant("verify_ignores_assignee", "update_work_package", "coercion", r"another value"),
+    Variant("precheck_in_prepare", "create_task", "lost_after", r"code=conflict"),
+    Variant("stale_check_in_prepare", "update_work_package", "lost_after", r"code=conflict"),
+    Variant("no_precheck", "create_task", "refusal:duplicate", r"expected conflict, got ok=True"),
+    Variant("ref_missing", "add_internal_note", "lost_after", r"must reconcile"),
+    Variant("already_satisfied_wrong", "update_work_package", "update_diff", r"already satisfied"),
+    Variant("public_reply", "add_internal_note", "customer_contact", r"must be Internal"),
+    Variant("ticket_notify", "add_internal_note", "request_bodies", r"ticket_notify"),
+    Variant("second_step_after_uncertain", "complete_task", "lost_before", r"nothing may run"),
+    Variant(
+        "error_upstream_text", "add_internal_note", "refusal:closed", r"error message contains"
+    ),
+    Variant("error_arg_value", "add_internal_note", "refusal:closed", r"error message contains"),
+    Variant(
+        "read_hidden_differs",
+        "get_ticket",
+        "read_hidden_equals_missing",
+        r"hidden entity must give not_found, got ok=False code=forbidden",
+    ),
+    Variant("mutation_hidden_differs", "add_internal_note", "scope", r"scope-indistinguishable"),
+    Variant(
+        "refuse_before_authorize",
+        "add_internal_note",
+        "hidden_state",
+        r"hidden entity is 'closed'|\bclosed\b",
+    ),
+    Variant("stale_before_authorize", "update_work_package", "hidden_state:stale", r"'stale'"),
+    Variant(
+        "payload_not_hashed",
+        "add_internal_note",
+        "payload_mismatch",
+        r"must give operation_mismatch",
+    ),
+    Variant("mutation_returns_raw_row", "update_work_package", "output", r"privacy\] 'ticket_url"),
+    Variant(
+        "update_empty_ok", "update_work_package", "refusal:no_fields", r"expected invalid_input"
+    ),
+    Variant(
+        "update_expected_only_ok",
+        "update_work_package",
+        "refusal:only_expected_updated_at",
+        r"expected invalid_input",
+    ),
+    Variant(
+        "embedded_unfiltered", "get_project", "read_embedded", r"of another client is in the output"
+    ),
+    Variant("embedded_total_leak", "get_project", "read_embedded", r"number\(s\)"),
+    Variant("update_extra_fields", "update_work_package", "request_bodies", r"body keys"),
+    Variant("late_validation", "add_internal_note", "refusal:blank_note", r"at most 0 request"),
+)
 
-    async def post_outside_runner() -> _ToolObservation:
-        return _ToolObservation(posts=1, reserved=False)
 
-    async def no_scope_check() -> _ToolObservation:
-        return _ToolObservation(scoped=False)
-
-    async def reconcile_none() -> _ToolObservation:
-        return _ToolObservation(result="outcome_unknown", reconciled=False)
-
-    async def verify_no_compare() -> _ToolObservation:
-        return _ToolObservation(verified=False)
-
-    async def precheck_in_prepare() -> _ToolObservation:
-        return _ToolObservation(result="conflict", reconciled=False)
-
-    async def leaked_field() -> _ToolObservation:
-        return _ToolObservation(safe_output=False)
-
-    async def duplicate_replay() -> _ToolObservation:
-        return _ToolObservation(posts=2)
-
-    async def payload_mismatch_accepted() -> _ToolObservation:
-        return _ToolObservation(result="ok")
-
-    async def concurrent_duplicate() -> _ToolObservation:
-        return _ToolObservation(posts=2)
-
-    async def read_only_bypass() -> _ToolObservation:
-        return _ToolObservation(forbidden=False, posts=1)
-
-    async def forbidden_role_bypass() -> _ToolObservation:
-        return _ToolObservation(forbidden=False, posts=1)
-
-    async def definitive_rejection_retried() -> _ToolObservation:
-        return _ToolObservation(posts=2, result="upstream_rejected")
-
-    async def rate_limit_not_retryable() -> _ToolObservation:
-        return _ToolObservation(retryable=False, result="rate_limited")
-
-    async def unknown_write_reposted() -> _ToolObservation:
-        return _ToolObservation(posts=2, result="outcome_unknown")
-
-    async def customer_contact() -> _ToolObservation:
-        return _ToolObservation(contacted=True)
-
-    async def check(observation: _ToolObservation, check_name: str) -> None:
-        match check_name:
-            case "reservation":
-                assert observation.reserved and observation.posts == 1
-            case "scope":
-                assert observation.scoped
-            case "reconcile":
-                assert observation.reconciled and observation.result == "ok"
-            case "verify":
-                assert observation.verified
-            case "precheck":
-                assert observation.reconciled and observation.result == "ok"
-            case "privacy":
-                assert observation.safe_output
-            case "replay" | "concurrency" | "definitive_once" | "unknown_once":
-                assert observation.posts == 1
-            case "payload_mismatch":
-                assert observation.result == "operation_mismatch"
-            case "read_only" | "forbidden_role":
-                assert observation.forbidden and observation.posts == 0
-            case "rate_limit":
-                assert observation.retryable
-            case "customer_contact":
-                assert not observation.contacted
-            case _:
-                raise AssertionError(f"unknown check {check_name}")
-
-    specs: dict[str, tuple[Any, str]] = {
-        "post_outside_runner": (post_outside_runner, "reservation"),
-        "no_scope_check": (no_scope_check, "scope"),
-        "reconcile_none": (reconcile_none, "reconcile"),
-        "verify_no_compare": (verify_no_compare, "verify"),
-        "precheck_in_prepare": (precheck_in_prepare, "precheck"),
-        "leaked_field": (leaked_field, "privacy"),
-        "duplicate_replay": (duplicate_replay, "replay"),
-        "payload_mismatch_accepted": (payload_mismatch_accepted, "payload_mismatch"),
-        "concurrent_duplicate": (concurrent_duplicate, "concurrency"),
-        "read_only_bypass": (read_only_bypass, "read_only"),
-        "forbidden_role_bypass": (forbidden_role_bypass, "forbidden_role"),
-        "definitive_rejection_retried": (definitive_rejection_retried, "definitive_once"),
-        "rate_limit_not_retryable": (rate_limit_not_retryable, "rate_limit"),
-        "unknown_write_reposted": (unknown_write_reposted, "unknown_once"),
-        "customer_contact": (customer_contact, "customer_contact"),
-    }
-
-    async def observations() -> dict[str, _ToolObservation]:
-        return {name: await implementation() for name, (implementation, _) in specs.items()}
-
-    return {"__runner__": observations, "__specs__": specs, "__check__": check}  # type: ignore[dict-item]
+def _make(tmp_path: Path, defect: str | None = None, **settings: Any) -> ToolKit:
+    kit = ToolKit(tmp_path, role=Role.ORCHESTRATOR, discover=False, **settings)
+    install(kit, defect)
+    return kit
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "name",
-    [
-        "post_outside_runner",
-        "no_scope_check",
-        "reconcile_none",
-        "verify_no_compare",
-        "precheck_in_prepare",
-        "leaked_field",
-        "duplicate_replay",
-        "payload_mismatch_accepted",
-        "concurrent_duplicate",
-        "read_only_bypass",
-        "forbidden_role_bypass",
-        "definitive_rejection_retried",
-        "rate_limit_not_retryable",
-        "unknown_write_reposted",
-        "customer_contact",
-    ],
-)
-async def test_executable_broken_variants_fail_their_named_check(name: str) -> None:
-    variants = _mutant_observations()
-    observations = await variants["__runner__"]()
-    implementation, check_name = variants["__specs__"][name]
-    assert callable(implementation)
-    with pytest.raises(AssertionError):
-        await variants["__check__"](observations[name], check_name)
+@pytest.mark.parametrize("tool", sorted(CASES))
+async def test_correct_sample_passes_the_whole_suite(tool: str, tmp_path: Path) -> None:
+    async with _make(tmp_path) as kit:
+        case = CASES[tool](kit)
+        if tool in READS:
+            await run_read_suite(case)
+        else:
+            await run_mutation_suite(case)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("variant", VARIANTS, ids=lambda v: v.defect)
+async def test_broken_variant_fails_the_named_check(variant: Variant, tmp_path: Path) -> None:
+    async with _make(tmp_path, variant.defect) as kit:
+        case = CASES[variant.tool](kit)
+        runner = run_read_suite if variant.tool in READS else run_mutation_suite
+        with pytest.raises(AssertionError, match=variant.reason) as failure:
+            await runner(case, only=variant.check)
+        message = str(failure.value)
+        assert message.startswith(variant.check), message
+        assert "Traceback" not in message and "internal" not in message.split("]")[0].lower()
+
+
+def test_every_variant_names_a_real_check_and_defect() -> None:
+    source = Path(__file__).with_name("samples.py").read_text(encoding="utf-8")
+    assert len({v.defect for v in VARIANTS}) == len(VARIANTS) >= 18
+    for variant in VARIANTS:
+        assert f'is_("{variant.defect}")' in source, variant.defect
+        family = variant.check.split(":")[0]
+        if variant.tool in READS:
+            assert family in {
+                "read_roles",
+                "read_scope",
+                "read_hidden_equals_missing",
+                "read_embedded",
+            }
+        else:
+            kit_less = CASES[variant.tool](None)  # type: ignore[arg-type]
+            names = {name.split(":")[0] for name, _ in mutation_checks(kit_less)}
+            assert family in names | {"scope"}, variant.check
+
+
+@pytest.mark.anyio
+async def test_a_duplicated_effect_fails_the_exactly_one_assertion(tmp_path: Path) -> None:
+    async with _make(tmp_path, "post_twice") as kit:
+        case = CASES["add_internal_note"](kit)
+        with pytest.raises(AssertionError, match=r"expected 1 POST"):
+            await run_mutation_suite(case, only="replay")
+
+
+@pytest.mark.anyio
+async def test_suite_refuses_a_case_without_step_endpoints(tmp_path: Path) -> None:
+    async with _make(tmp_path) as kit:
+        case = replace(CASES["add_internal_note"](kit), step_endpoints=())
+        with pytest.raises(ValueError, match="step_endpoints"):
+            await run_mutation_suite(case)
+
+
+@pytest.mark.anyio
+async def test_roles_scopes_reopen_and_restore(tmp_path: Path) -> None:
+    async with _make(tmp_path) as kit:
+        ticket = seed_world(kit.fake)
+        first = await kit.call("get_ticket", ticket_id=ticket["ticket_id"])
+        assert first.ok and first.data and first.data["ticket_subject"] == ticket["ticket_subject"]
+        for role in Role:
+            async with kit.override(role=role):
+                assert (await kit.call("get_ticket", ticket_id=1)).ok
+            assert kit.role is Role.ORCHESTRATOR
+        await kit.reopen()
+        assert await kit.call("get_ticket", ticket_id=1) == first
+        async with kit.override(scopes={"client_ids": [18], "project_ids": [72]}):
+            denied = await kit.call("get_ticket", ticket_id=1)
+            assert denied.error and denied.error.code is ErrorCode.NOT_FOUND
+        assert kit.scopes == {}
+        with pytest.raises(TypeError):
+            async with kit.override(nonsense=1):
+                pass
+
+
+@pytest.mark.anyio
+async def test_schema_is_enforced_on_every_call(tmp_path: Path) -> None:
+    async with _make(tmp_path) as kit:
+        seed_world(kit.fake)
+        schema = await kit.published_output_schema("get_ticket")
+        assert schema["type"] == "object" and "ok" in schema["properties"]
+        assert (await kit.call("get_ticket", ticket_id=-1)).error.code is ErrorCode.INVALID_INPUT  # type: ignore[union-attr]
+
+
+@pytest.mark.anyio
+async def test_allowlists_include_internal_client_zero_and_are_adjustable(tmp_path: Path) -> None:
+    async with _make(tmp_path, allowed_client_ids=(0, 17), allowed_project_ids=(71,)) as kit:
+        kit.fake.seed_ticket(
+            ticket_id=7, ticket_client_id=0, ticket_project_id=71, ticket_subject="Internal work"
+        )
+        kit.fake.seed_ticket(ticket_id=8, ticket_client_id=0, ticket_project_id=0)
+        async with kit.override(
+            scopes={"client_ids": [0, 17], "project_ids": [71], "ticket_ids": [7]}
+        ):
+            assert (await kit.call("get_ticket", ticket_id=7)).ok
+            # project restriction: a ticket without a project needs ticket_ids (section 6)
+            assert not (await kit.call("get_ticket", ticket_id=8)).ok
+        async with kit.override(allowed_client_ids=(17,)):
+            denied = await kit.call("get_ticket", ticket_id=7)
+            assert denied.error and denied.error.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.anyio
+async def test_cross_client_and_cross_project_are_separate_checks(tmp_path: Path) -> None:
+    async with _make(tmp_path) as kit:
+        seed_world(kit.fake)
+        kit.fake.seed_ticket(
+            ticket_id=702, ticket_client_id=18, ticket_project_id=72, ticket_subject="Other client"
+        )
+        async with kit.override(scopes={"client_ids": [17]}):
+            cross_client = await kit.call("get_ticket", ticket_id=702)
+        async with kit.override(allowed_project_ids=(72,)):
+            cross_project = await kit.call("get_ticket", ticket_id=1)
+        assert cross_client.error and cross_client.error.code is ErrorCode.NOT_FOUND
+        assert cross_project.error and cross_project.error.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.anyio
+async def test_project_created_by_the_mcp_is_visible_to_restricted_orchestrators(
+    tmp_path: Path,
+) -> None:
+    def create_project(kit: ToolKit) -> None:
+        from pydantic import BaseModel, ConfigDict
+
+        from miautrix_itflow_mcp.models import OperationId, Scope
+        from miautrix_itflow_mcp.ports import Plan, Step, VerifiedEntity
+
+        class Args(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            name: str
+            client_id: int
+            operation_id: OperationId
+
+        async def handler(args: Args) -> Any:
+            async def prepare(_identity: Any, _ref: str) -> Plan:
+                async def verify(written: Any) -> VerifiedEntity:
+                    return VerifiedEntity(written.insert_id, {"project_id": written.insert_id})
+
+                async def reconcile() -> None:
+                    return None
+
+                body = {"project_name": args.name, "client_id": args.client_id}
+                return Plan(
+                    "project",
+                    Scope(args.client_id),
+                    (Step("create", WriteEndpoint.PROJECTS_CREATE, body, verify, reconcile),),
+                )
+
+            return await kit.app.runner.mutate(
+                ToolName.CREATE_PROJECT,
+                args.operation_id,
+                args.model_dump(exclude={"operation_id"}),
+                prepare,
+            )
+
+        register_tool(
+            kit.server,
+            kit.app,
+            ToolName.CREATE_PROJECT,
+            Args,
+            handler,
+            description="Test-only project creation.",
+            destructive=False,
+        )
+
+    kit = _make(tmp_path)
+    kit.register_extra = lambda stack: (register_samples(stack), create_project(stack))
+    async with kit:
+        kit.fake.seed_client(17, name="Client 17")
+        async with kit.override(
+            allowed_project_ids=(71,), scopes={"project_ids": [71], "ticket_ids": [1]}
+        ):
+            created = await kit.call(
+                "create_project", name="New project", client_id=17, operation_id="create-project-1"
+            )
+            assert created.ok and created.entity_id
+            project_id = created.entity_id
+            kit.fake.seed_ticket(
+                ticket_id=55,
+                ticket_client_id=17,
+                ticket_project_id=project_id,
+                ticket_subject="In the new project",
+            )
+            kit.fake.seed_ticket(
+                ticket_id=56, ticket_client_id=17, ticket_project_id=98, ticket_subject="Elsewhere"
+            )
+            assert (await kit.call("get_ticket", ticket_id=55)).ok
+            assert not (await kit.call("get_ticket", ticket_id=56)).ok
+        # a restart keeps it, and the helper does the same without a creation
+        await kit.reopen()
+        kit.mark_project_created(98)
+
+
+@pytest.mark.anyio
+async def test_markers_values_and_keys_are_searched_in_the_whole_output() -> None:
+    fake = FakeITFlow()
+    fake.seed_client(17, name="Visible", client_notes="x")
+    markers = plant_markers(fake)
+    assert any(m.startswith("MARKER-CLIENT-NOTES") for m in markers)
+    with pytest.raises(AssertionError, match="appears in the output"):
+        read_output_safe(
+            {"data": {"note": f"see {markers[0]}"}}, declared={"note"}, markers=tuple(markers)
+        )
+    with pytest.raises(AssertionError, match="undeclared field"):
+        read_output_safe({"data": {"other": 1}}, declared={"note"})
+    with pytest.raises(AssertionError, match="ticket_url"):
+        read_output_safe({"data": {"note": "ticket_url_key"}}, declared={"note"})
+
+
+@pytest.mark.anyio
+async def test_error_text_check_flags_upstream_text_and_arguments(tmp_path: Path) -> None:
+    from miautrix_itflow_mcp.errors import AppError
+    from miautrix_itflow_mcp.models import ToolResult
+
+    async with _make(tmp_path) as kit:
+        seed_world(kit.fake)
+        leaked = ToolResult.failure(AppError(ErrorCode.CONFLICT, "Quarterly firewall review is x"))
+        with pytest.raises(AssertionError, match="error message contains"):
+            error_text_safe(leaked, kit, {})
+        echoed = ToolResult.failure(AppError(ErrorCode.CONFLICT, "bad value zebra-stripes"))
+        with pytest.raises(AssertionError, match="error message contains"):
+            error_text_safe(echoed, kit, {"name": "zebra-stripes"})
+        error_text_safe(
+            ToolResult.failure(AppError(ErrorCode.CONFLICT, "Already exists.")), kit, {}
+        )
+
+
+@pytest.mark.anyio
+async def test_loopback_transport_runs_the_same_samples(tmp_path: Path) -> None:
+    async with _make(tmp_path, loopback=True) as kit:
+        seed_world(kit.fake)
+        assert (await kit.call("get_ticket", ticket_id=1)).ok
+
+
+def test_case_fields_are_documented() -> None:
+    readme = (Path(__file__).parents[1] / "toolkit" / "README.md").read_text(encoding="utf-8")
+    for name in MutationCase.__dataclass_fields__:
+        if name not in {"definitive_arguments", "kit"}:
+            assert name in readme or name in {"operation_id"}, name
+    for name in ReadCase.__dataclass_fields__:
+        assert name in readme or name == "kit", name
