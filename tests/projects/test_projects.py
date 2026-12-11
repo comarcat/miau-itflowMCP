@@ -361,6 +361,16 @@ def _create_case(kit: ToolKit) -> MutationCase:
         ref_steps=(0,),
         mismatch_arguments={"project_name": "Changed payload"},
         declared_fields=set(Project.model_fields) - {"tickets", "stats"},
+        embedded_seed=lambda fake, _seed: fake.seed_ticket(
+            ticket_id=9007,
+            ticket_number=9008,
+            ticket_client_id=18,
+            ticket_project_id=1,
+            ticket_subject="HIDDEN-OTHER-CLIENT-TICKET-9007",
+        ),
+        embedded_scopes={"client_ids": [17], "project_ids": [1]},
+        embedded_hidden_strings=("HIDDEN-OTHER-CLIENT-TICKET-9007",),
+        embedded_hidden_numbers=(9007, 9008),
         not_applicable={
             "hidden_states": "client existence has no state-based creation refusal",
             "satisfied_arguments": "create_project intentionally creates a new entity each time",
@@ -488,6 +498,17 @@ def _update_case(kit: ToolKit) -> MutationCase:
         declared_fields=set(Project.model_fields) - {"tickets", "stats"},
         is_update=True,
         ref_steps=(0,),
+        updated_row=lambda fake, _seed: fake.rows["projects"][0],
+        embedded_seed=lambda fake, _seed: fake.seed_ticket(
+            ticket_id=9007,
+            ticket_number=9008,
+            ticket_client_id=18,
+            ticket_project_id=1,
+            ticket_subject="HIDDEN-OTHER-CLIENT-TICKET-9007",
+        ),
+        embedded_scopes={"client_ids": [17], "project_ids": [1]},
+        embedded_hidden_strings=("HIDDEN-OTHER-CLIENT-TICKET-9007",),
+        embedded_hidden_numbers=(9007, 9008),
         not_applicable={
             "coerced_arguments": "values that ITFlow would alter are rejected before POST",
         },
@@ -518,7 +539,8 @@ def _template_case(kit: ToolKit) -> MutationCase:
         posts=1,
         seed=seed,
         effect=lambda fake, _seed: sum(
-            row.get("ticket_project_id") == 1 for row in fake.rows["tickets"]
+            row.get("ticket_project_id") == 1 and row.get("ticket_client_id") == 17
+            for row in fake.rows["tickets"]
         ),
         step_endpoints=("projects/apply_template.php",),
         reconciliation_supported=False,
@@ -575,6 +597,16 @@ def _template_case(kit: ToolKit) -> MutationCase:
         client_id=17,
         mismatch_arguments={"template_id": 102},
         declared_fields=(set(Project.model_fields) - {"tickets", "stats"}) | {"tickets_raised"},
+        embedded_seed=lambda fake, _seed: fake.seed_ticket(
+            ticket_id=9007,
+            ticket_number=9008,
+            ticket_client_id=18,
+            ticket_project_id=1,
+            ticket_subject="HIDDEN-OTHER-CLIENT-TICKET-9007",
+        ),
+        embedded_scopes={"client_ids": [17], "project_ids": [1]},
+        embedded_hidden_strings=("HIDDEN-OTHER-CLIENT-TICKET-9007",),
+        embedded_hidden_numbers=(9007, 9008),
         not_applicable={
             "ref_steps": (
                 "apply_template has no reference field; uncertain outcomes require human review"
@@ -746,6 +778,38 @@ async def test_update_lost_answer_retries_same_operation_without_second_post(
         second = await kit.call("update_project", **arguments)
         assert second.ok and second.data is not None
         assert "tickets" not in second.data and "stats" not in second.data
+        assert sum(row["method"] == "POST" for row in kit.fake.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_update_without_description_reconcile_uses_target_fields(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        kit.fake.seed_project(
+            project_id=1,
+            project_client_id=17,
+            project_name="Before",
+            project_due="2026-03-01",
+        )
+        arguments = {
+            "project_id": 1,
+            "operation_id": "update-target-reconcile-001",
+            "project_name": "After",
+            "due": "2026-04-01",
+        }
+        kit.fake.inject_fault("projects/update.php", "drop", after=True)
+        first = await kit.call("update_project", **arguments)
+        assert not first.ok and first.error is not None
+        assert first.error.code is ErrorCode.OUTCOME_UNKNOWN
+        # Simulate an intervening writer changing a target field after our reply was lost.
+        kit.fake.rows["projects"][0]["project_due"] = "2026-03-15"
+        second = await kit.call("update_project", **arguments)
+        assert not second.ok and second.error is not None
+        assert second.error.code is ErrorCode.OUTCOME_UNKNOWN
         assert sum(row["method"] == "POST" for row in kit.fake.requests) == 1
 
 
