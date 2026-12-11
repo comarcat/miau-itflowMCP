@@ -139,9 +139,11 @@ class Database:
                         "(SELECT 1 FROM operation_steps WHERE "
                         "operation_steps.identity=operations.identity AND "
                         "operation_steps.operation_id=operations.operation_id AND "
-                        "operation_steps.status IN ('attempting','written','unknown','succeeded'))) ",
+                        "operation_steps.status IN ("
+                        "'attempting','written','unknown','succeeded')))",
                         (
-                            "No write attempt was recorded. Retry safely with the same operation ID.",
+                            "No write attempt was recorded. Retry safely with the same operation "
+                            "ID.",
                             _now(),
                         ),
                     )
