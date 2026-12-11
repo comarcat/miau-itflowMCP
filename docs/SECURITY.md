@@ -37,6 +37,12 @@ La key de ITFlow (con permisos del owner), los datos de clientes, la integridad 
 
 Cada llamada registra: hora UTC, identidad, herramienta, `operation_id`, hash del payload, cliente, proyecto, IDs, resultado, código de error, correlación y duración. No registra textos, evidencias, tokens ni respuestas de ITFlow.
 
+También se registra una sola vez cada rechazo por autenticación, rol, solo lectura o argumentos inválidos. La auditoría no contiene los argumentos ni el valor que causó el rechazo. Los intentos de escritura quedan auditados en la misma transacción que la reserva, antes del POST; una escritura no comienza si no se pudo guardar ese registro.
+
+## Retención
+
+Treinta días después de terminar una operación, se borran sus resultados de entidad de `operations` y `operation_steps`, pero se conservan el identificador, hash, estado, verificación y avisos. Una repetición posterior devuelve el identificador con un aviso fijo de que los detalles expiraron y nunca hace otro POST. Las operaciones `unknown` o en curso no se limpian. Los registros de auditoría se borran después de 400 días. La limpieza se ejecuta al iniciar y diariamente en lotes pequeños; SQLite usa `secure_delete` y trunca el WAL tras el borrado para retirar el texto de los archivos.
+
 ## Riesgo aceptado
 
 ITFlow ve todas las acciones del MCP como hechas por el owner (R-13). Para distinguirlas se usan la auditoría del MCP y la marca `MCP-REF`.

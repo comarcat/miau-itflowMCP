@@ -124,7 +124,7 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 | Mismo hash, `unknown` | Ejecuta `reconcile`. Si la encuentra, `succeeded`; si no, `outcome_unknown` y revisión humana |
 | Hash distinto | `operation_mismatch` |
 
-- Orden exacto: identidad, permiso de herramienta, **buscar la operación**, `prepare`, permiso de alcance, `precheck`, reservar, POST. Una operación `succeeded` se devuelve sin llamar a `prepare`, autorizando el alcance guardado con ella.
+- Orden exacto: identidad, rol y modo de solo lectura, validación de argumentos, **buscar la operación**, `prepare`, permiso de alcance, `precheck`, reservar, POST. Cada rechazo se audita una vez sin argumentos. Una operación `succeeded` se devuelve sin llamar a `prepare`, autorizando el alcance guardado con ella.
 - Pasar de `failed` o `unknown` a `pending` es atómico: de dos reintentos simultáneos, solo uno continúa.
 - **Un paso `unknown` nunca se vuelve a enviar.** Si `reconcile` no lo encuentra o falla, la operación sigue `unknown`.
 - Cada paso pasa por `attempting` antes del POST y `written` justo después, antes de releer. Un fallo inesperado en `attempting` es `unknown`.
@@ -148,6 +148,8 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 | Cualquier otra cosa: timeout o corte tras conectar, 3xx, 5xx, otros 4xx, JSON inválido, 2xx sin un `success` reconocible | **Incierto** |
 
 En lecturas se usan los mismos códigos; los fallos de conexión, 3xx, 5xx y respuestas ilegibles son `upstream_unavailable`. `unauthenticated` y `forbidden` se refieren siempre a quien llama al MCP, nunca a ITFlow. Cada llamada tiene además un plazo total, no solo por fase.
+
+El cliente limita a cuatro las peticiones simultáneas a ITFlow en todo el proceso; esperar un turno consume el plazo total. Cada identidad admite ocho llamadas simultáneas y 120 en una ventana móvil de un minuto; excederlo produce `rate_limited` sin petición upstream. Una lectura de documentos limita a 8 MiB el total de respuestas paginadas.
 
 `MCP-REF` se añade a la descripción del proyecto y del documento, a los detalles del ticket y a las notas. Las tareas no tienen un campo para ella: se concilian por nombre exacto en el ticket y, si hay más de una coincidencia, pasan a revisión humana.
 
