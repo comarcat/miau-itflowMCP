@@ -149,6 +149,7 @@ Cubre A08 y A18.
 - [x] Revisión de seguridad y de dependencias (sin vulnerabilidades conocidas el 2026-12-11; 3.1b cerrado en `ff6914e` tras cinco rondas y cuatro revisiones independientes)
 - [ ] Suite completa en verde y build único
 - [x] Licencia AGPL-3.0-or-later (D-22), avisos de terceros verificados desde los metadatos instalados y sección de licencia en el README
+- [x] `PROJECT.md`, `LICENSE` y `THIRD-PARTY-NOTICES.md`
 - [ ] Entregables de la sección 10 que faltan: wheel, ZIP fuente, checksums, release notes
 
 ### 3.2 Instalación de pruebas
