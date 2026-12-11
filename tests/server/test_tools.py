@@ -9,8 +9,27 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ConfigDict, Field
 
 from miautrix_itflow_mcp.errors import AppError, ErrorCode
-from miautrix_itflow_mcp.models import ToolName, ToolResult
+from miautrix_itflow_mcp.models import Identity, Role, ToolName, ToolResult
 from miautrix_itflow_mcp.tools import register_tool
+
+
+class _TestApp:
+    def __init__(self, denied=()):
+        self.identities = self
+        self.policy = self
+        self.runner = self
+        self.denied = set(denied)
+        self.audit_rows = []
+
+    def current(self):
+        return Identity("test-agent", Role.ORCHESTRATOR, frozenset({0}))
+
+    def authorize_tool(self, _identity, tool):
+        if tool in self.denied:
+            raise AppError(ErrorCode.FORBIDDEN, "This operation is not permitted.")
+
+    async def audit_refusal(self, identity, tool, error, started):
+        self.audit_rows.append((identity.name if identity else None, tool, error.code))
 
 
 class _Input(BaseModel):
@@ -27,13 +46,14 @@ class _MutationInput(_Input):
 @pytest.mark.anyio
 async def test_tool_schema_and_validation_use_argument_model() -> None:
     server = MCPServer(name="test", version="1")
+    app = _TestApp()
 
     async def handler(args: BaseModel) -> ToolResult:
         return ToolResult(ok=True, entity_type="test", data=args.model_dump())
 
     register_tool(
         server,
-        object(),  # type: ignore[arg-type]
+        app,
         ToolName.GET_TICKET,
         _Input,
         handler,
@@ -42,7 +62,7 @@ async def test_tool_schema_and_validation_use_argument_model() -> None:
     )
     register_tool(
         server,
-        object(),  # type: ignore[arg-type]
+        app,
         ToolName.UPDATE_PROJECT,
         _MutationInput,
         handler,
@@ -52,7 +72,7 @@ async def test_tool_schema_and_validation_use_argument_model() -> None:
     with pytest.raises(ValueError, match="already registered"):
         register_tool(
             server,
-            object(),  # type: ignore[arg-type]
+            app,
             ToolName.GET_TICKET,
             _Input,
             handler,
@@ -62,7 +82,7 @@ async def test_tool_schema_and_validation_use_argument_model() -> None:
     with pytest.raises(ValueError, match="unknown tool name"):
         register_tool(
             server,
-            object(),  # type: ignore[arg-type]
+            app,
             cast(ToolName, "unknown_tool"),
             _Input,
             handler,
@@ -130,13 +150,14 @@ def test_mutations_require_operation_id_and_truthful_destructive_hint() -> None:
 @pytest.mark.anyio
 async def test_errors_are_safe_and_unexpected_failures_are_logged(caplog) -> None:
     server = MCPServer(name="test", version="1")
+    app = _TestApp()
 
     async def app_error(_args: _Input) -> ToolResult:
         raise AppError(ErrorCode.CONFLICT, "Safe conflict")
 
     register_tool(
         server,
-        object(),
+        app,
         ToolName.GET_TICKET,
         _Input,
         app_error,
@@ -154,7 +175,7 @@ async def test_errors_are_safe_and_unexpected_failures_are_logged(caplog) -> Non
 
     register_tool(
         server,
-        object(),
+        app,
         ToolName.GET_TICKET,
         _Input,
         unexpected,
@@ -168,3 +189,41 @@ async def test_errors_are_safe_and_unexpected_failures_are_logged(caplog) -> Non
     assert "get_ticket" in caplog.text and "RuntimeError" in caplog.text
     assert "secret in repr" not in caplog.text
     assert "secret in repr" not in str(result.structured_content)
+
+
+@pytest.mark.anyio
+async def test_refusal_order_audits_bad_arguments_and_denies_writes_first() -> None:
+    app = _TestApp(denied={ToolName.UPDATE_PROJECT})
+    server = MCPServer(name="audit-order", version="1")
+
+    async def handler(args: BaseModel) -> ToolResult:
+        return ToolResult(ok=True, data=args.model_dump())
+
+    register_tool(
+        server,
+        app,
+        ToolName.GET_TICKET,
+        _Input,
+        handler,
+        description="Read tool",
+        destructive=False,
+    )
+    register_tool(
+        server,
+        app,
+        ToolName.UPDATE_PROJECT,
+        _MutationInput,
+        handler,
+        description="Write tool",
+        destructive=True,
+    )
+    async with Client(server) as client:
+        invalid_read = await client.call_tool("get_ticket", {"secret": "must-not-audit"})
+        denied_write = await client.call_tool("update_project", {"secret": "also-secret"})
+    assert invalid_read.structured_content["error"]["code"] == "invalid_input"
+    assert denied_write.structured_content["error"]["code"] == "forbidden"
+    assert app.audit_rows == [
+        ("test-agent", ToolName.GET_TICKET, ErrorCode.INVALID_INPUT),
+        ("test-agent", ToolName.UPDATE_PROJECT, ErrorCode.FORBIDDEN),
+    ]
+    assert "secret" not in repr(app.audit_rows)

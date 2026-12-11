@@ -38,10 +38,16 @@ async def test_stdio_subprocess_lists_and_calls_health_tool(tmp_path: Path) -> N
         class Runner:
             async def read(self, tool, call):
                 return ToolResult(ok=True, entity_type="health", data={{"transport": "stdio"}})
+            async def audit_refusal(self, *args): pass
+        class Identities:
+            def current(self): return Identity('reader', Role.READER, frozenset({{0}}))
+        class Policy:
+            def authorize_tool(self, identity, tool): pass
         class Context:
             def __init__(self, settings): self.settings = settings
             async def __aenter__(self):
-                return SimpleNamespace(settings=self.settings, api=Api(), runner=Runner())
+                return SimpleNamespace(settings=self.settings, api=Api(), runner=Runner(),
+                                       identities=Identities(), policy=Policy())
             async def __aexit__(self, *args): Path({str(marker)!r}).write_text('closed')
         entry._build_context = lambda settings: Context(settings)
         raise SystemExit(entry.main())

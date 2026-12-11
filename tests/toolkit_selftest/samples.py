@@ -750,7 +750,14 @@ def register_samples(kit: ToolKit, defect: str | None = None) -> None:
 
 def install(kit: ToolKit, defect: str | None = None) -> None:
     """Register the samples (with ``defect``) every time the kit builds its server."""
-    kit.register_extra = lambda stack: register_samples(stack, defect)
+
+    def register(stack: ToolKit) -> None:
+        if defect == "post_outside_runner":
+            # This mutant bypasses both the runner and the shared auth wrapper.
+            stack.app.policy.authorize_tool = lambda _identity, _tool: None
+        register_samples(stack, defect)
+
+    kit.register_extra = register
 
 
 # ------------------------------------------------------------------ fixtures and cases

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.tools.base import Tool
@@ -49,7 +50,6 @@ def register_tool[ArgsT: BaseModel](
     mutations advertise idempotence. Destructive is true for mutation tools that update
     or resolve existing records; creation and append-only tools remain false.
     """
-    del app  # Handlers close over the application context in their owning module.
     if not isinstance(name, ToolName):
         raise ValueError("unknown tool name")
     if mcp._tool_manager.get_tool(name.value) is not None:
@@ -63,10 +63,20 @@ def register_tool[ArgsT: BaseModel](
         raise TypeError("read-only tools cannot be marked destructive")
 
     async def invoke(**arguments: Any) -> ToolResult:
+        identity = None
+        started = time.monotonic()
+        try:
+            identity = app.identities.current()
+            app.policy.authorize_tool(identity, name)
+        except AppError as exc:
+            await cast(Any, app.runner).audit_refusal(identity, name, exc, started)
+            return ToolResult.failure(exc)
         try:
             parsed = args_model.model_validate(arguments)
         except (ValidationError, TypeError, ValueError):
-            return ToolResult.failure(AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments."))
+            error = AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments.")
+            await cast(Any, app.runner).audit_refusal(identity, name, error, started)
+            return ToolResult.failure(error)
         try:
             return await handler(parsed)
         except AppError as exc:

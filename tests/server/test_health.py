@@ -35,10 +35,32 @@ class _Runner:
         outcome = await call(identity)
         return ToolResult(ok=True, entity_type=outcome.entity_type, data=outcome.data)
 
+    async def audit_refusal(self, *_args):
+        return None
+
+
+class _Identities:
+    def current(self):
+        return Identity("health-client", Role.READER, frozenset({0}))
+
+
+class _Policy:
+    def authorize_tool(self, _identity, _tool):
+        return None
+
 
 def _app(api: _Api, *, read_only: bool = True) -> AppContext:
     settings = SimpleNamespace(transport="stdio", read_only=read_only)
-    return cast(AppContext, SimpleNamespace(settings=settings, api=api, runner=_Runner()))
+    return cast(
+        AppContext,
+        SimpleNamespace(
+            settings=settings,
+            api=api,
+            runner=_Runner(),
+            identities=_Identities(),
+            policy=_Policy(),
+        ),
+    )
 
 
 @pytest.mark.anyio
