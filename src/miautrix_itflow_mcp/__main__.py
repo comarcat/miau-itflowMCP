@@ -22,6 +22,7 @@ from .ports import AppContext
 logger = logging.getLogger("miautrix_itflow_mcp")
 ContextFactory = Callable[[Settings], AbstractAsyncContextManager[AppContext]]
 TransportRunner = Callable[[AppContext, Settings], Awaitable[None]]
+HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 10
 
 
 class _SignalState:
@@ -65,7 +66,37 @@ async def _run_stdio(mcp: Any) -> None:
                 raise
 
 
-def _create_http_server(mcp: Any, settings: Settings) -> Any:
+def _load_tls_context(settings: Settings) -> ssl.SSLContext | None:
+    """Load the configured certificate before the application context is opened."""
+    if (settings.tls_cert_file is None) != (settings.tls_key_file is None):
+        raise AppError(
+            ErrorCode.INVALID_INPUT,
+            "MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE must be configured together.",
+        )
+    if settings.tls_cert_file is None or settings.tls_key_file is None:
+        return None
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(
+            certfile=str(settings.tls_cert_file),
+            keyfile=str(settings.tls_key_file),
+        )
+    except (OSError, ssl.SSLError) as exc:
+        raise AppError(
+            ErrorCode.INVALID_INPUT,
+            "The configured MCP TLS certificate or key could not be loaded.",
+        ) from exc
+    return context
+
+
+def _create_http_server(
+    mcp: Any,
+    settings: Settings,
+    *,
+    tls_context: ssl.SSLContext | None,
+    graceful_timeout_seconds: int = HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+) -> Any:
     """Create Uvicorn with exact bind, bounded HTTP sessions, and optional TLS 1.2+."""
     import uvicorn
 
@@ -76,26 +107,6 @@ def _create_http_server(mcp: Any, settings: Settings) -> Any:
         def capture_signals(self) -> Iterator[None]:
             # We install our own handlers so Uvicorn cannot re-raise captured signals.
             yield
-
-    if (settings.tls_cert_file is None) != (settings.tls_key_file is None):
-        raise AppError(
-            ErrorCode.INVALID_INPUT,
-            "MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE must be configured together.",
-        )
-    tls_context: ssl.SSLContext | None = None
-    if settings.tls_cert_file is not None and settings.tls_key_file is not None:
-        try:
-            tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
-            tls_context.load_cert_chain(
-                certfile=str(settings.tls_cert_file),
-                keyfile=str(settings.tls_key_file),
-            )
-        except (OSError, ssl.SSLError) as exc:
-            raise AppError(
-                ErrorCode.INVALID_INPUT,
-                "The configured MCP TLS certificate or key could not be loaded.",
-            ) from exc
 
     def ssl_context_factory(_config: Any, _factory: Callable[[], ssl.SSLContext]) -> ssl.SSLContext:
         if tls_context is None:
@@ -108,6 +119,8 @@ def _create_http_server(mcp: Any, settings: Settings) -> Any:
         port=settings.port,
         log_level="info",
         access_log=False,
+        proxy_headers=False,
+        timeout_graceful_shutdown=graceful_timeout_seconds,
         ssl_certfile=str(settings.tls_cert_file) if settings.tls_cert_file is not None else None,
         ssl_keyfile=str(settings.tls_key_file) if settings.tls_key_file is not None else None,
         ssl_context_factory=ssl_context_factory if tls_context is not None else None,
@@ -118,6 +131,10 @@ def _create_http_server(mcp: Any, settings: Settings) -> Any:
 def _stop_server_on_signal(server: Any, sig: int, _frame: FrameType | None) -> None:
     if server.should_exit:
         server.force_exit = True
+        for connection in tuple(server.server_state.connections):
+            transport = getattr(connection, "transport", None)
+            if transport is not None:
+                transport.abort()
     else:
         server.should_exit = True
 
@@ -152,6 +169,7 @@ def _run(
     factory = context_factory or _build_context
 
     async def serve() -> None:
+        tls_context = _load_tls_context(settings)
         async with factory(settings) as app:
             if transport_runner is not None:
                 await transport_runner(app, settings)
@@ -162,7 +180,7 @@ def _run(
             if settings.transport == "stdio":
                 await _run_stdio(mcp)
             else:
-                server = _create_http_server(mcp, settings)
+                server = _create_http_server(mcp, settings, tls_context=tls_context)
                 with _shutdown_signal_handlers(
                     lambda sig, frame: _stop_server_on_signal(server, sig, frame)
                 ):

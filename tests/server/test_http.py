@@ -17,7 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, ConfigDict
 
-from miautrix_itflow_mcp.__main__ import _create_http_server
+from miautrix_itflow_mcp.__main__ import _create_http_server, _load_tls_context
 from miautrix_itflow_mcp.config import TokenCredential
 from miautrix_itflow_mcp.errors import AppError
 from miautrix_itflow_mcp.models import Identity, Role, ToolName, ToolResult
@@ -49,6 +49,7 @@ def _settings() -> Any:
         bind="127.0.0.1",
         allowed_hosts=("127.0.0.1:*", "localhost:*"),
         allowed_origins=("http://trusted.test",),
+        allowed_sources=(),
         credentials=(
             TokenCredential("alpha", hashlib.sha256(b"alpha-token").hexdigest()),
             TokenCredential("beta", hashlib.sha256(b"beta-token").hexdigest()),
@@ -118,6 +119,11 @@ async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> Non
                 f"{url}/mcp", json={}, headers={"Authorization": "Bearer invalid-token"}
             )
             assert invalid_token.status_code == 401
+            get_response = await raw.get(
+                f"{url}/mcp", headers={"Authorization": "Bearer alpha-token"}
+            )
+            assert get_response.status_code == 405
+            assert get_response.headers["allow"] == "POST"
             health = await raw.get(f"{url}/healthz")
             assert health.status_code == 200 and health.json() == {"status": "ok"}
             oauth_metadata = await raw.get(f"{url}/.well-known/oauth-authorization-server")
@@ -179,7 +185,12 @@ async def test_tls_server_requires_trust_and_rejects_plain_http(tmp_path) -> Non
     settings.port = 0
     app_context = _app_context()
     mcp = create_server(app_context)
-    server = _create_http_server(mcp, settings)
+    tls_context = _load_tls_context(settings)
+    assert tls_context is not None
+    import ssl
+
+    assert tls_context.minimum_version is ssl.TLSVersion.TLSv1_2
+    server = _create_http_server(mcp, settings, tls_context=tls_context)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     sock.listen(128)
@@ -217,7 +228,7 @@ def test_invalid_tls_certificate_fails_closed_with_safe_message(tmp_path, monkey
         server_module, "create_http_app", lambda _mcp, _settings: lambda *_args: None
     )
     with pytest.raises(AppError, match="certificate or key could not be loaded"):
-        _create_http_server(object(), settings)
+        _load_tls_context(settings)
 
 
 @pytest.mark.anyio
@@ -265,7 +276,27 @@ def test_http_server_uses_exact_configured_bind_and_port(monkeypatch) -> None:
     monkeypatch.setattr(
         server_module, "create_http_app", lambda _mcp, _settings: lambda *_args: None
     )
-    server = _create_http_server(object(), settings)
+    server = _create_http_server(object(), settings, tls_context=None)
     assert server.config.host == "127.0.0.1"
     assert server.config.port == 9321
     assert server.config.access_log is False
+    assert server.config.proxy_headers is False
+    from miautrix_itflow_mcp.__main__ import HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+
+    assert server.config.timeout_graceful_shutdown == HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+
+
+def test_http_app_is_stateless(monkeypatch) -> None:
+    from starlette.applications import Starlette
+
+    import miautrix_itflow_mcp.server as server_module
+
+    captured = {}
+
+    class FakeMCP:
+        def streamable_http_app(self, **kwargs):
+            captured.update(kwargs)
+            return Starlette()
+
+    server_module.create_http_app(FakeMCP(), _settings())  # type: ignore[arg-type]
+    assert captured["stateless_http"] is True

@@ -50,6 +50,10 @@ def register_tool[ArgsT: BaseModel](
     or resolve existing records; creation and append-only tools remain false.
     """
     del app  # Handlers close over the application context in their owning module.
+    if not isinstance(name, ToolName):
+        raise ValueError("unknown tool name")
+    if mcp._tool_manager.get_tool(name.value) is not None:
+        raise ValueError(f"tool {name.value!r} is already registered")
     if args_model.model_config.get("extra") != "forbid":
         raise TypeError("tool argument models must forbid extra fields")
     mutation = name in MUTATIONS

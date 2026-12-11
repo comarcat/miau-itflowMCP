@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _uv_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["UV_LINK_MODE"] = "copy"
+    return env
 
 
 def test_built_wheel_console_script_runs_in_clean_environment(tmp_path: Path) -> None:
@@ -19,6 +26,7 @@ def test_built_wheel_console_script_runs_in_clean_environment(tmp_path: Path) ->
         capture_output=True,
         text=True,
         check=False,
+        env=_uv_env(),
     )
     assert build.returncode == 0, build.stderr
     wheels = list(output_dir.glob("*.whl"))
@@ -31,6 +39,7 @@ def test_built_wheel_console_script_runs_in_clean_environment(tmp_path: Path) ->
         capture_output=True,
         text=True,
         check=False,
+        env=_uv_env(),
     )
     assert create_env.returncode == 0, create_env.stderr
     python = clean_env / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
@@ -40,6 +49,7 @@ def test_built_wheel_console_script_runs_in_clean_environment(tmp_path: Path) ->
         capture_output=True,
         text=True,
         check=False,
+        env=_uv_env(),
     )
     assert install.returncode == 0, install.stderr
     executable = clean_env / (
