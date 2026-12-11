@@ -3,6 +3,8 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from deploy.database_helper import _parser as database_helper_parser  # noqa: E402
 from deploy.mcp_deploy import (  # noqa: E402
     DeployError,
     Paths,
@@ -23,6 +26,9 @@ from deploy.mcp_deploy import (  # noqa: E402
     service_check,
     verify_bundle,
 )
+
+sys.path.insert(0, str(ROOT / "src"))
+from miautrix_itflow_mcp.__main__ import _parser as server_parser  # noqa: E402
 
 
 def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
@@ -177,6 +183,42 @@ def test_cli_subcommands_and_arguments_parse() -> None:
         cli.parse_args(["configure"])
     with pytest.raises(SystemExit):
         cli.parse_args(["upgrade", "--bundle", "x", "--mistyped"])
+
+
+def test_runbook_deployment_commands_parse_with_real_parsers() -> None:
+    runbook = (ROOT / "docs/RUNBOOK.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", runbook, flags=re.DOTALL)
+    assert blocks
+    deployment_commands = 0
+    server_commands = 0
+    helper_commands = 0
+    for block in blocks:
+        for line in block.splitlines():
+            deploy_match = re.search(r"python3\s+-I\s+([^\s'\"]*mcp_deploy\.py)([^\n;&|]*)", line)
+            if deploy_match:
+                arguments = shlex.split(deploy_match.group(2).strip().rstrip("'\""))
+                parser().parse_args(arguments)
+                deployment_commands += 1
+
+            server_match = re.search(
+                r"([^\s'\"]*/miautrix-itflow-mcp)\s+(new-token|check|run)(?:\s|$)",
+                line,
+            )
+            if server_match:
+                server_parser().parse_args([server_match.group(2)])
+                server_commands += 1
+
+            helper_match = re.search(
+                r"database_helper\.py\s+(backup|restore|integrity|list)([^\n;&|]*)", line
+            )
+            if helper_match:
+                arguments = [helper_match.group(1), *shlex.split(helper_match.group(2).strip())]
+                database_helper_parser().parse_args(arguments)
+                helper_commands += 1
+
+    assert deployment_commands >= 10
+    assert server_commands >= 1
+    assert helper_commands == 3
 
 
 def test_service_check_uses_the_unit_environment(tmp_path: Path) -> None:
