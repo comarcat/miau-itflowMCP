@@ -39,6 +39,9 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-025 | 2026-12-11 | 1.4b | Alta | Tras una actualización fallida o una vuelta atrás, el servicio podía seguir con la versión equivocada | En corrección, con diseño nuevo (D-19) |
 | ERR-026 | 2026-12-11 | 1.3 | Media | Un error al leer una respuesta corrupta conservaba la clave de ITFlow en la cadena de la excepción | Resuelto (`1a4f39b`) |
 | ERR-027 | 2026-12-11 | 1.3 | Baja | Al agotarse el límite de tiempo, la comprobación de estado daba por caídos puntos que no había llegado a consultar | Resuelto (`1a4f39b`) |
+| ERR-028 | 2026-12-11 | 3.1b | Media | Un fallo de la base de datos antes de anotar el intento se informaba como «no sé si se escribió», cuando no se había enviado nada | En corrección (ronda 5) |
+| ERR-029 | 2026-12-11 | 3.1b | Media | Con la lista de avisos llena, el aviso de «no se pudo auditar» desaparecía de la respuesta | En corrección (ronda 5) |
+| ERR-030 | 2026-12-11 | 3.1b | Baja | Una auditoría pendiente de confirmar se describía como auditoría fallida | En corrección (ronda 5) |
 
 Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 
