@@ -83,8 +83,41 @@ UV_LINK_MODE=copy "$UV" run --no-project --with pip==24.3.1 python -m pip downlo
   "${platform_args[@]}" -r "$TMP/target-requirements.txt"
 [[ -n "$(find "$TMP/wheelhouse" -maxdepth 1 -name '*.whl' -print -quit)" ]] || { echo 'No target wheels downloaded.' >&2; exit 1; }
 mv "$TMP/wheelhouse" "$OUT/deploy/wheelhouse"
-cp "$ROOT/deploy/mcp_deploy.py" "$ROOT/deploy/database_helper.py" "$OUT/deploy/"
+cp "$ROOT/deploy/mcp_deploy.py" "$ROOT/deploy/database_helper.py" \
+  "$ROOT/deploy/check-isolation.py" "$OUT/deploy/"
 cp "$ROOT/.env.example" "$OUT/deploy/server.env.example"
+cat > "$OUT/deploy/unit.service" <<'UNIT'
+[Unit]
+Description=Miautrix ITFlow MCP
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=miautrix-itflow-mcp
+Group=miautrix-itflow-mcp
+EnvironmentFile=-/etc/miautrix-itflow-mcp/server.env
+EnvironmentFile=-/etc/miautrix-itflow-mcp/network.env
+ExecStartPre=/opt/miautrix-itflow-mcp/current/check-isolation.py
+ExecStart=/opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+InaccessiblePaths=-/run/mysqld
+UNIT
 printf 'python=3.13\narchitecture=%s\n' "$ARCH" > "$OUT/deploy/TARGET"
-(cd "$OUT/deploy" && { sha256sum ./*.whl requirements.txt TARGET mcp_deploy.py database_helper.py server.env.example; sha256sum wheelhouse/*.whl; } > SHA256SUMS)
+(cd "$OUT/deploy" && { sha256sum ./*.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example; sha256sum wheelhouse/*.whl; } > SHA256SUMS)
 echo "Release bundle assembled at $OUT; verify SHA256SUMS and transfer the entire directory."
