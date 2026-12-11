@@ -286,7 +286,29 @@ Inicie `codex` desde esa ventana y revise el MCP. La documentación oficial de C
 
 ### Hermes
 
-Use el mismo endpoint HTTPS, la CA privada confiada por el cliente y un token propio. Configure Hermes mediante su configuración de servidores MCP HTTP y variable de entorno de token según su documentación instalada; pruebe `/healthz` con `curl.exe --cacert` antes de conectarlo. No comparta tokens entre clientes. Si la documentación de la versión instalada no permite CA privada y bearer token sin desactivar TLS, no conecte Hermes por LAN.
+Hermes Agent usa `~/.hermes/config.yaml`; el ejemplo documentado admite `headers`, sustitución `${VARIABLE}` desde `~/.hermes/.env` y `ssl_verify` con la ruta a un bundle CA. No comparta tokens entre clientes. Copie la CA pública a su carpeta Hermes y cree el archivo de token con el editor para no dejarlo en el historial de PowerShell:
+
+```powershell
+$hermesDir = Join-Path $env:USERPROFILE ".hermes"
+New-Item -ItemType Directory -Force $hermesDir | Out-Null
+scp admin@LXC_HOST:/usr/local/share/miautrix-itflow-mcp/mcp-ca.crt (Join-Path $hermesDir "mcp-ca.crt")
+notepad (Join-Path $hermesDir ".env")
+notepad (Join-Path $hermesDir "config.yaml")
+icacls (Join-Path $hermesDir ".env") /inheritance:r /grant:r "${env:USERNAME}:(F)"
+```
+
+En `.env`, guarde `MCP_MIAUTRIX_ITFLOW_API_KEY=<token>` usando el token propio de Hermes. En `config.yaml`, agregue esta entrada sin borrar otros servidores:
+
+```yaml
+mcp_servers:
+  miautrix_itflow:
+    url: "https://<LXC-IP>:8765/mcp"
+    headers:
+      Authorization: "Bearer ${MCP_MIAUTRIX_ITFLOW_API_KEY}"
+    ssl_verify: "C:/Users/<USUARIO>/.hermes/mcp-ca.crt"
+```
+
+Reemplace `<LXC-IP>` y `<USUARIO>` por valores reales; no quite `ssl_verify` ni desactive la verificación. La documentación de Hermes describe esa forma de CA bundle; confirme con `hermes mcp test miautrix_itflow` que la versión instalada en Windows acepta la ruta y presenta el certificado válido. Si la prueba falla, no conecte Hermes por LAN; use la alternativa SSH solo en modo loopback. Referencia: [Hermes Agent MCP](https://hermesagent.com/docs/user-guide/features/mcp) y [referencia de configuración](https://hermesagent.com/docs/reference/mcp-config-reference).
 
 ### Alternativa SSH solo en modo loopback
 
