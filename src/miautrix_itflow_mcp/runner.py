@@ -46,6 +46,7 @@ WARNING_UNRECORDED = (
 )
 WARNING_EXPIRED = "Stored result details have expired; entity data is no longer stored."
 _ATTEMPTED_REPLAY_TIMEOUT_SECONDS = 20.0
+_IDENTITY_RATE_WINDOW_SECONDS = 60.0
 """Fixed warning when the runner could not store the result of a confirmed write."""
 
 
@@ -72,7 +73,7 @@ class OperationRunner:
         self.database = database
         self.shutdown_timeout = shutdown_timeout
         self._owned: set[asyncio.Task[ToolResult]] = set()
-        self._audits: set[asyncio.Task[None]] = set()
+        self._audits: set[asyncio.Task[bool]] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._closing = False
         self._identity_calls: dict[str, int] = {}
@@ -176,13 +177,30 @@ class OperationRunner:
             self._admit_identity(identity)
             admitted = True
             payload_hash = _payload_hash(tool, payload)
+            replay_deadline = asyncio.get_running_loop().time() + _ATTEMPTED_REPLAY_TIMEOUT_SECONDS
             if self._closing:
                 raise AppError(
                     ErrorCode.OPERATION_IN_PROGRESS,
                     "The operation runner is shutting down; retry this operation later.",
                     retryable=True,
                 )
-            prior = await self.database.lookup(identity.name, operation_id)
+            try:
+                async with asyncio.timeout_at(replay_deadline):
+                    prior = await self.database.lookup(identity.name, operation_id)
+            except TimeoutError:
+                unknown = _unknown_error()
+                await self._audit_before_deadline(
+                    replay_deadline,
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "unknown",
+                    unknown,
+                    started,
+                    None,
+                )
+                return ToolResult.failure(unknown, operation_id)
             if prior is not None:
                 scope = _scope_from_record(prior)
                 if prior["payload_hash"] != payload_hash:
@@ -215,19 +233,39 @@ class OperationRunner:
                     stored_warnings = load_warnings(prior.get("warnings_json"))
                     raise _stored_error(prior)
 
-            attempted_before_prepare = prior is not None and (
-                prior["status"] == "unknown"
-                or await self.database.has_attempted_step(identity.name, operation_id)
-            )
-            ref = operation_ref(identity, operation_id, await self.database.reference_secret())
+            attempted_before_prepare = False
+            if prior is not None:
+                try:
+                    async with asyncio.timeout_at(replay_deadline):
+                        attempted_before_prepare = await self.database.has_attempted_step(
+                            identity.name, operation_id
+                        )
+                except Exception:
+                    unknown = _unknown_error()
+                    await self._audit_before_deadline(
+                        replay_deadline,
+                        identity,
+                        tool,
+                        operation_id,
+                        payload_hash,
+                        "unknown",
+                        unknown,
+                        started,
+                        scope,
+                    )
+                    return ToolResult.failure(unknown, operation_id, stored_warnings)
             if attempted_before_prepare:
                 plan: Plan | None = None
-                deadline = asyncio.get_running_loop().time() + _ATTEMPTED_REPLAY_TIMEOUT_SECONDS
+                scope_authorized = False
                 try:
-                    async with asyncio.timeout_at(deadline):
+                    async with asyncio.timeout_at(replay_deadline):
+                        ref = operation_ref(
+                            identity, operation_id, await self.database.reference_secret()
+                        )
                         plan = await prepare(identity, ref)
                         scope = plan.scope
                         self.policy.authorize_scope(identity, tool, plan.scope)
+                        scope_authorized = True
                         step_attempted = False
                         for step in plan.steps:
                             step_attempted = step_attempted or (
@@ -244,14 +282,14 @@ class OperationRunner:
                             await plan.precheck()
                 except Exception:
                     unknown = _unknown_error()
-                    if plan is not None:
+                    if plan is not None and scope_authorized:
                         with contextlib.suppress(Exception):
-                            async with asyncio.timeout_at(deadline):
+                            async with asyncio.timeout_at(replay_deadline):
                                 unknown = await _unknown_for_last_step(
                                     self.database, identity.name, operation_id, plan
                                 )
                     await self._audit_before_deadline(
-                        deadline,
+                        replay_deadline,
                         identity,
                         tool,
                         operation_id,
@@ -263,6 +301,7 @@ class OperationRunner:
                     )
                     return ToolResult.failure(unknown, operation_id, stored_warnings)
             else:
+                ref = operation_ref(identity, operation_id, await self.database.reference_secret())
                 plan = await prepare(identity, ref)
                 scope = plan.scope
                 self.policy.authorize_scope(identity, tool, plan.scope)
@@ -273,7 +312,13 @@ class OperationRunner:
 
             task = asyncio.create_task(
                 self._reserve_and_complete(
-                    identity, tool, operation_id, payload_hash, plan, started
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    plan,
+                    started,
+                    replay_deadline if attempted_before_prepare else None,
                 ),
                 context=contextvars.Context(),
             )
@@ -282,6 +327,24 @@ class OperationRunner:
             task.add_done_callback(self._observe_owned)
             task.add_done_callback(lambda _task: self._release_identity(identity))
             admitted = False
+            if attempted_before_prepare:
+                try:
+                    async with asyncio.timeout_at(replay_deadline):
+                        return await asyncio.shield(task)
+                except TimeoutError:
+                    unknown = _unknown_error()
+                    await self._audit_before_deadline(
+                        replay_deadline,
+                        identity,
+                        tool,
+                        operation_id,
+                        payload_hash,
+                        "unknown",
+                        unknown,
+                        started,
+                        scope,
+                    )
+                    return ToolResult.failure(unknown, operation_id, stored_warnings)
             return await asyncio.shield(task)
         except AppError as exc:
             if identity is None or payload_hash is None:
@@ -344,7 +407,7 @@ class OperationRunner:
     def _admit_identity(self, identity: Identity) -> None:
         now = time.monotonic()
         starts = self._identity_starts.setdefault(identity.name, deque())
-        while starts and starts[0] <= now - 60:
+        while starts and starts[0] <= now - _IDENTITY_RATE_WINDOW_SECONDS:
             starts.popleft()
         active = self._identity_calls.get(identity.name, 0)
         if active >= 8 or len(starts) >= 120:
@@ -361,8 +424,10 @@ class OperationRunner:
 
     async def audit_refusal(
         self, identity: Identity | None, tool: ToolName, error: AppError, started: float
-    ) -> None:
-        await self._audit_later(identity, tool, None, None, _audit_outcome(error), error, started)
+    ) -> bool:
+        return await self._audit_later(
+            identity, tool, None, None, _audit_outcome(error), error, started
+        )
 
     async def _audit_before_deadline(self, deadline: float, *args: Any) -> None:
         task = asyncio.create_task(self._audit_later(*args), context=contextvars.Context())
@@ -383,11 +448,15 @@ class OperationRunner:
         payload_hash: str,
         plan: Plan,
         started: float,
+        deadline: float | None = None,
     ) -> ToolResult:
         audit = _audit_fields(
             identity, tool, operation_id, payload_hash, "pending", None, started, plan.scope
         )
         async with self._lifecycle_lock:
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                unknown = _unknown_error()
+                return ToolResult.failure(unknown, operation_id)
             if self._closing:
                 error = AppError(
                     ErrorCode.OPERATION_IN_PROGRESS,
@@ -406,6 +475,15 @@ class OperationRunner:
                 _scope_dict(plan.scope),
                 audit,
             )
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            unknown = _unknown_error()
+            if acquired == "acquired" and audit_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.database.set_status(identity.name, operation_id, "unknown")
+                await self._finish_reserved_audit(
+                    audit_id, "unknown", unknown, plan.scope, None, started, plan.entity_type
+                )
+            return ToolResult.failure(unknown, operation_id)
         if self._closing:
             error = AppError(
                 ErrorCode.OPERATION_IN_PROGRESS,
@@ -476,9 +554,14 @@ class OperationRunner:
                 operation_id,
             )
         try:
-            return await self._complete_reserved(
-                identity, tool, operation_id, payload_hash, plan, previous, audit_id, started
-            )
+            if deadline is None:
+                return await self._complete_reserved(
+                    identity, tool, operation_id, payload_hash, plan, previous, audit_id, started
+                )
+            async with asyncio.timeout_at(deadline):
+                return await self._complete_reserved(
+                    identity, tool, operation_id, payload_hash, plan, previous, audit_id, started
+                )
         except BaseException:
             # Reservation is durable. Any unexpected failure from here may follow a POST.
             return ToolResult.failure(
@@ -763,14 +846,19 @@ class OperationRunner:
         started: float,
         scope: Scope | None = None,
         entity_id: int | None = None,
-    ) -> None:
+    ) -> bool:
         fields = _audit_fields(
             identity, tool, op_id, payload_hash, outcome, error, started, scope, entity_id
         )
-        try:
-            await self.database.audit_call(**fields)
-        except Exception:
-            _LOG.error("MCP audit persistence failed.")
+        for attempt in range(3):
+            try:
+                await self.database.audit_call(**fields)
+                return True
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        _LOG.error("MCP audit persistence failed after bounded retries.")
+        return False
 
     async def _audit_owned(self, *args: Any, **kwargs: Any) -> None:
         task = asyncio.create_task(
@@ -966,6 +1054,7 @@ def _audit_fields(
         "error_code": error.code.value if error else None,
         "correlation_id": op_id or uuid.uuid4().hex,
         "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+        "audit_key": uuid.uuid4().hex,
     }
 
 

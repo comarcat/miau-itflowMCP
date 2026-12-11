@@ -6,7 +6,9 @@ import logging
 import os
 import sqlite3
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -1097,6 +1099,70 @@ async def test_retry_resumes_second_step_without_reposting_first_or_precheck(tmp
 
 
 @pytest.mark.anyio
+async def test_attempted_replay_deadline_covers_reservation_and_stops_before_post(
+    tmp_path, monkeypatch
+):
+    import miautrix_itflow_mcp.runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_ATTEMPTED_REPLAY_TIMEOUT_SECONDS", 0.05)
+    runner, db, api, payload = await _unknown_operation(tmp_path, "replay-reserve-timeout-001")
+    original_reserve = db.reserve
+
+    async def slow_reserve(*args, **kwargs):
+        await asyncio.sleep(0.1)
+        return await original_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(db, "reserve", slow_reserve)
+    posts_before = api.posts
+    started = time.monotonic()
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT,
+        "replay-reserve-timeout-001",
+        payload,
+        lambda _identity, _ref: asyncio.sleep(0, result=build_plan(api)),
+    )
+    assert time.monotonic() - started < 0.5
+    assert result.error is not None and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert result.error.retryable is False
+    await asyncio.sleep(0.15)
+    assert api.posts == posts_before
+    row = await db.lookup("fake-orchestrator", "replay-reserve-timeout-001")
+    assert row is not None and row["status"] == "unknown"
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_attempted_replay_deadline_covers_reconciliation(tmp_path, monkeypatch):
+    import miautrix_itflow_mcp.runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_ATTEMPTED_REPLAY_TIMEOUT_SECONDS", 0.05)
+    runner, db, api, payload = await _unknown_operation(tmp_path, "replay-reconcile-timeout-001")
+    posts_before = api.posts
+
+    async def prepare(_identity, _ref):
+        step = build_step(api)
+
+        async def reconcile():
+            await asyncio.sleep(10)
+            return None
+
+        return build_plan(
+            api,
+            [Step(step.name, step.endpoint, step.body, step.verify, reconcile)],
+        )
+
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "replay-reconcile-timeout-001", payload, prepare
+    )
+    assert result.error is not None and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert result.error.retryable is False
+    assert api.posts == posts_before
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "crash_at",
     [
@@ -1208,6 +1274,97 @@ async def test_audit_reservation_failure_blocks_post(tmp_path, caplog):
     assert api.posts == 0
     assert "secret marker" not in caplog.text and "private" not in caplog.text
     assert await db.lookup("fake-orchestrator", "audit-fail-001") is None
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_audit_refusal_retries_with_one_stable_row(tmp_path, monkeypatch):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    original_audit_call = db.audit_call
+    calls = 0
+
+    async def ambiguous_first_commit(**fields):
+        nonlocal calls
+        calls += 1
+        await original_audit_call(**fields)
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "audit_call", ambiguous_first_commit)
+    saved = await runner.audit_refusal(
+        Identities().current(),
+        ToolName.GET_TICKET,
+        AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments."),
+        time.monotonic(),
+    )
+    assert saved is True and calls == 2
+    row = await asyncio.to_thread(
+        lambda: db._connection.execute(
+            "SELECT count(*),count(DISTINCT audit_key) FROM audit"
+        ).fetchone()
+    )
+    assert tuple(row) == (1, 1)
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_audit_refusal_fails_after_bounded_retries_without_logging_details(
+    tmp_path, monkeypatch, caplog
+):
+    runner, db = await make_runner(tmp_path, API())
+    calls = 0
+
+    async def failing_audit(**_fields):
+        nonlocal calls
+        calls += 1
+        raise OSError("private note body")
+
+    monkeypatch.setattr(db, "audit_call", failing_audit)
+    with caplog.at_level(logging.ERROR):
+        saved = await runner.audit_refusal(
+            Identities().current(),
+            ToolName.GET_TICKET,
+            AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments."),
+            time.monotonic(),
+        )
+    assert saved is False and calls == 3
+    assert "MCP audit persistence failed after bounded retries." in caplog.text
+    assert "private note body" not in caplog.text
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_audit_refusal_retries_after_external_write_lock_exceeds_busy_timeout(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    external = sqlite3.connect(db.path, check_same_thread=False, isolation_level=None)
+    external.execute("BEGIN IMMEDIATE")
+
+    def release_lock() -> None:
+        external.execute("ROLLBACK")
+        external.close()
+
+    timer = threading.Timer(5.15, release_lock)
+    timer.start()
+    started = time.monotonic()
+    saved = await runner.audit_refusal(
+        Identities().current(),
+        ToolName.GET_TICKET,
+        AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments."),
+        started,
+    )
+    elapsed = time.monotonic() - started
+    timer.join(timeout=1)
+    assert saved is True
+    assert 5.0 <= elapsed < 7.0
+    count = await asyncio.to_thread(
+        lambda: db._connection.execute("SELECT count(*) FROM audit").fetchone()[0]
+    )
+    assert count == 1
     await runner.shutdown()
     await db.close()
 
@@ -1444,6 +1601,102 @@ async def test_attempted_replay_probe_timeout_becomes_unknown(tmp_path, monkeypa
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "entity_type"),
+    [
+        (ToolName.CREATE_PROJECT, "project"),
+        (ToolName.CREATE_DOCUMENT, "document"),
+    ],
+)
+async def test_scope_denied_attempted_replay_never_discloses_stored_entity(
+    tmp_path, tool, entity_type
+):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    operation_id = f"scope-denied-{entity_type}"
+    payload = {"name": entity_type}
+    digest = _payload_hash(tool, payload)
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    audit = {
+        "identity": "fake-orchestrator",
+        "tool": tool.value,
+        "operation_id": operation_id,
+        "payload_hash": digest,
+        "outcome": "pending",
+        "duration_ms": 0,
+    }
+    await db.reserve("fake-orchestrator", operation_id, tool.value, digest, scope, audit)
+    await db.set_step("fake-orchestrator", operation_id, "create", "written", 987, {})
+    await db.set_status("fake-orchestrator", operation_id, "unknown")
+
+    class DeniedPolicy(Policy):
+        def authorize_scope(self, identity, current_tool, current_scope):
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+
+    runner.policy = DeniedPolicy()
+    result = await runner.mutate(
+        tool,
+        operation_id,
+        payload,
+        lambda _identity, _ref: asyncio.sleep(
+            0, result=Plan(entity_type, Scope(0), [build_step(api)])
+        ),
+    )
+    assert result.error is not None and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert result.entity_id is None
+    assert "987" not in result.error.message
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_unknown_reservation_without_attempt_repeats_precheck_and_can_continue(tmp_path):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    operation_id = "reservation-before-attempt"
+    payload = {"name": "x"}
+    digest = _payload_hash(ToolName.CREATE_PROJECT, payload)
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    await db.reserve(
+        "fake-orchestrator",
+        operation_id,
+        ToolName.CREATE_PROJECT.value,
+        digest,
+        scope,
+        {
+            "identity": "fake-orchestrator",
+            "tool": ToolName.CREATE_PROJECT.value,
+            "operation_id": operation_id,
+            "payload_hash": digest,
+            "outcome": "pending",
+            "duration_ms": 0,
+        },
+    )
+    await db.set_status("fake-orchestrator", operation_id, "unknown")
+    checks = 0
+
+    async def first_precheck():
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+
+    async def prepare(_identity, _ref):
+        return build_plan(api, precheck=first_precheck)
+
+    first = await runner.mutate(ToolName.CREATE_PROJECT, operation_id, payload, prepare)
+    assert first.error is not None and first.error.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert first.error.retryable is True
+    assert api.posts == 0
+    second = await runner.mutate(ToolName.CREATE_PROJECT, operation_id, payload, prepare)
+    assert second.ok and api.posts == 1 and checks == 2
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
 async def test_first_call_prepare_timeout_keeps_its_retryable_error(tmp_path):
     runner, db = await make_runner(tmp_path, API())
 
@@ -1456,6 +1709,28 @@ async def test_first_call_prepare_timeout_keeps_its_retryable_error(tmp_path):
     assert result.error is not None
     assert result.error.code is ErrorCode.UPSTREAM_UNAVAILABLE
     assert result.error.retryable is True
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_rate_window_boundary_and_replay_deadline_constants_are_pinned(tmp_path, monkeypatch):
+    import miautrix_itflow_mcp.runner as runner_module
+
+    assert runner_module._IDENTITY_RATE_WINDOW_SECONDS == 60.0
+    assert runner_module._ATTEMPTED_REPLAY_TIMEOUT_SECONDS == 20.0
+    runner, db = await make_runner(tmp_path, API())
+    identity = Identities().current()
+    runner._identity_starts[identity.name] = deque([0.0] * 120)
+
+    monkeypatch.setattr(runner_module.time, "monotonic", lambda: 59.999)
+    with pytest.raises(AppError) as caught:
+        runner._admit_identity(identity)
+    assert caught.value.code is ErrorCode.RATE_LIMITED
+
+    monkeypatch.setattr(runner_module.time, "monotonic", lambda: 60.0)
+    runner._admit_identity(identity)
+    runner._release_identity(identity)
     await runner.shutdown()
     await db.close()
 
