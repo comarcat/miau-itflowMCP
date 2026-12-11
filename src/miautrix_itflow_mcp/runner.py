@@ -366,7 +366,7 @@ class OperationRunner:
             return await asyncio.shield(task)
         except AppError as exc:
             if identity is None or payload_hash is None:
-                await self._audit_later(
+                audit_saved = await self._audit_later(
                     identity,
                     tool,
                     operation_id,
@@ -377,7 +377,7 @@ class OperationRunner:
                     scope,
                 )
             else:
-                await self._audit_later(
+                audit_saved = await self._audit_later(
                     identity,
                     tool,
                     operation_id,
@@ -386,6 +386,11 @@ class OperationRunner:
                     exc,
                     started,
                     scope,
+                )
+            if not audit_saved:
+                exc = AppError(
+                    ErrorCode.INTERNAL,
+                    "The request was refused, but its audit record could not be saved.",
                 )
             return ToolResult.failure(exc, operation_id, stored_warnings)
         except (TypeError, ValueError):

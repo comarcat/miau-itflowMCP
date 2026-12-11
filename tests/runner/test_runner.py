@@ -1331,6 +1331,33 @@ async def test_audit_reservation_failure_blocks_post(tmp_path, caplog):
 
 
 @pytest.mark.anyio
+async def test_precheck_refusal_reports_failed_audit_persistence(tmp_path, monkeypatch):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+
+    async def failing_audit(**_fields):
+        raise sqlite3.OperationalError("synthetic locked database")
+
+    monkeypatch.setattr(db, "audit_call", failing_audit)
+
+    async def prepare(identity, ref):
+        async def precheck():
+            raise AppError(ErrorCode.INVALID_INPUT, "Synthetic precheck refusal.")
+
+        return build_plan(api, precheck=precheck)
+
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "precheck-audit-fail", {"v": 1}, prepare
+    )
+    assert not result.ok
+    assert result.error.code is ErrorCode.INTERNAL
+    assert "audit record could not be saved" in result.error.message
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
 async def test_audit_refusal_retries_with_one_stable_row(tmp_path, monkeypatch):
     api = API()
     runner, db = await make_runner(tmp_path, api)
