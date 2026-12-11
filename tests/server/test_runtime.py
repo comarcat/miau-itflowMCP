@@ -273,6 +273,10 @@ def test_stdio_transport_cancellation_is_reraised() -> None:
         asyncio.run(entrypoint._run_stdio(CancelledTransport()))
 
 
+def test_stdio_graceful_deadline_is_ten_seconds() -> None:
+    assert entrypoint.STDIO_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS == 10
+
+
 def _process_env(tmp_path: Path, transport: str, port: int) -> dict[str, str]:
     import hashlib
     import os
@@ -300,11 +304,12 @@ def _process_env(tmp_path: Path, transport: str, port: int) -> dict[str, str]:
     return env
 
 
-def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
+def _main_script(marker: Path, *, graceful_timeout: int = 1, exit_delay: float = 0) -> str:
     return textwrap.dedent(
         f"""
         from pathlib import Path
         from types import SimpleNamespace
+        import asyncio
         import miautrix_itflow_mcp.__main__ as entry
         class Api:
             async def read(self, endpoint, params=None): return []
@@ -315,6 +320,7 @@ def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
             async def __aenter__(self):
                 return SimpleNamespace(settings=self.settings, api=Api(), runner=Runner())
             async def __aexit__(self, *args):
+                await asyncio.sleep({exit_delay!r})
                 path = Path({str(marker)!r})
                 path.write_text(path.read_text() + 'x' if path.exists() else 'closed')
         entry._build_context = lambda settings: Context(settings)
@@ -323,7 +329,7 @@ def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
             mcp, settings, tls_context=tls_context,
             graceful_timeout_seconds={graceful_timeout!r})
         original_stdio = entry._run_stdio
-        async def signal_ready(mcp):
+        async def signal_ready(mcp, shutdown_after_signal=None):
             original_signal = entry.signal.signal
             installed = set()
             def tracked_signal(sig, handler):
@@ -334,7 +340,7 @@ def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
                         Path({str(marker.with_suffix(".ready"))!r}).write_text('ready')
                 return result
             entry.signal.signal = tracked_signal
-            await original_stdio(mcp)
+            await original_stdio(mcp, shutdown_after_signal)
         entry._run_stdio = signal_ready
         raise SystemExit(entry.main())
         """
@@ -522,6 +528,52 @@ def test_real_stdio_process_exits_context_on_signal_with_stdin_open(
         assert process.returncode == 0, stderr
         assert marker.read_text(encoding="utf-8") == "closed"
         assert stdout == ""
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if process.stdin is not None:
+            process.stdin.close()
+
+
+@pytest.mark.parametrize("received_signal", ["term", "interrupt"])
+def test_second_stdio_signal_aborts_cleanup_with_stdin_open(
+    tmp_path: Path, received_signal: str
+) -> None:
+    if os.name == "nt":
+        pytest.skip("This test exercises POSIX SIGTERM and SIGINT handling.")
+    marker = tmp_path / "second-signal-context-exited"
+    env = _process_env(tmp_path, "stdio", 0)
+    process = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", _main_script(marker, exit_delay=3)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = marker.with_suffix(".ready")
+        for _ in range(200):
+            if ready.exists():
+                break
+            if process.poll() is not None:
+                pytest.fail("stdio subprocess exited before installing signal handlers")
+            time.sleep(0.05)
+        else:
+            pytest.fail("stdio subprocess did not install signal handlers")
+
+        sig = signal.SIGTERM if received_signal == "term" else signal.SIGINT
+        process.send_signal(sig)
+        time.sleep(0.4)
+        started = time.monotonic()
+        process.send_signal(sig)
+        process.wait(timeout=2)
+        elapsed = time.monotonic() - started
+        assert process.returncode == 1
+        assert elapsed < 1.5
+        assert not marker.exists()
     finally:
         if process.poll() is None:
             process.kill()

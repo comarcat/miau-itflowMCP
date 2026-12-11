@@ -12,6 +12,8 @@ from .models import Identity, ToolName, ToolResult
 from .ports import ITFlowApi, Plan, ReadOutcome
 from .runner import OperationRunner
 
+_C15_PROBE_TIMEOUT_SECONDS = 2.0
+
 
 class C15Runner:
     """Block writes unless both ITFlow 26.12 read endpoints have answered once.
@@ -62,14 +64,22 @@ class C15Runner:
                 (ReadEndpoint.PROJECTS, {"limit": 1}),
                 (ReadEndpoint.TASKS, {"task_id": 1}),
             )
-            for endpoint, params in probes:
-                try:
-                    await self._api.read(endpoint, params)
-                except AppError as exc:
-                    if exc.code is ErrorCode.UNSUPPORTED:
-                        missing = True
-                    elif failure is None:
-                        failure = exc
+            try:
+                async with asyncio.timeout(_C15_PROBE_TIMEOUT_SECONDS):
+                    for endpoint, params in probes:
+                        try:
+                            await self._api.read(endpoint, params)
+                        except AppError as exc:
+                            if exc.code is ErrorCode.UNSUPPORTED:
+                                missing = True
+                            elif failure is None:
+                                failure = exc
+            except TimeoutError:
+                return AppError(
+                    ErrorCode.UPSTREAM_UNAVAILABLE,
+                    "The ITFlow compatibility check timed out.",
+                    True,
+                )
             if missing:
                 return AppError(
                     ErrorCode.UNSUPPORTED,

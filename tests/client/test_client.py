@@ -61,6 +61,39 @@ async def no_sleep(_: float) -> None:
 
 
 @pytest.mark.anyio
+async def test_read_errors_distinguish_transport_failure_from_answered_520() -> None:
+    async def disconnected(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("private connection diagnostic")
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(disconnected), sleep=no_sleep
+    ) as api:
+        with pytest.raises(AppError) as connection_error:
+            await api.read(ReadEndpoint.CLIENTS)
+    assert connection_error.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert connection_error.value.retryable is True
+    assert connection_error.value.message == "Could not reach ITFlow."
+    assert "private connection diagnostic" not in str(connection_error.value)
+
+    async def html_520(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            520,
+            text="private proxy page",
+            headers={"content-type": "text/html"},
+        )
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(html_520), sleep=no_sleep, jitter=lambda *_: 0
+    ) as api:
+        with pytest.raises(AppError) as answered_error:
+            await api.read(ReadEndpoint.CLIENTS)
+    assert answered_error.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert answered_error.value.retryable is True
+    assert answered_error.value.message == "ITFlow answered with an error."
+    assert "private proxy page" not in str(answered_error.value)
+
+
+@pytest.mark.anyio
 async def test_read_parses_data_and_exact_no_results_message() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["X-API-Key"] == "fake-test-key"
@@ -724,7 +757,7 @@ async def test_identity_encoding_response_cap_and_sanitized_traceback(caplog: An
     async with HttpxITFlowApi(
         settings(), transport=transport_for(large_handler), sleep=no_sleep
     ) as api:
-        with pytest.raises(AppError, match="oversized"):
+        with pytest.raises(AppError, match="ITFlow answered with an error"):
             await api.read(ReadEndpoint.CLIENTS)
 
 

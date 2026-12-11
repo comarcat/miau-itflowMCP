@@ -26,6 +26,8 @@ _MAX_RETRY_AFTER = 10.0
 _TOTAL_TIMEOUT_FACTOR = 4.0
 _READ_ALL_TIMEOUT_FACTOR = 12.0
 _MAX_INTEGER = 2**63 - 1
+_COULD_NOT_REACH_ITFLOW = "Could not reach ITFlow."
+_ITFLOW_ANSWERED_WITH_ERROR = "ITFlow answered with an error."
 _LOG = logging.getLogger("httpx")
 _LOG.setLevel(logging.WARNING)
 _CREATIONS = frozenset(
@@ -101,7 +103,7 @@ class HttpxITFlowApi:
         except Exception:
             failed = True
         if timed_out:
-            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _COULD_NOT_REACH_ITFLOW, True)
         if failed:
             raise AppError(ErrorCode.INTERNAL, "The read could not be completed.")
         raise AssertionError("unreachable")
@@ -175,7 +177,7 @@ class HttpxITFlowApi:
         except Exception:
             failed = True
         if timed_out:
-            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _COULD_NOT_REACH_ITFLOW, True)
         if failed:
             raise AppError(ErrorCode.INTERNAL, "The read could not be completed.")
         raise AssertionError("unreachable")
@@ -259,16 +261,20 @@ class HttpxITFlowApi:
                 response = await self._send_bounded(request)
             except AppError:
                 raise
+            except httpx.DecodingError as exc:
+                raise AppError(
+                    ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True
+                ) from exc
             except Exception as exc:
                 failure = True
                 certificate_error = self._has_certificate_error(exc)
             if certificate_error:
-                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow TLS verification failed.")
+                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _COULD_NOT_REACH_ITFLOW)
             if failure:
                 if attempt >= _MAX_RETRIES:
-                    raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+                    raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _COULD_NOT_REACH_ITFLOW, True)
                 delay = self._jitter(0, min(0.25 * (2**attempt), 2.0))
-                await self._sleep_for_retry(delay, deadline)
+                await self._sleep_for_retry(delay, deadline, _COULD_NOT_REACH_ITFLOW)
                 continue
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt >= _MAX_RETRIES:
@@ -276,14 +282,16 @@ class HttpxITFlowApi:
                         raise AppError(
                             ErrorCode.RATE_LIMITED, "ITFlow rate limited the request.", True
                         )
-                    raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+                    raise AppError(
+                        ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True
+                    )
                 retry_after = self._retry_after(response)
                 delay = (
                     retry_after
                     if retry_after is not None
                     else self._jitter(0, min(0.25 * 2**attempt, 2.0))
                 )
-                await self._sleep_for_retry(delay, deadline)
+                await self._sleep_for_retry(delay, deadline, _ITFLOW_ANSWERED_WITH_ERROR)
                 continue
             return response
         raise AssertionError("unreachable")
@@ -306,25 +314,21 @@ class HttpxITFlowApi:
                 return []
             raise self._read_failure(response)
         if not self._is_true(success):
-            raise AppError(
-                ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
-            )
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True)
         data = payload.get("data")
         if data is None and endpoint is ReadEndpoint.TASKS:
             data = []
         if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
-            raise AppError(
-                ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
-            )
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True)
         return data
 
-    def _sleep_if_fits(self, delay: float, deadline: float) -> None:
+    def _sleep_if_fits(self, delay: float, deadline: float, message: str) -> None:
         remaining = deadline - asyncio.get_running_loop().time()
         if not math.isfinite(delay) or delay < 0 or delay >= remaining:
-            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, message, True)
 
-    async def _sleep_for_retry(self, delay: float, deadline: float) -> None:
-        self._sleep_if_fits(delay, deadline)
+    async def _sleep_for_retry(self, delay: float, deadline: float, message: str) -> None:
+        self._sleep_if_fits(delay, deadline, message)
         await self._sleep(delay)
 
     @staticmethod
@@ -372,7 +376,7 @@ class HttpxITFlowApi:
                     await response.aclose()
                     raise AppError(
                         ErrorCode.UPSTREAM_UNAVAILABLE,
-                        "ITFlow returned an oversized response.",
+                        _ITFLOW_ANSWERED_WITH_ERROR,
                         True,
                     )
                 chunks.append(chunk)
@@ -406,7 +410,7 @@ class HttpxITFlowApi:
         if response.status_code == 429:
             raise AppError(ErrorCode.RATE_LIMITED, "ITFlow rate limited the request.", True)
         if response.status_code < 200 or response.status_code >= 300:
-            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True)
         invalid = False
         payload: dict[str, Any] = {}
         try:
@@ -414,9 +418,7 @@ class HttpxITFlowApi:
         except Exception:
             invalid = True
         if invalid:
-            raise AppError(
-                ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
-            )
+            raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, _ITFLOW_ANSWERED_WITH_ERROR, True)
         return payload
 
     def _denied_message(self, response: httpx.Response) -> str:

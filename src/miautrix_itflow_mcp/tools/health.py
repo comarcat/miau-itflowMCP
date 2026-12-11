@@ -17,6 +17,7 @@ from . import register_tool
 
 _HEALTH_PROBE_TIMEOUT_SECONDS = 10.0
 _HEALTH_PROBE_CONCURRENCY = 3
+_COULD_NOT_REACH_ITFLOW = "Could not reach ITFlow."
 _ITFLOW_DENIAL = "ITFlow refused the request."
 _INTERMEDIARY_DENIAL = "An intermediary refused the request."
 
@@ -54,7 +55,10 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                             denial_reasons[endpoint.value] = exc.message
                     else:
                         results[endpoint.value] = "unavailable"
-                        if exc.code is ErrorCode.UPSTREAM_UNAVAILABLE:
+                        if (
+                            exc.code is ErrorCode.UPSTREAM_UNAVAILABLE
+                            and exc.message == _COULD_NOT_REACH_ITFLOW
+                        ):
                             connection_failed.set()
                 except Exception:
                     results[endpoint.value] = "unavailable"

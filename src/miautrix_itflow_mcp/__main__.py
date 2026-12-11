@@ -60,7 +60,9 @@ def _shutdown_signal_handlers(handler: Callable[[int, FrameType | None], None]) 
             signal.signal(sig, previous)
 
 
-async def _run_stdio(mcp: Any) -> None:
+async def _run_stdio(
+    mcp: Any, shutdown_after_signal: Callable[[], Awaitable[None]] | None = None
+) -> None:
     task = asyncio.create_task(mcp.run_stdio_async())
     stopped = asyncio.Event()
     state = _SignalState()
@@ -92,6 +94,8 @@ async def _run_stdio(mcp: Any) -> None:
             if task in done:
                 if state.received is not None:
                     task.add_done_callback(_retrieve_task_exception)
+                    if shutdown_after_signal is not None:
+                        await shutdown_after_signal()
                     raise _StdioSignalStop
                 await task
                 return
@@ -103,6 +107,8 @@ async def _run_stdio(mcp: Any) -> None:
         # and asyncio.run() cannot join it. The caller must close the context
         # and terminate the process after its resources have shut down.
         task.add_done_callback(_retrieve_task_exception)
+        if shutdown_after_signal is not None:
+            await shutdown_after_signal()
         raise _StdioSignalStop
 
 
@@ -313,7 +319,7 @@ def _run(
 
                 mcp = create_server(app)
                 if settings.transport == "stdio":
-                    await _run_stdio(mcp)
+                    await _run_stdio(mcp, lambda: _exit_stdio_after_signal(stack))
                 else:
                     server = _create_http_server(mcp, settings, tls_context=tls_context)
                     with _shutdown_signal_handlers(

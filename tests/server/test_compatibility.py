@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping
 
 import pytest
 
+import miautrix_itflow_mcp.compatibility as compatibility_module
 from miautrix_itflow_mcp.compatibility import C15Runner
 from miautrix_itflow_mcp.endpoints import ReadEndpoint
 from miautrix_itflow_mcp.errors import AppError, ErrorCode
@@ -131,6 +132,44 @@ async def test_concurrent_first_mutations_share_the_c15_probe_pair() -> None:
     assert all(result.ok for result in results)
     assert len(api.calls) == 2
     assert operation_runner.mutations == 8
+
+
+@pytest.mark.anyio
+async def test_c15_probe_timeout_is_bounded_and_retried_before_mutation(monkeypatch) -> None:
+    monkeypatch.setattr(compatibility_module, "_C15_PROBE_TIMEOUT_SECONDS", 0.02)
+
+    class TimeoutOnceApi(_Api):
+        def __init__(self) -> None:
+            super().__init__()
+            self.timeout = True
+
+        async def read(self, endpoint: ReadEndpoint, params=None):
+            self.calls.append((endpoint, params))
+            if self.timeout:
+                self.timeout = False
+                await asyncio.Event().wait()
+            return []
+
+    api, operation_runner = TimeoutOnceApi(), _Runner()
+    runner = C15Runner(operation_runner, api)  # type: ignore[arg-type]
+    started = asyncio.get_running_loop().time()
+    first = await runner.mutate(ToolName.CREATE_PROJECT, "first-timeout", {}, _prepare)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert first.error is not None
+    assert first.error.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert first.error.retryable is True
+    assert elapsed < 0.2
+    assert operation_runner.mutations == 1
+
+    second = await runner.mutate(ToolName.CREATE_PROJECT, "second-attempt", {}, _prepare)
+    assert second.ok is True
+    assert operation_runner.mutations == 2
+    assert len(api.calls) == 3  # timed out projects probe, then both probes on retry
+
+
+def test_c15_probe_timeout_is_shorter_than_the_tool_budget() -> None:
+    assert compatibility_module._C15_PROBE_TIMEOUT_SECONDS == 2.0
 
 
 async def _unused_read(_identity: Identity) -> ReadOutcome:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import cast
 
@@ -107,7 +108,7 @@ async def test_health_stops_on_unavailable_and_bounds_total_duration(monkeypatch
         async def read(self, endpoint: ReadEndpoint, params=None):
             self.calls.append((endpoint, dict(params or {})))
             if endpoint is ReadEndpoint.CLIENTS:
-                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "Could not reach ITFlow.", True)
             await asyncio.sleep(10)
             return []
 
@@ -122,6 +123,86 @@ async def test_health_stops_on_unavailable_and_bounds_total_duration(monkeypatch
         value == "unavailable"
         for value in result.structured_content["data"]["read_endpoints"].values()
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("state", "expected_calls"),
+    [
+        ("up", len(ReadEndpoint)),
+        ("closed_port", 1),
+        ("wrong_key", len(ReadEndpoint)),
+        ("projects_404", len(ReadEndpoint)),
+        ("tasks_404", len(ReadEndpoint)),
+        ("slow", 3),
+        ("html_520", len(ReadEndpoint)),
+        ("html_403", len(ReadEndpoint)),
+    ],
+)
+async def test_health_review_states_are_bounded_and_classified(
+    state: str, expected_calls: int, monkeypatch
+) -> None:
+    if state == "slow":
+        monkeypatch.setattr(health_module, "_HEALTH_PROBE_TIMEOUT_SECONDS", 0.03)
+
+    class ScenarioApi(_Api):
+        async def read(self, endpoint: ReadEndpoint, params=None):
+            self.calls.append((endpoint, dict(params or {})))
+            if state == "slow":
+                await asyncio.sleep(0.2)
+            if state == "closed_port":
+                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "Could not reach ITFlow.", True)
+            if state == "wrong_key":
+                raise AppError(ErrorCode.UPSTREAM_DENIED, "ITFlow refused the request.")
+            if state == "html_403":
+                raise AppError(ErrorCode.UPSTREAM_DENIED, "An intermediary refused the request.")
+            if state == "projects_404" and endpoint is ReadEndpoint.PROJECTS:
+                raise AppError(ErrorCode.UNSUPPORTED, "missing")
+            if state == "tasks_404" and endpoint is ReadEndpoint.TASKS:
+                raise AppError(ErrorCode.UNSUPPORTED, "missing")
+            if state == "html_520" and endpoint is ReadEndpoint.CLIENTS:
+                raise AppError(
+                    ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow answered with an error.", True
+                )
+            return []
+
+    api = ScenarioApi()
+    started = time.perf_counter()
+    async with Client(create_server(_app(api))) as client:
+        result = await client.call_tool("itflow_health", {})
+    elapsed = time.perf_counter() - started
+    data = result.structured_content["data"]
+
+    assert len(api.calls) == expected_calls
+    assert elapsed < (0.15 if state == "slow" else 0.5), f"{state} took {elapsed:.3f}s"
+    if state == "up":
+        assert data["itflow_available"] is True
+        assert set(data["read_endpoints"].values()) == {"available"}
+    elif state == "closed_port":
+        assert data["itflow_available"] is False
+        assert set(data["read_endpoints"].values()) == {"unavailable"}
+    elif state == "wrong_key":
+        assert data["itflow_available"] is True
+        assert set(data["read_endpoints"].values()) == {"denied"}
+    elif state in {"projects_404", "tasks_404"}:
+        missing = ReadEndpoint.PROJECTS if state == "projects_404" else ReadEndpoint.TASKS
+        assert data["itflow_available"] is True
+        assert data["read_endpoints"][missing.value] == "missing"
+        assert sum(value == "available" for value in data["read_endpoints"].values()) == 5
+    elif state == "slow":
+        assert data["itflow_available"] is False
+    elif state == "html_520":
+        assert data["itflow_available"] is True
+        assert data["read_endpoints"][ReadEndpoint.CLIENTS.value] == "unavailable"
+        assert sum(value == "available" for value in data["read_endpoints"].values()) == 5
+    else:
+        assert state == "html_403"
+        assert data["itflow_available"] is False
+        assert set(data["read_endpoints"].values()) == {"denied"}
+
+
+def test_health_probe_deadline_is_ten_seconds() -> None:
+    assert health_module._HEALTH_PROBE_TIMEOUT_SECONDS == 10.0
 
 
 @pytest.mark.anyio
