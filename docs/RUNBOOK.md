@@ -119,7 +119,7 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py set
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py check
 ```
 
-**Debe aparecer:** validación de configuración correcta. `check` no contacta ITFlow; después de arrancar, la herramienta `itflow_health` verifica conectividad real. Si `check` falla, corrija el mensaje en `server.env` o `identities.toml` y repita.
+**Debe aparecer:** la línea `Configuración válida; no se contactó ITFlow.` Si no imprime nada, algo está mal: el comando siempre habla. `check` no contacta ITFlow; después de arrancar, la herramienta `itflow_health` verifica conectividad real. Si `check` falla, corrija el mensaje en `server.env` o `identities.toml` y repita.
 
 ### Opción B: LAN privada con TLS
 
@@ -178,7 +178,9 @@ codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp
 
 Codex toma el token desde `MCP_TOKEN` como se describe abajo. Hermes Agent no tiene actualmente una variable de confianza por proceso documentada para su cliente MCP principal; no importe la raíz al almacén global para compensarlo. Referencias oficiales: [Cloudflare Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/), [Claude Code CA](https://code.claude.com/docs/en/network-config#custom-ca-certificates), [Codex CA](https://learn.chatgpt.com/docs/config-file/environment-variables), [Hermes TLS](https://hermesagent.com/docs/user-guide/security). No desactive validación de certificados.
 
-Si se interrumpe el comando, `status` puede mostrar el unit en loopback mientras los PEM públicos ya están en disco; repita la misma orden tras revisar el registro de interrupción. También puede observar health verde mientras los archivos en disco no forman un par coincidente, porque el proceso conserva el contexto TLS anterior en memoria. No reinicie manualmente en ese estado: repita `configure-public-tls` con ambos archivos correctos y verifique `status` y `/healthz`.
+Si se interrumpe el comando, **repita exactamente el mismo comando**. Antes de reemplazar el par instalado, el deployer guarda el anterior en `/var/lib/miautrix-itflow-mcp-deploy/tls-previous-fullchain.pem`, `tls-previous-key.pem` y `tls-previous-network.env`, y la recuperación restaura esos tres, reinicia el servicio si estaba corriendo, comprueba que el certificado que realmente sirve es el del disco, y solo entonces borra el registro de interrupción. Esa copia existe para que la recuperación **no dependa de que usted conserve sus PEM**.
+
+Mientras el registro de interrupción exista, `start` y `set-network` se niegan a actuar y le piden repetir el comando interrumpido: eso es correcto, no un bloqueo. **No reinicie el servicio ni el contenedor a mano en ese estado**, y no borre `interrupted.json`.
 
 Desde un cliente autorizado, `https://mcp-flow.miautrix.tech:8765/healthz` debe presentar el certificado Origin validado con la raíz confiada por proceso y responder `{"status":"ok"}`. Confirme también que el MCP solo escucha en la IP configurada y no en `0.0.0.0` ni `::`; una solicitud sin token desde un origen permitido debe dar `401`, y desde una dirección no permitida debe dar `403` aunque el token sea válido.
 
@@ -210,7 +212,7 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py sta
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 ```
 
-**Debe aparecer:** `check` informa configuración válida y que no contactó ITFlow; `start` inicia y habilita el unit solo después de health; `status` muestra activo, health e aislamiento. Para ITFlow use la herramienta MCP `itflow_health`. Si `start` falla, no borre la base ni restablezca el unit: consulte `status` y las últimas 20 líneas del journal que imprime el comando.
+**Debe aparecer:** `check` imprime `Configuración válida; no se contactó ITFlow.`; `start` inicia y habilita el unit solo después de health; `status` muestra activo, health e aislamiento. Para ITFlow use la herramienta MCP `itflow_health`. Si `start` falla, no borre la base ni restablezca el unit: consulte `status` y las últimas 20 líneas del journal que imprime el comando.
 
 Lista de variables de `ARCHITECTURE.md`, sección 7:
 
