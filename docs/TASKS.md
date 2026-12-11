@@ -148,7 +148,8 @@ Cubre A08 y A18.
 - [ ] Integrar ramas y resolver conflictos
 - [x] Revisión de seguridad y de dependencias (sin vulnerabilidades conocidas el 2026-12-11; 3.1b cerrado en `ff6914e` tras cinco rondas y cuatro revisiones independientes)
 - [ ] Suite completa en verde y build único
-- [ ] Entregables de la sección 10: wheel, ZIP, checksums, release notes, licencias
+- [x] Licencia AGPL-3.0-or-later (D-22), avisos de terceros verificados desde los metadatos instalados y sección de licencia en el README
+- [ ] Entregables de la sección 10 que faltan: wheel, ZIP fuente, checksums, release notes
 
 ### 3.2 Instalación de pruebas
 No hay sandbox de ITFlow: se aplica D-08.
