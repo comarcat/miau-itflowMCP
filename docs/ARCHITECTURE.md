@@ -189,6 +189,7 @@ Una entidad fuera de alcance responde igual que una inexistente: `not_found`.
 | `MCP_TRANSPORT` | `stdio` o `http` | `stdio` |
 | `MCP_BIND`, `MCP_PORT` | Escucha HTTP. `MCP_BIND` es loopback o una única dirección privada concreta (RFC 1918 en IPv4, ULA `fc00::/7` en IPv6). Nunca `0.0.0.0`, `::`, nombres de host ni direcciones públicas. Fuera de loopback exige TLS y `MCP_ALLOWED_HOSTS` explícito, con cualquier transporte | `127.0.0.1`, `8765` |
 | `MCP_TLS_CERT_FILE`, `MCP_TLS_KEY_FILE` | Certificado y clave PEM que sirve uvicorn. Se definen las dos o ninguna; deben existir y ser legibles. En POSIX la clave no admite permisos para grupo ni otros | — |
+| `MCP_ALLOWED_SOURCES` | Direcciones IP o redes CIDR desde las que se aceptan conexiones, separadas por comas. Obligatoria y no vacía si `MCP_BIND` no es loopback. Redes estrictas, solo rangos privados o loopback (los mismos que `MCP_BIND`); se rechazan `0.0.0.0/0`, `::/0`, rangos públicos y prefijos más cortos que /16 (IPv4) o /48 (IPv6). El servidor acepta siempre loopback y la propia `MCP_BIND`, y filtra con la dirección real del par antes de autenticar; nunca usa `X-Forwarded-For` | vacío |
 | `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS` | Validación de cabeceras. Con `MCP_BIND` fuera de loopback, `MCP_ALLOWED_HOSTS` es obligatorio y la parte del host no admite comodines (`10.0.0.5:*` sí) | loopback, vacío |
 
 ```toml

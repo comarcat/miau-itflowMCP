@@ -159,6 +159,12 @@ def test_url_with_credentials_is_rejected_without_echo(env: dict[str, str]) -> N
         "::ffff:10.0.0.5",
         "::ffff:8.8.8.8",
         "10.0.0.5/8",
+        "[10.0.0.5]",
+        "[127.0.0.1]",
+        "[8.8.8.8]",
+        "[fe80::1]",
+        "[fd00::1",
+        "fd00::1]",
     ],
 )
 def test_bind_must_be_loopback_or_private(env: dict[str, str], bind: str) -> None:
@@ -175,6 +181,7 @@ def lan_env(env: dict[str, str], tmp_path: Path, bind: str) -> dict[str, str]:
         MCP_TLS_CERT_FILE=str(write(tmp_path / "cert.pem", "FAKE-CERT")),
         MCP_TLS_KEY_FILE=str(write(tmp_path / "key.pem", "FAKE-KEY")),
         MCP_ALLOWED_HOSTS="10.0.0.5:8765,mcp.lan.example:*",
+        MCP_ALLOWED_SOURCES="10.0.0.0/24",
     )
     return env
 
@@ -186,7 +193,7 @@ def test_private_bind_with_tls_and_hosts_is_accepted(
     env: dict[str, str], tmp_path: Path, bind: str
 ) -> None:
     loaded = load_settings(lan_env(env, tmp_path, bind))
-    assert loaded.bind == bind
+    assert loaded.bind == bind.strip("[]")
     assert loaded.tls_cert_file == tmp_path / "cert.pem"
     assert loaded.tls_key_file == tmp_path / "key.pem"
     assert loaded.allowed_hosts == ("10.0.0.5:8765", "mcp.lan.example:*")
@@ -413,3 +420,74 @@ def test_secrets_never_leak_in_errors_or_repr(env: dict[str, str], tmp_path: Pat
 
 def test_settings_type_is_exposed(env: dict[str, str]) -> None:
     assert isinstance(load_settings(env), Settings)
+
+
+def test_bracketed_ipv6_bind_is_stored_without_brackets(env: dict[str, str]) -> None:
+    env["MCP_BIND"] = "[::1]"
+    assert load_settings(env).bind == "::1"
+
+
+def test_allowed_sources_default_is_empty(env: dict[str, str]) -> None:
+    assert load_settings(env).allowed_sources == ()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("10.0.0.0/24", ["10.0.0.0/24"]),
+        ("192.168.7.9", ["192.168.7.9/32"]),
+        ("10.0.0.0/16, 172.16.0.0/16", ["10.0.0.0/16", "172.16.0.0/16"]),
+        ("fd12:3456:789a::/48", ["fd12:3456:789a::/48"]),
+        ("fd12:3456:789a:1::5", ["fd12:3456:789a:1::5/128"]),
+        ("127.0.0.0/8,::1", ["127.0.0.0/8", "::1/128"]),
+    ],
+)
+def test_allowed_sources_accepted(
+    env: dict[str, str], tmp_path: Path, raw: str, expected: list[str]
+) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    lan["MCP_ALLOWED_SOURCES"] = raw
+    assert [str(n) for n in load_settings(lan).allowed_sources] == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "0.0.0.0/0",
+        "::/0",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/15",
+        "fc00::/7",
+        "fd12:3456::/32",
+        "8.8.8.8",
+        "8.8.8.0/24",
+        "192.0.2.0/24",
+        "169.254.0.0/16",
+        "2001:db8::/48",
+        "10.0.0.5/24",
+        "::ffff:10.0.0.5",
+        "::ffff:10.0.0.0/120",
+        "10.0.0.0/33",
+        "itflow.example.com",
+        "[fd12:3456:789a::1]",
+        "10.0.0.0/24,8.8.8.8",
+    ],
+)
+def test_allowed_sources_rejected(env: dict[str, str], tmp_path: Path, raw: str) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    lan["MCP_ALLOWED_SOURCES"] = raw
+    text = problems_of(lan)
+    assert "MCP_ALLOWED_SOURCES" in text and raw not in text
+
+
+def test_private_bind_requires_allowed_sources(env: dict[str, str], tmp_path: Path) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    del lan["MCP_ALLOWED_SOURCES"]
+    text = problems_of(lan)
+    assert "MCP_ALLOWED_SOURCES: required" in text and "10.0.0.5" not in text
+
+
+def test_loopback_bind_may_set_allowed_sources(env: dict[str, str]) -> None:
+    env["MCP_ALLOWED_SOURCES"] = "192.168.7.0/24"
+    assert [str(n) for n in load_settings(env).allowed_sources] == ["192.168.7.0/24"]
