@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import os
 import shlex
@@ -250,6 +251,48 @@ def test_deploy_files_are_lf() -> None:
     for path in (root / "deploy").rglob("*"):
         if path.is_file() and path.suffix in {".py", ".sh", ".example"}:
             assert b"\r\n" not in path.read_bytes(), path.name
+
+
+def test_system_boundary_owns_process_and_platform_io() -> None:
+    source = (ROOT / "deploy/mcp_deploy.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    forbidden_modules = {"os", "shutil", "subprocess", "sqlite3", "time", "tempfile"}
+    violations: list[str] = []
+
+    class BoundaryVisitor(ast.NodeVisitor):
+        system_depth = 0
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            if node.name == "System":
+                self.system_depth += 1
+                self.generic_visit(node)
+                self.system_depth -= 1
+                return
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if self.system_depth == 0:
+                if isinstance(node.func, ast.Name) and node.func.id == "open":
+                    violations.append(f"open at line {node.lineno}")
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in forbidden_modules
+                ):
+                    violations.append(f"{node.func.value.id} at line {node.lineno}")
+            self.generic_visit(node)
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            if (
+                self.system_depth == 0
+                and isinstance(node.value, ast.Name)
+                and node.value.id in forbidden_modules
+            ):
+                violations.append(f"{node.value.id} at line {node.lineno}")
+            self.generic_visit(node)
+
+    BoundaryVisitor().visit(tree)
+    assert not violations, "System boundary violations: " + ", ".join(violations)
 
 
 def test_runbook_deploy_cli_commands_parse() -> None:

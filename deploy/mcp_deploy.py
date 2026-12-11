@@ -100,6 +100,54 @@ class System:
             raise DeployError(f"Could not run {argv[0]}.") from exc
         return Result(proc.returncode, proc.stdout, proc.stderr)
 
+    def command_exists(self, command: str) -> bool:
+        return shutil.which(command) is not None
+
+    def is_root(self) -> bool:
+        return os.name == "posix" and getattr(os, "geteuid", lambda: 0)() == 0
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def release_timestamp(self) -> str:
+        return time.strftime("%Y%m%d%H%M%S", time.gmtime(self.now()))
+
+    def schema_version(self, database: Path) -> int:
+        with contextlib.closing(
+            sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        ) as connection:
+            row = connection.execute("PRAGMA user_version").fetchone()
+        if row is None:
+            raise DeployError("Could not read database schema version.")
+        return int(row[0])
+
+    def backup_database(self, source: Path, destination: Path) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (
+            contextlib.closing(sqlite3.connect(source)) as src,
+            contextlib.closing(sqlite3.connect(destination)) as dst,
+        ):
+            src.backup(dst)
+        if self.database_integrity(destination) != "ok":
+            raise DeployError("SQLite backup integrity check failed.")
+
+    def restore_database(self, backup: Path, database: Path) -> None:
+        database.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            contextlib.closing(sqlite3.connect(backup)) as src,
+            contextlib.closing(sqlite3.connect(database)) as dst,
+        ):
+            src.backup(dst)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{database}{suffix}").unlink(missing_ok=True)
+
+    def database_integrity(self, database: Path) -> str:
+        with contextlib.closing(
+            sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        ) as connection:
+            row = connection.execute("PRAGMA integrity_check").fetchone()
+        return "" if row is None else str(row[0])
+
     def read(self, path: Path) -> bytes | None:
         target = self.paths.resolve(path)
         try:
@@ -294,7 +342,7 @@ class FakeSystem(System):
     def chmod(self, path: Path, mode: int) -> None:
         target = self.paths.resolve(path)
         if target.exists():
-            os.chmod(target, mode)
+            super().chmod(path, mode)
 
     def user_exists(self, username: str) -> bool:
         return username == "root" or (username == "miautrix-itflow-mcp" and self.user_present)
@@ -531,7 +579,7 @@ def _health(system: System, env: Mapping[str, str]) -> None:
             == 0
         ) and system.run(args).returncode == 0:
             return
-        time.sleep(1)
+        system.sleep(1)
     raise DeployError("Service failed its bounded health and stability check.")
 
 
@@ -909,7 +957,7 @@ def _install(system: System, args: argparse.Namespace) -> None:
     _preflight(system, args, require_root=True)
     bundle = Path(args.bundle).resolve()
     _load_bundle(bundle)
-    release = args.release or time.strftime("%Y%m%d%H%M%S", time.gmtime(system.now()))
+    release = args.release or system.release_timestamp()
     _check_release_name(release)
     current = system.paths.resolve(system.paths.base / "current")
     if current.is_symlink():
@@ -940,11 +988,9 @@ def _checked(system: System, argv: Sequence[str]) -> None:
 
 
 def _preflight(system: System, args: argparse.Namespace, *, require_root: bool) -> None:
-    effective_uid = getattr(os, "geteuid", lambda: 0)()
     if (
         require_root
-        and os.name == "posix"
-        and effective_uid != 0
+        and not system.is_root()
         and not args.dry_run
         and system.paths.root == Path("/")
     ):
@@ -952,7 +998,7 @@ def _preflight(system: System, args: argparse.Namespace, *, require_root: bool) 
     # Validate prerequisites before changing anything; dry-run is useful without root.
     if system.paths.root == Path("/"):
         for command in ("python3", "sqlite3", "curl", "systemctl", "systemd-analyze"):
-            if shutil.which(command) is None and not args.dry_run:
+            if not system.command_exists(command) and not args.dry_run:
                 raise DeployError(
                     f"Missing {command}; install with: apt-get update && apt-get install -y python3 python3-venv sqlite3 curl"
                 )
@@ -1157,7 +1203,7 @@ def _upgrade(system: System, args: argparse.Namespace) -> None:
     releases_dir = system.paths.resolve(system.paths.base / "releases").resolve()
     if current.parent != releases_dir:
         raise DeployError("Current release resolves outside releases directory.")
-    release_name = args.release or time.strftime("%Y%m%d%H%M%S", time.gmtime(system.now()))
+    release_name = args.release or system.release_timestamp()
     _check_release_name(release_name)
     release_path = system.paths.base / "releases" / release_name
     env = _strict_env(system.paths.resolve(system.paths.etc / "server.env"))
@@ -1165,7 +1211,7 @@ def _upgrade(system: System, args: argparse.Namespace) -> None:
     was_active = _service_active(system)
     db_path = Path(env.get("MCP_DB_PATH", str(system.paths.state / "state.sqlite3")))
     schema = (
-        _schema_version(system.paths.resolve(db_path))
+        system.schema_version(system.paths.resolve(db_path))
         if system.paths.resolve(db_path).exists()
         else 0
     )
@@ -1190,26 +1236,6 @@ def _upgrade(system: System, args: argparse.Namespace) -> None:
     Runner(system, system.paths.metadata / "journal.json").execute("upgrade", actions)
     _prune(system, keep=3)
     print(f"Upgrade to {release_name} succeeded.")
-
-
-def _schema_version(database: Path) -> int:
-    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
-        row = connection.execute("PRAGMA user_version").fetchone()
-        if row is None:
-            raise DeployError("Could not read database schema version.")
-        return int(row[0])
-
-
-def _backup_db(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (
-        contextlib.closing(sqlite3.connect(source)) as src,
-        contextlib.closing(sqlite3.connect(destination)) as dst,
-    ):
-        src.backup(dst)
-    with contextlib.closing(sqlite3.connect(f"file:{destination}?mode=ro", uri=True)) as check:
-        if check.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-            raise DeployError("SQLite backup integrity check failed.")
 
 
 def _upgrade_actions(
@@ -1238,7 +1264,7 @@ def _upgrade_actions(
         actions.append(_service_action(system, True, "stop"))
 
     def make_backup() -> None:
-        _backup_db(paths.resolve(database), paths.resolve(backup))
+        system.backup_database(paths.resolve(database), paths.resolve(backup))
 
     def undo_backup() -> None:
         target = paths.resolve(backup)
@@ -1281,7 +1307,7 @@ def _upgrade_actions(
         Action(
             f"build release {release_name}",
             build,
-            lambda: shutil.rmtree(release_dir, ignore_errors=True),
+            lambda: system.remove_tree(release),
             {"type": "remove", "path": str(release)},
         )
     )
@@ -1354,7 +1380,7 @@ def _prune(system: System, keep: int) -> None:
     retain = {current, *directories[:keep]}
     for release in directories:
         if release not in retain:
-            shutil.rmtree(release)
+            system.remove_tree(system.paths.base / "releases" / release.name)
             meta = system.paths.resolve(system.paths.metadata / "releases" / f"{release.name}.json")
             meta.unlink(missing_ok=True)
             backup = system.paths.resolve(
@@ -1383,7 +1409,7 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
     )
     backup = paths.resolve(Path(metadata["backup"]))
     old_schema = int(metadata["schema"])
-    current_schema = _schema_version(database)
+    current_schema = system.schema_version(database)
     restore_db = current_schema != old_schema
     if restore_db and not args.yes:
         raise DeployError(
@@ -1399,7 +1425,7 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
         actions.append(
             Action(
                 "preserve current database",
-                lambda: _backup_db(database, paths.resolve(old_db)),
+                lambda: system.backup_database(database, paths.resolve(old_db)),
                 lambda: paths.resolve(old_db).unlink(missing_ok=True),
                 {"type": "delete", "path": str(old_db)},
             )
@@ -1407,8 +1433,8 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
         actions.append(
             Action(
                 "restore matching database backup",
-                lambda: _restore_db(backup, database),
-                lambda: _restore_db(paths.resolve(old_db), database),
+                lambda: system.restore_database(backup, database),
+                lambda: system.restore_database(paths.resolve(old_db), database),
                 {"type": "database", "backup": str(old_db), "database": str(database)},
             )
         )
@@ -1448,16 +1474,6 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
         Runner(system, paths.metadata / "journal.json").execute("rollback", actions, dry_run=True)
         return
     Runner(system, paths.metadata / "journal.json").execute("rollback", actions)
-
-
-def _restore_db(backup: Path, database: Path) -> None:
-    database.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(backup) as src, sqlite3.connect(database) as dst:
-        src.backup(dst)
-    for suffix in ("-wal", "-shm"):
-        Path(f"{database}{suffix}").unlink(missing_ok=True)
-    if _schema_version(database) < 0:
-        raise DeployError("Restored database validation failed.")
 
 
 def _status(system: System) -> None:
@@ -1502,11 +1518,7 @@ def _unfinished_rollback(system: System) -> None:
             if recovery.get("type") == "snapshot":
                 system.restore_snapshot(recovery["state"])
             elif recovery.get("type") in {"remove", "delete"}:
-                target = system.paths.resolve(Path(recovery["path"]))
-                if target.is_dir():
-                    shutil.rmtree(target, ignore_errors=True)
-                else:
-                    target.unlink(missing_ok=True)
+                system.remove_tree(Path(recovery["path"]))
             elif recovery.get("type") == "service":
                 command = "start" if recovery.get("active") else "stop"
                 _checked(system, ["systemctl", command, "miautrix-itflow-mcp.service"])
@@ -1515,7 +1527,7 @@ def _unfinished_rollback(system: System) -> None:
                 if system.user_exists(username):
                     _checked(system, ["userdel", username])
             elif recovery.get("type") == "database":
-                _restore_db(
+                system.restore_database(
                     system.paths.resolve(Path(str(recovery["backup"]))),
                     system.paths.resolve(Path(str(recovery["database"]))),
                 )
@@ -1588,7 +1600,7 @@ def main(argv: Sequence[str] | None = None, *, system: System | None = None) -> 
             raise DeployError("Unsupported deployment command.")
     except KeyboardInterrupt as exc:
         raise DeployError("Deployment interrupted; rollback attempted.") from exc
-    except (OSError, ValueError, sqlite3.Error, DeployError) as exc:
+    except (OSError, ValueError, DeployError) as exc:
         print(f"mcp_deploy: {exc}", file=sys.stderr)
         return 1
     return 0
