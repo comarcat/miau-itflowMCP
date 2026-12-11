@@ -46,6 +46,9 @@ WARNING_UNRECORDED = (
 )
 WARNING_EXPIRED = "Stored result details have expired; entity data is no longer stored."
 WARNING_AUDIT_FAILED = "The audit record could not be saved; contact the administrator."
+WARNING_AUDIT_PENDING = (
+    "The audit record could not be confirmed before the response deadline; it may still be saved."
+)
 AUDIT_FAILURE_MESSAGE = "The request was refused, but its audit record could not be saved."
 _ATTEMPTED_REPLAY_TIMEOUT_SECONDS = 20.0
 _IDENTITY_RATE_WINDOW_SECONDS = 60.0
@@ -211,7 +214,11 @@ class OperationRunner:
                     audit_key=invocation_audit_key,
                 )
                 result = ToolResult.failure(history_error, operation_id)
-                return _with_audit_warning(result) if audit_saved is not True else result
+                return (
+                    _with_audit_warning(result, pending=audit_saved is None)
+                    if audit_saved is not True
+                    else result
+                )
             if prior is not None:
                 scope = _scope_from_record(prior)
                 if prior["payload_hash"] != payload_hash:
@@ -276,7 +283,11 @@ class OperationRunner:
                         audit_key=invocation_audit_key,
                     )
                     result = ToolResult.failure(history_error, operation_id, stored_warnings)
-                    return _with_audit_warning(result) if audit_saved is not True else result
+                    return (
+                        _with_audit_warning(result, pending=audit_saved is None)
+                        if audit_saved is not True
+                        else result
+                    )
             if attempted_before_prepare:
                 plan: Plan | None = None
                 scope_authorized = False
@@ -329,7 +340,11 @@ class OperationRunner:
                         audit_key=invocation_audit_key,
                     )
                     result = ToolResult.failure(unknown, operation_id, stored_warnings)
-                    return _with_audit_warning(result) if audit_saved is not True else result
+                    return (
+                        _with_audit_warning(result, pending=audit_saved is None)
+                        if audit_saved is not True
+                        else result
+                    )
             else:
                 ref = operation_ref(identity, operation_id, await self.database.reference_secret())
                 plan = await prepare(identity, ref)
@@ -377,7 +392,11 @@ class OperationRunner:
                         audit_key=invocation_audit_key,
                     )
                     result = ToolResult.failure(unknown, operation_id, stored_warnings)
-                    return _with_audit_warning(result) if audit_saved is not True else result
+                    return (
+                        _with_audit_warning(result, pending=audit_saved is None)
+                        if audit_saved is not True
+                        else result
+                    )
             return await asyncio.shield(task)
         except AppError as exc:
             if identity is None or payload_hash is None:
@@ -843,9 +862,36 @@ class OperationRunner:
                         )
                         continue
                     # No row or an explicit upstream rejection has no known side effect.
-                    await self.database.set_step(
-                        identity.name, operation_id, step.name, "attempting"
-                    )
+                    try:
+                        await self.database.set_step(
+                            identity.name, operation_id, step.name, "attempting"
+                        )
+                    except Exception:
+                        try:
+                            marker_status = await self.database.step_status(
+                                identity.name, operation_id, step.name
+                            )
+                        except Exception:
+                            marker_status = None
+                            marker_readable = False
+                        else:
+                            marker_readable = True
+                        marker_may_have_committed = marker_status in {
+                            "attempting",
+                            "written",
+                            "unknown",
+                            "succeeded",
+                        }
+                        if marker_readable and not marker_may_have_committed:
+                            raise AppError(
+                                ErrorCode.INTERNAL,
+                                "The write attempt marker was not saved; retry safely with the "
+                                "same operation ID.",
+                                retryable=True,
+                            ) from None
+                        with contextlib.suppress(Exception):
+                            await self.database.set_status(identity.name, operation_id, "unknown")
+                        raise _unknown_error() from None
                     try:
                         written = await self.api.write(step.endpoint, step.body)
                     except UpstreamRejected as exc:
@@ -1133,7 +1179,9 @@ class OperationRunner:
             task.exception()
 
 
-_FIXED_WARNINGS = frozenset({WARNING_UNREAD, WARNING_UNRECORDED})
+_FIXED_WARNINGS = frozenset(
+    {WARNING_UNREAD, WARNING_UNRECORDED, WARNING_AUDIT_FAILED, WARNING_AUDIT_PENDING}
+)
 
 
 def _clean(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -1284,8 +1332,9 @@ def _audit_failure_error() -> AppError:
     return AppError(ErrorCode.INTERNAL, AUDIT_FAILURE_MESSAGE)
 
 
-def _with_audit_warning(result: ToolResult) -> ToolResult:
-    return result.model_copy(update={"warnings": _clean((*result.warnings, WARNING_AUDIT_FAILED))})
+def _with_audit_warning(result: ToolResult, *, pending: bool = False) -> ToolResult:
+    warning = WARNING_AUDIT_PENDING if pending else WARNING_AUDIT_FAILED
+    return result.model_copy(update={"warnings": _clean((*result.warnings, warning))})
 
 
 async def _stored_step_entity(

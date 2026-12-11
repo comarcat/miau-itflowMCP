@@ -473,6 +473,7 @@ class HttpxITFlowApi:
             _MAX_RESPONSE_BYTES if max_bytes is None else min(_MAX_RESPONSE_BYTES, max_bytes)
         )
         if byte_counter is not None:
+            # Enforce the listing cap at the transport boundary, before HTTPX buffers bytes.
             response.stream = _CountingByteStream(
                 cast(httpx.AsyncByteStream, response.stream),
                 byte_counter,

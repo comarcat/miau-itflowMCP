@@ -465,21 +465,45 @@ async def test_retention_checkpoint_is_bounded_when_reader_pins_wal(tmp_path, ca
 
 
 @pytest.mark.anyio
-async def test_retention_transaction_does_not_block_live_lookup_under_external_writer(tmp_path):
+async def test_retention_transaction_does_not_block_live_lookup_under_external_writer(
+    tmp_path, monkeypatch
+):
     path = tmp_path / "retention-writer.sqlite"
     db = Database(path)
     await db.start()
     external = sqlite3.connect(path, isolation_level=None)
     external.execute("PRAGMA journal_mode=WAL")
     external.execute("BEGIN IMMEDIATE")
+    original_guard = db._guard
+    guard_acquired = threading.Event()
+
+    class ObservedGuard:
+        def __enter__(self):
+            original_guard.acquire()
+            guard_acquired.set()
+            return self
+
+        def __exit__(self, _exc_type, _exc, _traceback):
+            original_guard.release()
+
+    monkeypatch.setattr(db, "_guard", ObservedGuard())
     retention = asyncio.create_task(db.run_retention_once())
+    assert await asyncio.to_thread(guard_acquired.wait, 1)
     started = time.monotonic()
-    assert await db.lookup("missing", "operation") is None
-    lookup_elapsed = time.monotonic() - started
-    assert lookup_elapsed < 0.5
-    external.execute("ROLLBACK")
-    external.close()
+    lookup = asyncio.create_task(db.lookup("missing", "operation"))
+    try:
+        assert await asyncio.wait_for(asyncio.shield(lookup), timeout=0.5) is None
+    except TimeoutError:
+        lookup_elapsed = time.monotonic() - started
+    else:
+        lookup_elapsed = time.monotonic() - started
+    finally:
+        external.execute("ROLLBACK")
+        external.close()
     await asyncio.wait_for(retention, timeout=1)
+    if not lookup.done():
+        await lookup
+    assert lookup_elapsed < 0.5
     await db.close()
 
 

@@ -24,7 +24,13 @@ from miautrix_itflow_mcp.ports import (
     VerifiedEntity,
     WriteResult,
 )
-from miautrix_itflow_mcp.runner import WARNING_EXPIRED, OperationRunner, _payload_hash
+from miautrix_itflow_mcp.runner import (
+    WARNING_AUDIT_FAILED,
+    WARNING_AUDIT_PENDING,
+    WARNING_EXPIRED,
+    OperationRunner,
+    _payload_hash,
+)
 from miautrix_itflow_mcp.storage import Database
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -794,6 +800,121 @@ async def test_result_persistence_step_failure_returns_known_pending_entity(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("marker_mode", ["not_committed", "committed", "unreadable"])
+async def test_attempt_marker_failure_uses_durable_state(tmp_path, monkeypatch, marker_mode):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    original_set_step = db.set_step
+    failed_once = False
+
+    async def fail_marker(identity, op_id, name, status, *args, **kwargs):
+        nonlocal failed_once
+        if status == "attempting" and not failed_once:
+            failed_once = True
+            if marker_mode == "committed":
+                await original_set_step(identity, op_id, name, status, *args, **kwargs)
+            raise sqlite3.OperationalError("synthetic marker write result")
+        await original_set_step(identity, op_id, name, status, *args, **kwargs)
+
+    monkeypatch.setattr(db, "set_step", fail_marker)
+    if marker_mode == "unreadable":
+
+        async def unreadable_step_status(*_args, **_kwargs):
+            raise sqlite3.OperationalError("synthetic history read failure")
+
+        monkeypatch.setattr(db, "step_status", unreadable_step_status)
+    operation_id = f"marker-failure-{marker_mode}"
+
+    async def prepare(identity, ref):
+        return build_plan(api)
+
+    first = await runner.mutate(ToolName.CREATE_PROJECT, operation_id, {"x": 1}, prepare)
+    assert first.error is not None
+    assert api.posts == 0
+
+    if marker_mode != "not_committed":
+        assert first.error.code is ErrorCode.OUTCOME_UNKNOWN
+        assert first.error.retryable is False
+        if marker_mode == "committed":
+            second = await runner.mutate(ToolName.CREATE_PROJECT, operation_id, {"x": 1}, prepare)
+            assert second.error is not None
+            assert second.error.code is ErrorCode.OUTCOME_UNKNOWN
+        assert api.posts == 0
+    else:
+        assert first.error.code is ErrorCode.INTERNAL
+        assert first.error.retryable is True
+        assert "same operation ID" in first.error.message
+        monkeypatch.setattr(db, "set_step", original_set_step)
+        second = await runner.mutate(ToolName.CREATE_PROJECT, operation_id, {"x": 1}, prepare)
+        assert second.ok
+        assert api.posts == 1
+
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_audit_failure_warning_survives_a_full_warning_list(tmp_path, monkeypatch):
+    api = API()
+    api.release.set()
+    runner, db = await make_runner(tmp_path, api)
+    warning_values = tuple(f"prior-warning-{index}" for index in range(10))
+    writes = 0
+
+    async def fail_audit_finish(*_args, **_kwargs):
+        raise sqlite3.OperationalError("synthetic audit finish failure")
+
+    async def write_sequence(endpoint, body):
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            return WriteResult(301, 1)
+        raise UpstreamUncertain()
+
+    async def verify_first(write_result):
+        return VerifiedEntity(
+            write_result.insert_id or 301,
+            {"project_id": write_result.insert_id or 301},
+            warnings=warning_values,
+        )
+
+    async def verify_second(write_result):
+        return VerifiedEntity(write_result.insert_id or 302, {"project_id": 302})
+
+    first = Step(
+        "first",
+        next(iter(WriteEndpoint)),
+        {"client_id": 0, "project_id": 301},
+        verify_first,
+        lambda: asyncio.sleep(0, result=None),
+    )
+    second = Step(
+        "second",
+        next(iter(WriteEndpoint)),
+        {"client_id": 0, "project_id": 302},
+        verify_second,
+        lambda: asyncio.sleep(0, result=None),
+    )
+    monkeypatch.setattr(db, "finish_audit", fail_audit_finish)
+    monkeypatch.setattr(api, "write", write_sequence)
+    result = await runner.mutate(
+        ToolName.COMPLETE_TASK,
+        "full-warning-audit-failure",
+        {"x": 1},
+        lambda identity, ref: asyncio.sleep(0, result=Plan("task", Scope(0), [first, second])),
+    )
+
+    assert result.error is not None and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert result.error.retryable is False
+    assert len(result.warnings) == 10
+    assert WARNING_AUDIT_FAILED in result.warnings
+    assert writes == 2
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
 async def test_complete_reserved_base_exception_becomes_unknown_result(tmp_path, monkeypatch):
     api = API()
     runner, db = await make_runner(tmp_path, api)
@@ -1281,6 +1402,8 @@ async def test_reservation_refusal_and_deadline_share_one_audit_row(
         lambda _identity, _ref: asyncio.sleep(0, result=build_plan(api)),
     )
     assert not result.ok and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert WARNING_AUDIT_PENDING in result.warnings
+    assert WARNING_AUDIT_FAILED not in result.warnings
     await asyncio.sleep(0.15)
     rows = await asyncio.to_thread(
         lambda: db._connection.execute(
