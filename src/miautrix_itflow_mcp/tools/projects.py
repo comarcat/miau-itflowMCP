@@ -541,15 +541,18 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
         _validate_date_order(desired_start, desired_due)
         if description_supplied:
             clean_description = _without_project_refs(description_input)
-            refs = _unique_project_refs(project.project_description)
-            if not any(existing.casefold() == ref.casefold() for existing in refs):
-                refs.append(ref)
-            description_target = _append_project_refs(clean_description, refs)
-            if len(description_target) > 65535:
-                raise AppError(
-                    ErrorCode.INVALID_INPUT, "Description is too long after references are kept."
-                )
-            values["project_description"] = description_target
+            stored_description = _without_project_refs(project.project_description or "")
+            if not _same_value("project_description", stored_description, clean_description):
+                refs = _unique_project_refs(project.project_description)
+                if not any(existing.casefold() == ref.casefold() for existing in refs):
+                    refs.append(ref)
+                description_target = _append_project_refs(clean_description, refs)
+                if len(description_target) > 65535:
+                    raise AppError(
+                        ErrorCode.INVALID_INPUT,
+                        "Description is too long after references are kept.",
+                    )
+                values["project_description"] = description_target
         actual = {
             "project_name": project.project_name,
             "project_description": project.project_description,

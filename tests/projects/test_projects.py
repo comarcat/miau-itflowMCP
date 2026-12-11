@@ -498,6 +498,7 @@ def _update_case(kit: ToolKit) -> MutationCase:
         declared_fields=set(Project.model_fields) - {"tickets", "stats"},
         is_update=True,
         ref_steps=(0,),
+        foreign_arguments={"description": "A distinct operation B description"},
         updated_row=lambda fake, _seed: fake.rows["projects"][0],
         embedded_seed=lambda fake, _seed: fake.seed_ticket(
             ticket_id=9007,
@@ -747,6 +748,73 @@ async def test_update_keeps_each_stored_ref_and_removes_caller_ref_case_insensit
         assert "bbbbbbbbbbbbbbbb" not in description
         assert "New first line\nNew second line" in description
         assert "tickets" not in result.data and "stats" not in result.data
+
+
+@pytest.mark.anyio
+async def test_same_description_with_new_operation_ids_is_already_satisfied(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        kit.fake.seed_project(
+            project_id=1,
+            project_client_id=17,
+            project_name="Project",
+            project_description="Original description",
+        )
+        results = [
+            await kit.call(
+                "update_project",
+                project_id=1,
+                operation_id=f"repeat-description-{index}",
+                description="New description",
+            )
+            for index in range(1, 4)
+        ]
+        assert all(result.ok for result in results)
+        assert results[0].verification.value == "verified"
+        assert results[1].verification.value == "not_applicable"
+        assert results[2].verification.value == "not_applicable"
+        assert sum(row["method"] == "POST" for row in kit.fake.requests) == 1
+        stored = kit.fake.rows["projects"][0]["project_description"]
+        refs = re.findall(r"MCP-REF:[0-9a-f]{16}", stored, re.IGNORECASE)
+        assert len(refs) == 1
+
+
+@pytest.mark.anyio
+async def test_duplicate_stored_reference_is_kept_once_across_description_changes(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        kit.fake.seed_client(17, name="Client 17")
+        old_ref = "MCP-REF:aaaaaaaaaaaaaaaa"
+        kit.fake.seed_project(
+            project_id=1,
+            project_client_id=17,
+            project_name="Project",
+            project_description=f"Original {old_ref} {old_ref}",
+        )
+        for op_id, description in (
+            ("change-description-one", "Changed once"),
+            ("change-description-two", "Changed twice"),
+        ):
+            result = await kit.call(
+                "update_project",
+                project_id=1,
+                operation_id=op_id,
+                description=description,
+            )
+            assert result.ok and result.data is not None
+        stored = kit.fake.rows["projects"][0]["project_description"]
+        refs = re.findall(r"MCP-REF:[0-9a-f]{16}", stored, re.IGNORECASE)
+        assert sum(ref.casefold() == old_ref.casefold() for ref in refs) == 1
+        assert len({ref.casefold() for ref in refs}) == 3
 
 
 @pytest.mark.anyio
