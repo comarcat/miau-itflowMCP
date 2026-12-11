@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from mcp.client import Client
 
+import miautrix_itflow_mcp.tools.health as health_module
 from miautrix_itflow_mcp.endpoints import ReadEndpoint
 from miautrix_itflow_mcp.errors import AppError, ErrorCode
 from miautrix_itflow_mcp.models import Identity, Role, ToolName, ToolResult
@@ -68,6 +70,86 @@ async def test_health_reports_configured_read_only_mode() -> None:
     async with Client(server) as client:
         result = await client.call_tool("itflow_health", {})
     assert result.structured_content["data"]["read_only"] is False
+
+
+@pytest.mark.anyio
+async def test_health_probes_in_parallel_with_a_small_bound() -> None:
+    class SlowApi(_Api):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active = 0
+            self.maximum_active = 0
+
+        async def read(self, endpoint: ReadEndpoint, params=None):
+            self.calls.append((endpoint, dict(params or {})))
+            self.active += 1
+            self.maximum_active = max(self.maximum_active, self.active)
+            try:
+                await asyncio.sleep(0.005)
+                return []
+            finally:
+                self.active -= 1
+
+    api = SlowApi()
+    async with Client(create_server(_app(api))) as client:
+        result = await client.call_tool("itflow_health", {})
+
+    assert result.structured_content["ok"] is True
+    assert 2 <= api.maximum_active <= 3
+    assert len(api.calls) == len(ReadEndpoint)
+
+
+@pytest.mark.anyio
+async def test_health_stops_on_unavailable_and_bounds_total_duration(monkeypatch) -> None:
+    monkeypatch.setattr(health_module, "_HEALTH_PROBE_TIMEOUT_SECONDS", 0.02)
+
+    class UnavailableApi(_Api):
+        async def read(self, endpoint: ReadEndpoint, params=None):
+            self.calls.append((endpoint, dict(params or {})))
+            if endpoint is ReadEndpoint.CLIENTS:
+                raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+            await asyncio.sleep(10)
+            return []
+
+    api = UnavailableApi()
+    async with Client(create_server(_app(api))) as client:
+        result = await client.call_tool("itflow_health", {})
+
+    assert result.structured_content["ok"] is True
+    assert result.structured_content["data"]["itflow_available"] is False
+    assert len(api.calls) <= 3
+    assert all(
+        value == "unavailable"
+        for value in result.structured_content["data"]["read_endpoints"].values()
+    )
+
+
+@pytest.mark.anyio
+async def test_health_reports_fixed_denial_source_without_upstream_text() -> None:
+    class DeniedApi(_Api):
+        async def read(self, endpoint: ReadEndpoint, params=None):
+            self.calls.append((endpoint, dict(params or {})))
+            reason = (
+                "ITFlow refused the request."
+                if endpoint is ReadEndpoint.CLIENTS
+                else "An intermediary refused the request."
+            )
+            raise AppError(ErrorCode.UPSTREAM_DENIED, reason)
+
+    async with Client(create_server(_app(DeniedApi()))) as client:
+        result = await client.call_tool("itflow_health", {})
+
+    data = result.structured_content["data"]
+    assert data["itflow_available"] is True
+    assert data["read_endpoints"][ReadEndpoint.CLIENTS.value] == "denied"
+    assert data["read_endpoint_denial_reasons"] == {
+        ReadEndpoint.CLIENTS.value: "ITFlow refused the request.",
+        ReadEndpoint.PROJECTS.value: "An intermediary refused the request.",
+        ReadEndpoint.TICKETS.value: "An intermediary refused the request.",
+        ReadEndpoint.TASKS.value: "An intermediary refused the request.",
+        ReadEndpoint.TICKET_REPLIES.value: "An intermediary refused the request.",
+        ReadEndpoint.DOCUMENTS.value: "An intermediary refused the request.",
+    }
 
 
 def test_discovery_registers_sorted_modules_and_fails_on_import_or_register(

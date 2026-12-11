@@ -204,7 +204,7 @@ class HttpxITFlowApi:
             raise UpstreamUncertain()
         if response.status_code in _DEFINITIVE_STATUS:
             if response.status_code == 401 or response.status_code == 403:
-                raise UpstreamRejected(ErrorCode.UPSTREAM_DENIED, "ITFlow denied the request.")
+                raise UpstreamRejected(ErrorCode.UPSTREAM_DENIED, self._denied_message(response))
             if response.status_code == 404:
                 raise UpstreamRejected(
                     ErrorCode.UNSUPPORTED, "ITFlow does not support this endpoint."
@@ -398,7 +398,7 @@ class HttpxITFlowApi:
 
     def _decode(self, response: httpx.Response) -> dict[str, Any]:
         if response.status_code in {401, 403}:
-            raise AppError(ErrorCode.UPSTREAM_DENIED, "ITFlow denied the read request.")
+            raise AppError(ErrorCode.UPSTREAM_DENIED, self._denied_message(response))
         if response.status_code == 404:
             raise AppError(ErrorCode.UNSUPPORTED, "ITFlow does not support this endpoint.")
         if response.status_code in {400, 405}:
@@ -418,6 +418,20 @@ class HttpxITFlowApi:
                 ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow returned an invalid response.", True
             )
         return payload
+
+    def _denied_message(self, response: httpx.Response) -> str:
+        """Classify a 401/403 by safe response shape without exposing its body."""
+        from_itflow = False
+        try:
+            payload = self._json(response)
+            from_itflow = "success" in payload and (
+                self._is_true(payload["success"]) or self._is_false(payload["success"])
+            )
+        except (TypeError, ValueError):
+            from_itflow = False
+        return (
+            "ITFlow refused the request." if from_itflow else "An intermediary refused the request."
+        )
 
     @staticmethod
     def _is_true(value: Any) -> bool:

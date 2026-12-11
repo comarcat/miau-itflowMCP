@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 
 import pytest
@@ -12,12 +13,15 @@ from miautrix_itflow_mcp.ports import Plan, ReadOutcome, VerifiedEntity
 
 
 class _Api:
-    def __init__(self) -> None:
+    def __init__(self, *, delay: bool = False) -> None:
         self.calls: list[tuple[ReadEndpoint, Mapping[str, int | str] | None]] = []
         self.failures: dict[ReadEndpoint, list[ErrorCode]] = {}
+        self.delay = delay
 
     async def read(self, endpoint: ReadEndpoint, params=None):
         self.calls.append((endpoint, params))
+        if self.delay:
+            await asyncio.sleep(0)
         failures = self.failures.get(endpoint, [])
         if failures:
             code = failures.pop(0)
@@ -110,6 +114,23 @@ async def test_c15_transient_probe_failure_is_not_cached() -> None:
     success = await runner.mutate(ToolName.CREATE_PROJECT, "second", {}, _prepare)
     assert success.ok is True
     assert len(api.calls) == 4
+
+
+@pytest.mark.anyio
+async def test_concurrent_first_mutations_share_the_c15_probe_pair() -> None:
+    api, operation_runner = _Api(delay=True), _Runner()
+    runner = C15Runner(operation_runner, api)  # type: ignore[arg-type]
+
+    results = await asyncio.gather(
+        *(
+            runner.mutate(ToolName.CREATE_PROJECT, f"first-{index}", {}, _prepare)
+            for index in range(8)
+        )
+    )
+
+    assert all(result.ok for result in results)
+    assert len(api.calls) == 2
+    assert operation_runner.mutations == 8
 
 
 async def _unused_read(_identity: Identity) -> ReadOutcome:

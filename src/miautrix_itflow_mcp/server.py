@@ -26,6 +26,7 @@ from .ports import AppContext
 logger = logging.getLogger(__name__)
 _SOURCE_LOG_INTERVAL_SECONDS = 60.0
 _SOURCE_LOG_CACHE_LIMIT = 1024
+_SOURCE_GLOBAL_LOG_LIMIT = 60
 
 _request_identity: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "miautrix_itflow_mcp_identity", default=None
@@ -67,6 +68,9 @@ class _AllowedSourceMiddleware:
         except ValueError:
             self.bind_address = None
         self._last_logged: dict[str, float] = {}
+        self._log_window_started = time.monotonic()
+        self._logged_in_window = 0
+        self._suppressed_in_window = 0
 
     def _allowed(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         if address.is_loopback or address == self.bind_address:
@@ -77,6 +81,11 @@ class _AllowedSourceMiddleware:
 
     def _log_refusal(self, address: str) -> None:
         now = time.monotonic()
+        if now - self._log_window_started >= _SOURCE_LOG_INTERVAL_SECONDS:
+            self._emit_suppressed_summary()
+            self._log_window_started = now
+            self._logged_in_window = 0
+            self._suppressed_in_window = 0
         last = self._last_logged.get(address)
         if last is not None and now - last < _SOURCE_LOG_INTERVAL_SECONDS:
             return
@@ -84,10 +93,21 @@ class _AllowedSourceMiddleware:
             oldest = min(self._last_logged, key=self._last_logged.__getitem__)
             del self._last_logged[oldest]
         self._last_logged[address] = now
+        if self._logged_in_window >= _SOURCE_GLOBAL_LOG_LIMIT:
+            self._suppressed_in_window += 1
+            return
+        self._logged_in_window += 1
         logger.warning("Refused source address %s", address)
 
+    def _emit_suppressed_summary(self) -> None:
+        if self._suppressed_in_window:
+            logger.warning(
+                "Suppressed %d refused source address log lines", self._suppressed_in_window
+            )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
+        scope_type = scope["type"]
+        if scope_type == "lifespan":
             await self.app(scope, receive, send)
             return
         client = scope.get("client")
@@ -98,13 +118,28 @@ class _AllowedSourceMiddleware:
             address = _normalized_ip(raw_address)
         except ValueError:
             self._log_refusal("unknown")
-            await Response(status_code=403)(scope, receive, send)
+            await self._refuse(scope, receive, send)
             return
         if not self._allowed(address):
             self._log_refusal(str(address))
+            await self._refuse(scope, receive, send)
+            return
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope_type != "http":
+            raise RuntimeError("Unsupported ASGI scope type.")
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope["type"] == "http":
             await Response(status_code=403)(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        raise RuntimeError("Unsupported ASGI scope type.")
 
 
 def _normalized_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:

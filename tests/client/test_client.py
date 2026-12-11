@@ -95,6 +95,69 @@ async def test_other_false_read_is_rejected_without_upstream_message() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("content", "content_type", "message"),
+    [
+        (
+            b'{"success":"False","message":"private upstream text"}',
+            "application/json",
+            "ITFlow refused the request.",
+        ),
+        (b"<html>private proxy text</html>", "text/html", "An intermediary refused the request."),
+        (
+            b'{"error":"private proxy text"}',
+            "application/json",
+            "An intermediary refused the request.",
+        ),
+    ],
+)
+async def test_read_denial_distinguishes_itflow_from_intermediary_without_body(
+    content: bytes, content_type: str, message: str
+) -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, content=content, headers={"content-type": content_type})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read(ReadEndpoint.CLIENTS)
+
+    assert caught.value.code is ErrorCode.UPSTREAM_DENIED
+    assert caught.value.message == message
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("content", "content_type", "message"),
+    [
+        (
+            b'{"success":"False","message":"private upstream text"}',
+            "application/json",
+            "ITFlow refused the request.",
+        ),
+        (b"<html>private proxy text</html>", "text/html", "An intermediary refused the request."),
+    ],
+)
+async def test_write_denial_distinguishes_itflow_from_intermediary_without_retry(
+    content: bytes, content_type: str, message: str
+) -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(403, content=content, headers={"content-type": content_type})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "fake"})
+
+    assert calls == 1
+    assert caught.value.code is ErrorCode.UPSTREAM_DENIED
+    assert caught.value.message == message
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("success", [{}, {"success": None}, {"success": "weird"}])
 async def test_read_unknown_success_is_unavailable_not_rejected(success: dict[str, Any]) -> None:
     async def handler(_: httpx.Request) -> httpx.Response:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -31,6 +32,7 @@ logger = logging.getLogger("miautrix_itflow_mcp")
 ContextFactory = Callable[[Settings], AbstractAsyncContextManager[AppContext]]
 TransportRunner = Callable[[AppContext, Settings], Awaitable[None]]
 HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 10
+STDIO_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 10
 
 
 class _SignalState:
@@ -60,18 +62,75 @@ def _shutdown_signal_handlers(handler: Callable[[int, FrameType | None], None]) 
 
 async def _run_stdio(mcp: Any) -> None:
     task = asyncio.create_task(mcp.run_stdio_async())
+    stopped = asyncio.Event()
     state = _SignalState()
+    loop = asyncio.get_running_loop()
 
     def stop(sig: int, _frame: FrameType | None) -> None:
+        if state.received is not None:
+            # The graceful exit stack is already being run. A further signal
+            # explicitly requests an immediate process stop.
+            _flush_before_exit()
+            os._exit(1)
         state.received = sig
-        task.cancel()
+
+        def cancel_transport() -> None:
+            task.cancel()
+            stopped.set()
+
+        # signal.signal callbacks run on the interpreter's main thread, but
+        # Event.set alone does not wake asyncio's selector on every platform.
+        loop.call_soon_threadsafe(cancel_transport)
 
     with _shutdown_signal_handlers(stop):
+        signal_task = asyncio.create_task(stopped.wait())
         try:
-            await task
-        except asyncio.CancelledError:
-            if state.received is None:
-                raise
+            done, _pending = await asyncio.wait(
+                (task, signal_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done:
+                if state.received is not None:
+                    task.add_done_callback(_retrieve_task_exception)
+                    raise _StdioSignalStop
+                await task
+                return
+        finally:
+            signal_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await signal_task
+        # Do not await this task: the SDK's stdin reader is a blocking thread
+        # and asyncio.run() cannot join it. The caller must close the context
+        # and terminate the process after its resources have shut down.
+        task.add_done_callback(_retrieve_task_exception)
+        raise _StdioSignalStop
+
+
+class _StdioSignalStop(Exception):
+    """Internal signal used to close the service stack before os._exit."""
+
+
+def _retrieve_task_exception(task: asyncio.Task[None]) -> None:
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        task.exception()
+
+
+def _flush_before_exit() -> None:
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+
+
+async def _exit_stdio_after_signal(stack: AsyncExitStack) -> None:
+    exit_code = 0
+    try:
+        async with asyncio.timeout(STDIO_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS):
+            await stack.aclose()
+    except BaseException:
+        exit_code = 1
+    _flush_before_exit()
+    os._exit(exit_code)
 
 
 def _load_tls_context(settings: Settings) -> ssl.SSLContext | None:
@@ -244,21 +303,25 @@ def _run(
 
     async def serve() -> None:
         tls_context = _load_tls_context(settings)
-        async with factory(settings) as app:
-            if transport_runner is not None:
-                await transport_runner(app, settings)
-                return
-            from .server import create_server
+        async with AsyncExitStack() as stack:
+            app = await stack.enter_async_context(factory(settings))
+            try:
+                if transport_runner is not None:
+                    await transport_runner(app, settings)
+                    return
+                from .server import create_server
 
-            mcp = create_server(app)
-            if settings.transport == "stdio":
-                await _run_stdio(mcp)
-            else:
-                server = _create_http_server(mcp, settings, tls_context=tls_context)
-                with _shutdown_signal_handlers(
-                    lambda sig, frame: _stop_server_on_signal(server, sig, frame)
-                ):
-                    await server.serve()
+                mcp = create_server(app)
+                if settings.transport == "stdio":
+                    await _run_stdio(mcp)
+                else:
+                    server = _create_http_server(mcp, settings, tls_context=tls_context)
+                    with _shutdown_signal_handlers(
+                        lambda sig, frame: _stop_server_on_signal(server, sig, frame)
+                    ):
+                        await server.serve()
+            except _StdioSignalStop:
+                await _exit_stdio_after_signal(stack)
 
     asyncio.run(serve())
 
