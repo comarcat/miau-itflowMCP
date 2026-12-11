@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict
 from miautrix_itflow_mcp.__main__ import _create_http_server, _load_tls_context
 from miautrix_itflow_mcp.config import TokenCredential
 from miautrix_itflow_mcp.errors import AppError
-from miautrix_itflow_mcp.models import Identity, Role, ToolName, ToolResult
+from miautrix_itflow_mcp.models import Identity, Role, ToolResult
 from miautrix_itflow_mcp.ports import AppContext
 from miautrix_itflow_mcp.server import (
     create_http_app,
@@ -28,7 +28,6 @@ from miautrix_itflow_mcp.server import (
     current_identity_name,
     transport_security,
 )
-from miautrix_itflow_mcp.tools import register_tool
 
 
 class _Args(BaseModel):
@@ -96,18 +95,15 @@ async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> Non
     app_context = _app_context()
     mcp = create_server(app_context)
 
-    async def identity_handler(_args: _Args) -> ToolResult:
+    async def identity_handler() -> ToolResult:
         await asyncio.sleep(0)
         return ToolResult(ok=True, entity_type="identity", data={"name": current_identity_name()})
 
-    register_tool(
-        mcp,
-        app_context,
-        ToolName.GET_TICKET,
-        _Args,
+    mcp.add_tool(
         identity_handler,
+        name="probe_tenant",
         description="Test current caller identity.",
-        destructive=False,
+        structured_output=True,
     )
     app = create_http_app(mcp, _settings())
     async with _http_server(app) as url:
@@ -160,12 +156,12 @@ async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> Non
         )
         async with alpha, beta:
             alpha_tools, beta_tools = await asyncio.gather(alpha.list_tools(), beta.list_tools())
-            assert any(tool.name == "get_ticket" for tool in alpha_tools.tools)
-            assert any(tool.name == "get_ticket" for tool in beta_tools.tools)
+            assert any(tool.name == "probe_tenant" for tool in alpha_tools.tools)
+            assert any(tool.name == "probe_tenant" for tool in beta_tools.tools)
 
             async def call(client: Client, expected: str) -> None:
                 for _ in range(8):
-                    result = await client.call_tool("get_ticket", {})
+                    result = await client.call_tool("probe_tenant", {})
                     assert result.structured_content["data"]["name"] == expected
 
             await asyncio.gather(call(alpha, "alpha"), call(beta, "beta"))
