@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import httpx
@@ -970,16 +971,13 @@ class FakeITFlow:
         if start and due and due < start:
             return {}, "The due date is before the start date."
         if "project_budget_hours" in body:
-            raw = _escape_sql(body["project_budget_hours"])
-            try:
-                budget = float(raw) if raw and raw != "0" else None
-            except ValueError:
-                return (
-                    {},
-                    "project_budget_hours is the hours sold for it, such as 40 - "
-                    "or empty for no budget.",
-                )
-            if budget is not None and budget < 0:
+            # projects/project_model.php:48-54 and functions/project.php:268-274
+            raw_value = body["project_budget_hours"]
+            posted = (
+                str(raw_value).strip() if isinstance(raw_value, (str, int, float, bool)) else ""
+            )
+            budget = _project_budget_hours(posted)
+            if posted not in ("", "0") and budget is None:
                 return (
                     {},
                     "project_budget_hours is the hours sold for it, such as 40 - "
@@ -1621,6 +1619,19 @@ class FakeITFlow:
         if ticket and ticket.get("ticket_resolved_at"):
             return f"Ticket {cls._ticket_ref(ticket)} is resolved - reopen it to change its tasks."
         return ""
+
+
+_NUMERIC = re.compile(r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?")
+
+
+def _project_budget_hours(posted: str) -> float | None:
+    """functions/project.php:268-274: comma as decimal point, zero or less is NULL, two
+    decimals (half away from zero), capped at 999999."""
+    text = posted.replace(",", ".").strip()
+    if not text or not _NUMERIC.fullmatch(text) or float(text) <= 0:
+        return None
+    rounded = Decimal(repr(float(text))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return min(999999.0, float(rounded))
 
 
 def _escape_sql(value: Any) -> str:

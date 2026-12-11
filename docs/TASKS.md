@@ -19,8 +19,8 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress (falta la composición real) |
 | 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
-| 2.0 | Banco de pruebas común de las herramientas | Codex D | 1.2, 1.3, 1.4 | in_progress |
-| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | review |
+| 2.0 | Banco de pruebas común de las herramientas | Codex D + Sonnet | 1.2, 1.3, 1.4 | done |
+| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | in_progress |
 | 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
 | 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | in_progress |
 | 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | in_progress |
