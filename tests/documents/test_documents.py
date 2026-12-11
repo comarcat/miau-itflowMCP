@@ -165,9 +165,11 @@ def _create_case(kit: ToolKit) -> MutationCase:
                 "A new operation intentionally creates another document; same-id replay is tested."
             ),
             "coerced_arguments": (
-                "Every PHP normalization is applied before the POST (line endings, trim, and "
-                "strip_tags hazards); invalid transformations are refused, so no accepted "
-                "argument remains that ITFlow can silently coerce."
+                "document_model.php:5,14 routes names/descriptions through escapeSql(); "
+                "functions/sanitize.php:22-40 strips tags and trims them. The tool normalizes "
+                "safe whitespace and refuses tag-changing values; documents/create.php:14 "
+                "normalizes Markdown line endings before storage, so no accepted value is "
+                "silently changed by ITFlow."
             ),
             "hidden_states": ("Creation has no existing hidden entity or state-dependent refusal."),
             "embedded_seed": "A document result has no nested project or ticket items.",
@@ -298,8 +300,11 @@ def _update_case(kit: ToolKit) -> MutationCase:
                 "Updates do not create entities; retry reconciliation compares stored fields."
             ),
             "coerced_arguments": (
-                "Accepted values are normalized before POST; rich-text Markdown and strip_tags "
-                "changes are refused, so no accepted update field remains silently coerced."
+                "document_model.php:5,14 routes names/descriptions through escapeSql(); "
+                "functions/sanitize.php:22-40 strips tags and trims them. The tool normalizes "
+                "safe whitespace and refuses tag-changing values; documents/update.php:72-77 "
+                "normalizes Markdown line endings before storage, so no accepted value is "
+                "silently changed by ITFlow."
             ),
             "embedded_seed": "A document result has no nested project or ticket items.",
         },
@@ -865,6 +870,86 @@ async def test_out_of_scope_client_document_is_not_identified_as_unsupported(tmp
         assert result.error.message == "The requested entity was not found."
         assert after == before
         assert "Hidden content marker" not in result.model_dump_json()
+
+
+@pytest.mark.anyio
+async def test_update_client_mismatch_is_not_found_even_when_requested_value_is_satisfied(
+    kit: ToolKit,
+) -> None:
+    document = kit.fake.seed_document(
+        document_id=890,
+        document_name="Visible internal guide",
+        document_client_id=0,
+        document_markdown="Body",
+    )
+    arguments = {
+        "client_id": 17,
+        "name": document["document_name"],
+    }
+    mismatch = await kit.call(
+        "update_document",
+        document_id=document["document_id"],
+        operation_id=_operation(),
+        **arguments,
+    )
+    missing = await kit.call(
+        "update_document",
+        document_id=999890,
+        operation_id=_operation(),
+        **arguments,
+    )
+    assert not mismatch.ok and mismatch.error and mismatch.error.code is ErrorCode.NOT_FOUND
+    assert mismatch.model_dump_json(exclude={"operation_id"}) == missing.model_dump_json(
+        exclude={"operation_id"}
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["archived", "rich_text", "no_change"])
+async def test_out_of_scope_document_state_is_hidden_like_a_missing_document(
+    tmp_path: Any, state: str
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role="orchestrator",
+        scopes={"client_ids": [0], "project_ids": [71], "ticket_ids": [701]},
+    ) as kit:
+        row_args: dict[str, Any] = {
+            "document_id": 891,
+            "document_name": "Hidden document fixture",
+            "document_description": "Hidden detail fixture",
+            "document_client_id": 17,
+            "document_markdown": "Original Markdown",
+        }
+        arguments: dict[str, Any] = {"name": "Changed hidden document"}
+        if state == "archived":
+            row_args["document_archived_at"] = "2026-12-01 00:00:00"
+        elif state == "rich_text":
+            row_args.update(document_markdown=None, document_content="<p>Hidden rich text</p>")
+            arguments = {"markdown": "# Replacement"}
+        else:
+            arguments = {"name": row_args["document_name"]}
+        hidden = kit.fake.seed_document(**row_args)
+        call_args = {"client_id": 17, **arguments}
+        hidden_result = await kit.call(
+            "update_document",
+            document_id=hidden["document_id"],
+            operation_id=_operation(),
+            **call_args,
+        )
+        missing_result = await kit.call(
+            "update_document",
+            document_id=999891,
+            operation_id=_operation(),
+            **call_args,
+        )
+        assert not hidden_result.ok and hidden_result.error
+        assert hidden_result.error.code is ErrorCode.NOT_FOUND
+        assert hidden_result.model_dump_json(exclude={"operation_id"}) == (
+            missing_result.model_dump_json(exclude={"operation_id"})
+        )
+        assert "Hidden detail fixture" not in hidden_result.model_dump_json()
+        assert "Hidden rich text" not in hidden_result.model_dump_json()
 
 
 @pytest.mark.anyio

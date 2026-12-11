@@ -1108,6 +1108,33 @@ async def test_strip_tags_only_on_the_columns_where_php_uses_escape_sql():
 
 
 @pytest.mark.anyio
+async def test_document_create_matches_php_empty_and_strip_tags_for_names():
+    f = FakeITFlow()
+    async with api(f) as c:
+        zero = await c.post(
+            "/api/v1/documents/create.php",
+            json={"client_id": 0, "document_name": "0", "document_content": "body"},
+        )
+        assert zero.status_code == 200
+        assert zero.json()["success"] == "False"
+        assert f.rows["documents"] == []
+
+        created = await c.post(
+            "/api/v1/documents/create.php",
+            json={
+                "client_id": 0,
+                "document_name": "Guide <unfinished",
+                "document_description": "Comparison a < b",
+                "document_content": "body",
+            },
+        )
+        assert created.json()["success"] == "True"
+        row = f.rows["documents"][0]
+        assert row["document_name"] == "Guide"
+        assert row["document_description"] == "Comparison a < b"
+
+
+@pytest.mark.anyio
 async def test_every_write_to_an_existing_row_moves_its_updated_at_column():
     """MySQL ``ON UPDATE current_timestamp()`` (db.sql): the kit's expected_updated_at checks
     rely on the fake moving the column on each write, whatever the endpoint."""

@@ -99,8 +99,9 @@ class _CreateArgs(BaseModel):
         min_length=1,
         max_length=_MAX_MARKDOWN_CHARS,
         description=(
-            "Markdown content, at most 1,000,000 characters. Images and active or "
-            "remote-loading HTML are refused."
+            "Markdown content, at most 1,000,000 characters. Images and raw HTML tags with "
+            "attributes (including <word ...> inside code blocks) are refused; use links or "
+            "Markdown text without HTML tags."
         ),
     )
     operation_id: OperationId = Field(
@@ -156,8 +157,9 @@ class _UpdateArgs(BaseModel):
         default=None,
         max_length=_MAX_MARKDOWN_CHARS,
         description=(
-            "Replacement Markdown (may be empty to clear content); images and active or "
-            "remote-loading HTML are refused."
+            "Replacement Markdown (may be empty to clear content). Images and raw HTML tags "
+            "with attributes (including <word ...> inside code blocks) are refused; use links "
+            "or Markdown text without HTML tags."
         ),
     )
     description: StrictStr | None = Field(
