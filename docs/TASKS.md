@@ -20,7 +20,7 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
 | 2.0 | Banco de pruebas común de las herramientas | Codex D + Sonnet | 1.2, 1.3, 1.4 | done |
-| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | in_progress |
+| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | done |
 | 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
 | 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | done |
 | 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | in_progress |
@@ -116,8 +116,8 @@ El tope del apagado con SQLite ocupado se corrigió en `9dde02b`. Faltan dos pru
 ## Fase 2 — Herramientas (en paralelo)
 
 ### 2.1 Proyectos y clientes — Codex A
-- [ ] `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`
-- [ ] `create_project`, `update_project`, `apply_project_template`
+- [x] `list_clients`, `list_projects`, `get_project`, `list_project_tickets`, `get_project_status`
+- [x] `create_project`, `update_project`, `apply_project_template`
 
 Cubre A02, A04 y A09.
 
