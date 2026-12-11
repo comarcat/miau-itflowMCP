@@ -314,7 +314,6 @@ def activate(system: System, release: Path) -> None:
     try:
         system.run(["systemctl", "start", SERVICE])
         system.health(system.p.etc / "network.env")
-        system.run(["systemctl", "enable", SERVICE])
     except BaseException as exc:
         try:
             system.stop_and_drain(database_path(system))
