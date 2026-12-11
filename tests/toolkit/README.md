@@ -50,8 +50,7 @@ operation id; `only="lost_after"` (or `"lost_after:1"`) runs one. The case is a 
   write as MySQL `ON UPDATE current_timestamp()` does (`fakes_selftest` checks it).
 - Annotations: every case checks `readOnlyHint` false and `destructiveHint` equal to
   `tests/toolkit/annotations.py`, one table for all 26 tools (reads: `readOnlyHint` true, never
-  destructive). ARCHITECTURE.md does not state the destructive hint of any tool, so the table
-  follows the rule written in `register_tool` and leaves `apply_project_template` unchecked.
+  destructive). The table follows the rule in `docs/ARCHITECTURE.md`.
 - Optional: `spoof_arguments` (a `client_id` that must not widen scope), `unsatisfied_arguments`,
   `unsatisfied_posts`, `unsatisfied_body_keys`, `mismatch_arguments`, `declared_fields`
   (allowed keys in `data`), `reconciliation_supported=False` (then `outcome_unknown` is the only

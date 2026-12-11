@@ -1,16 +1,14 @@
 """One table of the MCP annotations every tool must publish.
 
-ARCHITECTURE.md does not state the destructive hint of any tool, so this table follows the
-only written rule, the docstring of ``register_tool`` (``tools/__init__.py``): destructive
-is true for mutation tools that update or resolve existing records; creation and
-append-only tools, and every read, are false. ``None`` means the rule does not decide and
-the value is not checked (``apply_project_template`` adds tickets to an existing project).
-Change a value here only together with that rule or with ARCHITECTURE.md.
+The rule is in docs/ARCHITECTURE.md (section on tools) and in ``register_tool``: destructive
+is true for tools that update, complete or resolve existing records, and for
+``apply_project_template``, which raises many tickets at once and cannot be undone here.
+Creation and append-only tools, and every read, are false. Change both together.
 """
 
 from __future__ import annotations
 
-EXPECTED_DESTRUCTIVE: dict[str, bool | None] = {
+EXPECTED_DESTRUCTIVE: dict[str, bool] = {
     "itflow_health": False,
     "list_clients": False,
     "list_projects": False,
@@ -19,7 +17,7 @@ EXPECTED_DESTRUCTIVE: dict[str, bool | None] = {
     "get_project_status": False,
     "create_project": False,
     "update_project": True,
-    "apply_project_template": None,
+    "apply_project_template": True,
     "get_ticket": False,
     "create_work_package": False,
     "update_work_package": True,
