@@ -285,19 +285,31 @@ class HttpxITFlowApi:
             certificate_error = False
             decoding_error = False
             try:
+                request_deadline = min(
+                    deadline, asyncio.get_running_loop().time() + self._total_timeout
+                )
                 safe_params = {
                     key: value for key, value in params.items() if key.lower() != "api_key"
                 }
                 request = self._client.build_request("GET", endpoint.value, params=safe_params)
-                await _acquire_request_slot(deadline)
+                await _acquire_request_slot(request_deadline)
                 try:
                     document_budget = (
                         _MAX_DOCUMENT_LIST_BYTES - byte_counter[0]
                         if byte_counter is not None
                         else None
                     )
+                    if document_budget is not None and document_budget <= 0:
+                        raise AppError(
+                            ErrorCode.PRECONDITION_FAILED,
+                            "The document listing reached its response-size limit; narrow the "
+                            "search or read one document.",
+                        )
                     response = await self._send_bounded(
-                        request, deadline, max_bytes=document_budget
+                        request,
+                        request_deadline,
+                        max_bytes=document_budget,
+                        byte_counter=byte_counter,
                     )
                 finally:
                     _REQUEST_SLOTS.release()
@@ -348,14 +360,6 @@ class HttpxITFlowApi:
         byte_counter: list[int] | None = None,
     ) -> list[dict[str, Any]]:
         response = await self._get_until(endpoint, params, deadline, byte_counter)
-        if byte_counter is not None:
-            byte_counter[0] += len(response.content)
-            if byte_counter[0] > _MAX_DOCUMENT_LIST_BYTES:
-                raise AppError(
-                    ErrorCode.PRECONDITION_FAILED,
-                    "The document listing reached its response-size limit; narrow the search or "
-                    "read one document.",
-                )
         payload = self._decode(response)
         success = payload.get("success")
         if self._is_false(success):
@@ -420,6 +424,7 @@ class HttpxITFlowApi:
         deadline: float | None = None,
         *,
         max_bytes: int | None = None,
+        byte_counter: list[int] | None = None,
     ) -> httpx.Response:
         end = (
             deadline
@@ -428,10 +433,16 @@ class HttpxITFlowApi:
         )
         async with asyncio.timeout_at(end):
             response = await self._client.send(request, stream=True)
-            return await self._read_bounded_response(response, max_bytes=max_bytes)
+            return await self._read_bounded_response(
+                response, max_bytes=max_bytes, byte_counter=byte_counter
+            )
 
     async def _read_bounded_response(
-        self, response: httpx.Response, *, max_bytes: int | None = None
+        self,
+        response: httpx.Response,
+        *,
+        max_bytes: int | None = None,
+        byte_counter: list[int] | None = None,
     ) -> httpx.Response:
         chunks: list[bytes] = []
         size = 0
@@ -439,8 +450,12 @@ class HttpxITFlowApi:
             _MAX_RESPONSE_BYTES if max_bytes is None else min(_MAX_RESPONSE_BYTES, max_bytes)
         )
         try:
-            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+            async for chunk in response.aiter_bytes(
+                chunk_size=min(64 * 1024, response_limit)
+            ):
                 size += len(chunk)
+                if byte_counter is not None:
+                    byte_counter[0] += len(chunk)
                 if size > response_limit:
                     await response.aclose()
                     if max_bytes is not None and max_bytes <= _MAX_RESPONSE_BYTES:

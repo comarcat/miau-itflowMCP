@@ -308,6 +308,66 @@ async def test_document_listing_stops_streaming_at_remaining_byte_budget(monkeyp
 
 
 @pytest.mark.anyio
+async def test_document_listing_charges_transient_response_bytes(monkeypatch) -> None:
+    monkeypatch.setattr(client_module, "_MAX_DOCUMENT_LIST_BYTES", 100)
+    calls = 0
+    consumed = 0
+
+    class TransientStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal consumed
+            chunk = b"x" * 60
+            consumed += len(chunk)
+            yield chunk
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            503, headers={"content-type": "text/plain"}, stream=TransientStream()
+        )
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(handler), jitter=lambda _low, _high: 0
+    ) as api:
+        with pytest.raises(AppError, match="document listing reached its response-size limit"):
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    assert calls == 2
+    # HTTPX can receive one yielded transport chunk past the remaining budget, but
+    # the client debits it and refuses before issuing a third request.
+    assert consumed <= 160
+
+
+@pytest.mark.anyio
+async def test_listing_attempt_uses_the_shorter_request_deadline() -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.08)
+        return httpx.Response(200, json={"success": True, "data": []})
+
+    started = asyncio.get_running_loop().time()
+    async with HttpxITFlowApi(
+        configured_settings(itflow_timeout_seconds=0.05),
+        transport=transport_for(handler),
+        jitter=lambda _low, _high: 0,
+        sleep=no_sleep,
+    ) as api:
+        api._total_timeout = 0.05
+        with pytest.raises(AppError) as caught:
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert caught.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert calls > 1
+    assert elapsed < 0.35
+
+
+@pytest.mark.anyio
 async def test_other_false_read_is_rejected_without_upstream_message() -> None:
     async def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"success": "False", "message": "secret upstream detail"})
