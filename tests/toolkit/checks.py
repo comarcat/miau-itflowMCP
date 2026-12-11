@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from decimal import Decimal
 from typing import Any, NoReturn
 
 import httpx
@@ -871,6 +873,21 @@ async def restart_between_attempts(
         _expect(len(_posts(kit)) == posts, "restart", "a POST was repeated after the restart")
 
 
+def _alter(value: Any) -> Any:
+    """A different value of the same kind, for the 'ITFlow stored something else' check."""
+    if value is None:
+        return "~"
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        return "~" + value + "~"
+    if isinstance(value, int | Decimal):
+        return value + 1
+    if isinstance(value, float) and math.isfinite(value):
+        return value + 1.0
+    raise TypeError(f"cannot alter a stored {type(value).__name__} value ({value!r:.20})")
+
+
 @contextmanager
 def _after_write(
     fake: FakeITFlow,
@@ -880,6 +897,7 @@ def _after_write(
     *,
     field: str | None = None,
     seen: set[str] | None = None,
+    report: dict[str, str] | None = None,
 ) -> Iterator[None]:
     """Change what ITFlow stored right after one POST.
 
@@ -915,11 +933,14 @@ def _after_write(
                     if mode == "record" and seen is not None:
                         seen.add(column)
                     elif mode == "field" and column == field:
-                        value = row[column]
-                        if isinstance(value, str):
-                            row[column] = "~" + value + "~"
-                        elif isinstance(value, int) and not isinstance(value, bool):
-                            row[column] = value + 1
+                        try:
+                            row[column] = _alter(row[column])
+                        except TypeError as exc:
+                            if report is not None:
+                                report[column] = str(exc)
+                        else:
+                            if report is not None:
+                                report[column] = ""
         return result
 
     fake._write = wrapper  # type: ignore[method-assign]
@@ -967,8 +988,20 @@ async def verify_compares_fields(
         _reset(kit.fake)
         isolated = _fresh(case)
         isolated.seed(kit.fake)
-        with _after_write(kit.fake, selected, nth, "field", field=field):
+        report: dict[str, str] = {}
+        with _after_write(kit.fake, selected, nth, "field", field=field, report=report):
             result = await kit.call(isolated.tool, **_args(isolated))
+        _expect(
+            field in report,
+            "kit-error",
+            f"KIT problem, not the tool: the stored field {field!r} was never altered "
+            "(it vanished between the recording run and this one)",
+        )
+        _expect(
+            not report[field],
+            "kit-error",
+            f"KIT problem, not the tool: the kit cannot alter field {field!r}: {report[field]}",
+        )
         tag = f"verify-fields:{step_index}:{field}"
         _expect(
             result.ok and result.verification is Verification.PENDING,
