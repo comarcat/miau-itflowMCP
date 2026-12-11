@@ -15,6 +15,15 @@ import tempfile
 from pathlib import Path
 
 _BACKUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.sqlite3\Z")
+_HASH_CHUNK_SIZE = 1024 * 1024
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(_HASH_CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _state_paths(state_dir: Path, database: Path) -> tuple[Path, Path]:
@@ -93,7 +102,7 @@ def _backup(state: Path, database: Path, name: str) -> dict[str, object]:
             source.backup(target)
         os.chmod(temp, 0o600)
         _integrity(temp)
-        digest = hashlib.sha256(temp.read_bytes()).hexdigest()
+        digest = _sha256_file(temp)
         os.replace(temp, destination)
         os.chmod(destination, 0o600)
         return {"missing": False, "name": name, "schema": source_schema, "sha256": digest}
@@ -107,7 +116,7 @@ def _checked_backup(state: Path, name: str, digest: str) -> Path:
     path = state / "backups" / name
     if not _regular_file(path):
         raise FileNotFoundError(name)
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    actual = _sha256_file(path)
     if actual != digest:
         raise ValueError("Backup checksum mismatch.")
     _integrity(path)

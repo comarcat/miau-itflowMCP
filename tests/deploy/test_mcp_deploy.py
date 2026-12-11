@@ -8,12 +8,14 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from deploy.database_helper import _HASH_CHUNK_SIZE, _sha256_file  # noqa: E402
 from deploy.database_helper import _parser as database_helper_parser  # noqa: E402
 from deploy.mcp_deploy import (  # noqa: E402
     DeployError,
@@ -29,6 +31,38 @@ from deploy.mcp_deploy import (  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "src"))
 from miautrix_itflow_mcp.__main__ import _parser as server_parser  # noqa: E402
+
+
+def test_database_hash_streams_a_large_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = tmp_path / "large-backup.sqlite3"
+    payload.write_bytes(os.urandom(_HASH_CHUNK_SIZE * 3 + 17))
+    read_sizes: list[int] = []
+    expected = hashlib.sha256(payload.read_bytes()).hexdigest()
+    original_open = Path.open
+
+    class TrackingReader:
+        def __init__(self, wrapped: Any) -> None:
+            self.wrapped = wrapped
+
+        def __enter__(self) -> TrackingReader:
+            return self
+
+        def __exit__(self, *args: Any) -> Any:
+            return self.wrapped.__exit__(*args)
+
+        def read(self, size: int) -> bytes:
+            read_sizes.append(size)
+            return self.wrapped.read(size)
+
+    def tracked_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        stream = original_open(path, *args, **kwargs)
+        return TrackingReader(stream) if path == payload else stream
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+    assert _sha256_file(payload) == expected
+    assert read_sizes and max(read_sizes) == _HASH_CHUNK_SIZE
 
 
 def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
