@@ -10,7 +10,6 @@ Este procedimiento es para el LXC Debian 13 que comparte ITFlow de producción. 
 
 ```bash
 ssh -t admin@LXC_HOST
-sudo python3 -I /opt/miautrix-itflow-mcp-release/deploy/mcp_deploy.py preflight
 ```
 
 `preflight` no modifica el servidor y prueba las opciones de aislamiento de systemd. Si faltan paquetes, instálelos y repita:
@@ -38,6 +37,8 @@ scp -r dist/miautrix-itflow-mcp-release admin@LXC_HOST:/home/admin/
 **Dónde:** sesión SSH del paso 1. Use el nombre real de la carpeta copiada. Primero confirme que las tres rutas del ejemplo coinciden con este servidor:
 
 ```bash
+cd /home/admin/miautrix-itflow-mcp-release/deploy
+sudo python3 -I mcp_deploy.py preflight
 sudo install -d -o root -g root -m 0750 /etc/miautrix-itflow-mcp
 sudo install -o root -g root -m 0600 /home/admin/miautrix-itflow-mcp-release/deploy/server.env.example /etc/miautrix-itflow-mcp/server.env
 sudoedit /etc/miautrix-itflow-mcp/server.env
@@ -73,9 +74,12 @@ La key actual vence al inicio del **2026-12-31**; desde ese instante deja de fun
 
 ```bash
 sudo -u miautrix-itflow-mcp /opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp new-token
-sudo -u miautrix-itflow-mcp install -m 0600 /dev/null /var/lib/miautrix-itflow-mcp/identities.toml
+sudo -u miautrix-itflow-mcp touch /var/lib/miautrix-itflow-mcp/identities.toml
+sudo -u miautrix-itflow-mcp chmod 0600 /var/lib/miautrix-itflow-mcp/identities.toml
 sudoedit /var/lib/miautrix-itflow-mcp/identities.toml
 ```
+
+`touch` conserva el contenido si el archivo ya existe; añada el nuevo bloque `[[identity]]` al final sin reemplazar las identidades existentes. `new-token` ya imprime el hash que se pega en `token_sha256`.
 
 Ejemplo TOML completo. Sustituya cada hash ficticio por el `sha256` que imprimió `new-token` y ajuste IDs revisados; no reutilice un token entre clientes.
 
@@ -321,12 +325,14 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py sta
 Para volver a la versión anterior:
 
 ```bash
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py rollback
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py rollback --yes
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 ```
 
-El primer rollback muestra qué operaciones se perderían si el esquema cambió. Revise ese aviso antes de repetir con `--yes`: se restaura la copia de la base de esa versión y se pierden las operaciones/auditoría y las claves de duplicado posteriores. Conserve la copia de la base actual para conciliación manual. Si falla la recuperación del release o de la DB, el error indica qué estado quedó y el siguiente comando; no borre copias.
+El primer rollback muestra qué operaciones se perderían si el esquema cambió y se detiene antes de cambiar nada. Revise el aviso y el estado; repita con `--yes` solo si acepta restaurar la base de esa versión y perder las operaciones/auditoría y claves de duplicado posteriores. Conserve la copia de la base actual para conciliación manual. Si falla la recuperación del release o de la DB, el error indica qué estado quedó y el siguiente comando; no borre copias.
 
 ## 11. Backup y restauración
 

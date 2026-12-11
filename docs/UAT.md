@@ -58,7 +58,7 @@ Después del backup y G5, el owner limita las identidades a un proyecto interno 
 | A07 | Solicitar gate de tarea piloto; comprobar bloqueo pendiente; aprobar en UI humana y volver a leer. | pendiente impide completar; aprobación humana habilita | Estado UI y salida MCP. | Owner aprobador y operador | El owner conserva o corrige la aprobación desde ITFlow; no aprobar por MCP. |  |
 | A08 | Crear y actualizar documento interno vinculado al ticket piloto. | documento interno y referencia al ticket; versión previa conservada | Captura e historial de versiones UI. | Owner y operador | Conciliar manualmente en ITFlow; no eliminar versiones por MCP. |  |
 | A16 | En Claude Code, Codex y Hermes, probar lectura y una escritura permitida por rol; probar una escritura prohibida por rol. | Claude, Codex y Hermes prueban lectura/escritura según rol; Windmill solo si cliente disponible | Cliente, rol, resultados y auditoría redactada. | Owner y operador | Conciliar manualmente en ITFlow; MCP no borra. |  |
-| A18 | Tras A05/A08, revisar notas, documentos, alcance y eventos potenciales; no usar contactos. | sin divulgación pública ni cruce de datos; efectos potenciales conocidos | Eventos y auditoría redactada. | Owner y operador | No divulgar; corregir manualmente efectos con el owner. |  |
+| A18 | Tras A05/A08, revisar notas, documentos, alcance y eventos potenciales; no usar contactos. | sin divulgación pública ni exposición cruzada; efectos documentados | Eventos y auditoría redactada. | Owner y operador | No divulgar; corregir manualmente efectos con el owner. |  |
 
 Al terminar la ventana, restaure `MCP_READ_ONLY=true` y confirme estado del servicio. No interprete éxito de un POST como aprobación humana ni como cierre.
 
