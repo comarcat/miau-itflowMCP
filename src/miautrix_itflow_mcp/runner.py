@@ -250,11 +250,15 @@ class OperationRunner:
                             identity.name, operation_id
                         )
                 except Exception:
-                    history_error = AppError(
-                        ErrorCode.INTERNAL,
-                        "Operation history is unavailable. No request was sent; retry safely "
-                        "with the same operation ID.",
-                        retryable=True,
+                    history_error = (
+                        _unknown_error()
+                        if str(prior["status"]) == "unknown"
+                        else AppError(
+                            ErrorCode.INTERNAL,
+                            "Operation history is unavailable. No request was sent; retry safely "
+                            "with the same operation ID.",
+                            retryable=True,
+                        )
                     )
                     await self._audit_before_deadline(
                         replay_deadline,
@@ -301,7 +305,12 @@ class OperationRunner:
                         with contextlib.suppress(Exception):
                             async with asyncio.timeout_at(replay_deadline):
                                 unknown = await _unknown_for_last_step(
-                                    self.database, identity.name, operation_id, plan
+                                    self.database,
+                                    identity,
+                                    self.policy,
+                                    tool,
+                                    operation_id,
+                                    plan,
                                 )
                     await self._audit_before_deadline(
                         replay_deadline,
@@ -664,7 +673,12 @@ class OperationRunner:
                     )
                     if step_state == "succeeded":
                         final = await _stored_step_entity(
-                            self.database, identity.name, operation_id, step.name
+                            self.database,
+                            identity,
+                            self.policy,
+                            tool,
+                            operation_id,
+                            step.name,
                         )
                         if final is not None:
                             warnings = _clean((*warnings, *final.warnings))
@@ -682,12 +696,14 @@ class OperationRunner:
                                     "Do not retry with a new operation ID.",
                                 ) from None
                             raise await _unknown_after(
-                                self.database, identity.name, operation_id
+                                self.database, identity, self.policy, tool, operation_id
                             ) from None
                         except Exception:
                             found = None
                         if found is None:
-                            raise await _unknown_after(self.database, identity.name, operation_id)
+                            raise await _unknown_after(
+                                self.database, identity, self.policy, tool, operation_id
+                            )
                         final = found
                         confirmed = found if step is plan.steps[-1] else None
                         warnings = _clean((*warnings, *found.warnings))
@@ -733,7 +749,7 @@ class OperationRunner:
                         with contextlib.suppress(Exception):
                             await self.database.set_status(identity.name, operation_id, "unknown")
                         raise await _unknown_after(
-                            self.database, identity.name, operation_id
+                            self.database, identity, self.policy, tool, operation_id
                         ) from exc
                     except BaseException:
                         with contextlib.suppress(Exception):
@@ -864,7 +880,7 @@ class OperationRunner:
                     verification=Verification.PENDING,
                     warnings=_clean((*warnings, *confirmed.warnings, WARNING_UNRECORDED)),
                 )
-            error = await _unknown_after(self.database, identity.name, operation_id)
+            error = await _unknown_after(self.database, identity, self.policy, tool, operation_id)
             return ToolResult.failure(error, operation_id, warnings)
         finally:
             # The initial attempt audit was committed atomically with reservation.
@@ -1140,11 +1156,29 @@ def _audit_outcome(error: AppError) -> str:
 
 
 async def _stored_step_entity(
-    database: Database, identity: str, op_id: str, name: str
+    database: Database,
+    identity: Identity,
+    policy: Policy,
+    tool: ToolName,
+    op_id: str,
+    name: str,
 ) -> VerifiedEntity | None:
-    row = await database.step_result(identity, op_id, name)
+    operation = await database.lookup(identity.name, op_id)
+    row = await database.step_result(identity.name, op_id, name)
     if row is None:
         return None
+    if operation is None:
+        raise _unknown_error()
+    saved_scope = _scope_from_record(operation)
+    entity_scope = _stored_entity_scope(
+        row.get("data") or {}, saved_scope, row.get("entity_id"), tool
+    )
+    try:
+        policy.authorize_scope(identity, tool, saved_scope)
+        policy.authorize_scope(identity, tool, entity_scope)
+    except AppError:
+        # Preserve the operation's unknown state without disclosing its stored entity.
+        raise _unknown_error() from None
     return VerifiedEntity(
         int(row["entity_id"] or 0),
         row["data"] or {},
@@ -1153,24 +1187,86 @@ async def _stored_step_entity(
     )
 
 
-async def _unknown_after(database: Database, identity: str, op_id: str) -> AppError:
+async def _unknown_after(
+    database: Database,
+    identity: Identity,
+    policy: Policy,
+    tool: ToolName,
+    op_id: str,
+) -> AppError:
     """An ``outcome_unknown`` error that names the latest written entity and its step."""
-    row = await database.last_step_result(identity, op_id)
+    operation = await database.lookup(identity.name, op_id)
+    row = await database.last_step_result(identity.name, op_id)
     if row is None or not row["entity_id"]:
+        return _unknown_error()
+    if operation is None:
+        return _unknown_error()
+    saved_scope = _scope_from_record(operation)
+    entity_scope = _stored_entity_scope(
+        row.get("data") or {}, saved_scope, row.get("entity_id"), tool
+    )
+    try:
+        policy.authorize_scope(identity, tool, saved_scope)
+        policy.authorize_scope(identity, tool, entity_scope)
+    except AppError:
         return _unknown_error()
     return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), row["step_name"])
 
 
 async def _unknown_for_last_step(
-    database: Database, identity: str, op_id: str, plan: Plan
+    database: Database,
+    identity: Identity,
+    policy: Policy,
+    tool: ToolName,
+    op_id: str,
+    plan: Plan,
 ) -> AppError:
     """Expose a known ID during failed replay preparation only for the plan's final step."""
     if not plan.steps:
         return _unknown_error()
-    row = await database.last_step_result(identity, op_id)
+    operation = await database.lookup(identity.name, op_id)
+    row = await database.last_step_result(identity.name, op_id)
     if row is None or row["step_name"] != plan.steps[-1].name or not row["entity_id"]:
         return _unknown_error()
+    if operation is None:
+        return _unknown_error()
+    saved_scope = _scope_from_record(operation)
+    entity_scope = _stored_entity_scope(
+        row.get("data") or {}, saved_scope, row.get("entity_id"), tool
+    )
+    try:
+        policy.authorize_scope(identity, tool, saved_scope)
+        policy.authorize_scope(identity, tool, entity_scope)
+    except AppError:
+        return _unknown_error()
     return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), str(row["step_name"]))
+
+
+def _stored_entity_scope(
+    data: Mapping[str, Any], saved_scope: Scope, entity_id: Any, tool: ToolName
+) -> Scope:
+    """Reconstruct the scope of a stored entity without trusting the plan arguments."""
+    client_id = data.get(
+        "project_client_id",
+        data.get(
+            "ticket_client_id",
+            data.get("document_client_id", data.get("client_id", saved_scope.client_id)),
+        ),
+    )
+    if not isinstance(client_id, int) or isinstance(client_id, bool) or client_id < 0:
+        client_id = saved_scope.client_id
+    project_id = data.get("project_id", data.get("ticket_project_id", saved_scope.project_id))
+    ticket_id = data.get(
+        "ticket_id",
+        data.get("ticket_reply_ticket_id", saved_scope.ticket_id),
+    )
+    if tool is ToolName.CREATE_PROJECT and project_id is None:
+        project_id = entity_id
+    if not isinstance(project_id, int) or isinstance(project_id, bool) or project_id <= 0:
+        project_id = None if project_id is None else saved_scope.project_id
+    if not isinstance(ticket_id, int) or isinstance(ticket_id, bool) or ticket_id <= 0:
+        ticket_id = None if ticket_id is None else saved_scope.ticket_id
+    return Scope(client_id=client_id, project_id=project_id, ticket_id=ticket_id)
 
 
 def _unknown_error(entity: VerifiedEntity | None = None, step_name: str | None = None) -> AppError:

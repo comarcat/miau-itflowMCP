@@ -199,8 +199,13 @@ async def test_denied_and_unauthenticated_calls_are_audited(tmp_path):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure_point", ["lookup", "step_history"])
-async def test_unavailable_operation_history_is_not_reported_as_unknown(tmp_path, failure_point):
+@pytest.mark.parametrize(
+    ("failure_point", "stored_status"),
+    [("lookup", "missing"), ("step_history", "failed"), ("step_history", "unknown")],
+)
+async def test_unavailable_operation_history_is_not_misreported(
+    tmp_path, failure_point, stored_status
+):
     api = API()
     db = Database(tmp_path / f"history-{failure_point}.sqlite")
     await db.start()
@@ -222,13 +227,19 @@ async def test_unavailable_operation_history_is_not_reported_as_unknown(tmp_path
                 "audit_key": "history-seed",
             },
         )
-        await db.set_status("fake-orchestrator", "history-op", "failed", retryable=1)
+        await db.set_status(
+            "fake-orchestrator",
+            "history-op",
+            stored_status,
+            retryable=1,
+        )
 
         async def broken_history(*args, **kwargs):
             raise sqlite3.OperationalError("synthetic history failure")
 
         db.has_attempted_step = broken_history
     else:
+
         async def broken_lookup(*args, **kwargs):
             raise sqlite3.OperationalError("synthetic lookup failure")
 
@@ -241,10 +252,14 @@ async def test_unavailable_operation_history_is_not_reported_as_unknown(tmp_path
         lambda identity, ref: asyncio.sleep(0, result=build_plan(api)),
     )
     assert not result.ok
-    assert result.error.code is ErrorCode.INTERNAL
-    assert result.error.retryable is True
-    assert "No request was sent" in result.error.message
-    assert "same operation ID" in result.error.message
+    if stored_status == "unknown":
+        assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+        assert result.error.retryable is False
+    else:
+        assert result.error.code is ErrorCode.INTERNAL
+        assert result.error.retryable is True
+        assert "No request was sent" in result.error.message
+        assert "same operation ID" in result.error.message
     assert api.posts == 0
     await runner.shutdown()
     await db.close()
@@ -921,7 +936,9 @@ async def test_last_written_entity_does_not_invent_id_zero(tmp_path):
         },
     )
     await db.set_step("fake-orchestrator", "zero-id", "create", "written", 0, {})
-    error = await _unknown_after(db, "fake-orchestrator", "zero-id")
+    error = await _unknown_after(
+        db, runner.identities.current(), runner.policy, ToolName.CREATE_PROJECT, "zero-id"
+    )
     assert "Known entity ID" not in error.message
     await runner.shutdown()
     await db.close()
@@ -1346,9 +1363,7 @@ async def test_precheck_refusal_reports_failed_audit_persistence(tmp_path, monke
 
         return build_plan(api, precheck=precheck)
 
-    result = await runner.mutate(
-        ToolName.CREATE_PROJECT, "precheck-audit-fail", {"v": 1}, prepare
-    )
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "precheck-audit-fail", {"v": 1}, prepare)
     assert not result.ok
     assert result.error.code is ErrorCode.INTERNAL
     assert "audit record could not be saved" in result.error.message
