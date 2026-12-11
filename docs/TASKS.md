@@ -162,7 +162,7 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [ ] El owner crea el certificado de origen en Cloudflare para `mcp-flow.miautrix.tech`, 730 días, y coloca los dos PEM en el contenedor (D-23). El token de Cloudflare ya no se necesita
 - [ ] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
-- [ ] Smoke tests con Claude, Codex y Hermes; Windmill solo si hay cliente disponible
+- [ ] Smoke tests con Claude Code y Codex. Hermes queda fuera de v0.1 (D-24) y Windmill solo si hay cliente disponible
 - [ ] Probar rollback
 
 ### 3.3 UAT (owner)
