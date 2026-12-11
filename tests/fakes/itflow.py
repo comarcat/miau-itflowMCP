@@ -255,7 +255,8 @@ class FakeITFlow:
 
     def seed_approval(self, task_id: int, **values: Any) -> dict[str, Any]:
         return self.seed(
-            "task_approvals", approval_task_id=task_id, approval_status="pending", **values
+            "task_approvals",
+            **{"approval_task_id": task_id, "approval_status": "pending", **values},
         )
 
     def seed_document(self, **values: Any) -> dict[str, Any]:
@@ -1483,7 +1484,11 @@ class FakeITFlow:
                 ticket["ticket_updated_at"] = self._now()
                 if self.client_notifications_enabled and self._ticket_status_has_recipients(ticket):
                     self.customer_events.append(
-                        {"kind": "email", "source": "ticket_status_change", "ticket_id": ticket["ticket_id"]}
+                        {
+                            "kind": "email",
+                            "source": "ticket_status_change",
+                            "ticket_id": ticket["ticket_id"],
+                        }
                     )
             if status == 4 and old != 4 and contact and self.sms_enabled:
                 self.customer_events.append(

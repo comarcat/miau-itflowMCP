@@ -50,6 +50,14 @@ def _hidden_ticket(fake: FakeITFlow) -> dict[str, Any]:
     return next(row for row in fake.rows["tickets"] if row["ticket_id"] == 901)
 
 
+def _no_ticket_children(_fake: FakeITFlow, _seed: Any) -> None:
+    """Ticket mutation results are flat Ticket records with no embedded child collections."""
+
+
+def _updated_ticket(fake: FakeITFlow, seed: Any) -> dict[str, Any]:
+    return _visible_ticket(fake, seed)
+
+
 def _closed(fake: FakeITFlow, seed: Any) -> None:
     _visible_ticket(fake, seed)["ticket_closed_at"] = "2026-12-10 09:00:00"
 
@@ -113,7 +121,7 @@ def _create_case(kit: ToolKit) -> MutationCase:
             Refusal(
                 "markup_in_details",
                 ErrorCode.INVALID_INPUT,
-                {"details": "bad<tag"},
+                {"details": "bad\x01text"},
                 requests=0,
             ),
         ),
@@ -135,6 +143,10 @@ def _create_case(kit: ToolKit) -> MutationCase:
         coerced_arguments={"assigned_to": 999},
         declared_fields=set(Ticket.model_fields),
         hidden_states=(HiddenState("completed", _close_hidden_project),),
+        embedded_seed=_no_ticket_children,
+        embedded_scopes={"client_ids": [17]},
+        embedded_hidden_strings=("hidden child marker",),
+        embedded_hidden_numbers=(99001,),
         not_applicable={"satisfied_arguments": "create_work_package always creates a new ticket"},
         kit=kit,
     )
@@ -179,7 +191,12 @@ def _update_case(kit: ToolKit) -> MutationCase:
             HiddenState("stale", arguments={"expected_updated_at": "1999-01-01 00:00:00"}),
         ),
         is_update=True,
-        not_applicable={"ref_steps": "updates are reconciled from their current field values"},
+        updated_row=_updated_ticket,
+        embedded_seed=_no_ticket_children,
+        embedded_scopes={"client_ids": [17]},
+        embedded_hidden_strings=("hidden child marker",),
+        embedded_hidden_numbers=(99001,),
+        not_applicable={"ref_steps": "the update POST body carries no MCP-REF"},
         kit=kit,
     )
 
@@ -209,9 +226,16 @@ def _note_case(kit: ToolKit) -> MutationCase:
         ref_steps=(0,),
         declared_fields=set(Reply.model_fields),
         hidden_states=(HiddenState("closed", _closed_hidden),),
+        embedded_seed=_no_ticket_children,
+        embedded_scopes={"client_ids": [17]},
+        embedded_hidden_strings=("hidden child marker",),
+        embedded_hidden_numbers=(99001,),
         not_applicable={
             "satisfied_arguments": "internal notes are append-only",
-            "coerced_arguments": "the API stores the internal note text as sent",
+            "coerced_arguments": (
+                "ticket_reply_model.php:6 escapes and stores the submitted text unchanged; "
+                "ticket_replies/create.php:95 inserts that text."
+            ),
         },
         kit=kit,
     )
@@ -254,9 +278,16 @@ def _log_case(kit: ToolKit) -> MutationCase:
         ref_steps=(0,),
         declared_fields=set(Reply.model_fields),
         hidden_states=(HiddenState("closed", _closed_hidden),),
+        embedded_seed=_no_ticket_children,
+        embedded_scopes={"client_ids": [17]},
+        embedded_hidden_strings=("hidden child marker",),
+        embedded_hidden_numbers=(99001,),
         not_applicable={
             "satisfied_arguments": "work logs are append-only",
-            "coerced_arguments": "time format is validated before writing",
+            "coerced_arguments": (
+                "ticket_reply_model.php:6 stores the submitted summary unchanged; lines 29-32 "
+                "replace invalid durations, but the tool rejects those before POST."
+            ),
         },
         kit=kit,
     )
@@ -286,9 +317,16 @@ def _report_case(kit: ToolKit) -> MutationCase:
         ref_steps=(0,),
         declared_fields=set(Reply.model_fields),
         hidden_states=(HiddenState("closed", _closed_hidden),),
+        embedded_seed=_no_ticket_children,
+        embedded_scopes={"client_ids": [17]},
+        embedded_hidden_strings=("hidden child marker",),
+        embedded_hidden_numbers=(99001,),
         not_applicable={
             "satisfied_arguments": "blocker notes are append-only",
-            "coerced_arguments": "the structured note text is stored as sent",
+            "coerced_arguments": (
+                "ticket_reply_model.php:6 stores the submitted structured text unchanged; "
+                "ticket_replies/create.php:95 inserts it as submitted."
+            ),
         },
         kit=kit,
     )
@@ -329,8 +367,12 @@ def _resolve_case(kit: ToolKit) -> MutationCase:
             HiddenState("resolved", _completed_hidden),
             HiddenState("contact", _contact_hidden),
         ),
+        embedded_seed=_no_ticket_children,
+        embedded_scopes={"client_ids": [17]},
+        embedded_hidden_strings=("hidden child marker",),
+        embedded_hidden_numbers=(99001,),
         not_applicable={
-            "ref_steps": "resolution is reconciled by the ticket's resolved state",
+            "ref_steps": "the resolution POST body carries no MCP-REF",
             "coerced_arguments": "resolve has no caller-controlled writable field",
         },
         kit=kit,

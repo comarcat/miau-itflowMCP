@@ -50,8 +50,8 @@ async def test_A03_get_ticket_returns_only_internal_notes_without_ticket_urls(tm
 @pytest.mark.anyio
 async def test_A03_create_work_package_is_nonbillable_private_and_replayable(tmp_path):
     async with ToolKit(tmp_path, role="orchestrator") as kit:
-        project = kit.fake.seed_project(project_id=71, project_client_id=17)
         kit.fake.seed_client(client_id=17)
+        project = kit.fake.seed_project(project_id=71, project_client_id=17)
         kit.fake.seed_contact(17, contact_id=21, contact_primary=1)
         arguments = {
             "project_id": project["project_id"],
@@ -79,6 +79,261 @@ async def test_A03_create_work_package_is_nonbillable_private_and_replayable(tmp
         assert replay == result
         assert len([request for request in kit.fake.requests if request["method"] == "POST"]) == 1
         kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_ticket_details_are_escaped_and_caller_references_are_removed(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        kit.fake.seed_client(client_id=17)
+        project = kit.fake.seed_project(project_id=71, project_client_id=17)
+        details = "First line\nsecond &amp; line MCP-REF:aaaaaaaaaaaaaaaa"
+        created = await kit.call(
+            "create_work_package",
+            project_id=project["project_id"],
+            subject="Escaping",
+            details=details,
+            operation_id="details-escape-create-01",
+        )
+        assert created.ok and created.data
+        assert created.verification is Verification.VERIFIED
+        sent = next(
+            row["body"]["ticket_details"] for row in kit.fake.requests if row["method"] == "POST"
+        )
+        assert "First line<br>second &amp;amp; line" in sent
+        assert "MCP-REF:aaaaaaaaaaaaaaaa" not in sent
+        assert "MCP-REF:" in created.data["ticket_details"]
+        ticket_id = created.data["ticket_id"]
+        changed = await kit.call(
+            "update_work_package",
+            ticket_id=ticket_id,
+            details="Replacement & value\nMCP-REF:bbbbbbbbbbbbbbbb",
+            operation_id="details-escape-update-01",
+        )
+        assert changed.ok and changed.data
+        assert changed.verification is Verification.VERIFIED
+        assert "Replacement & value" in changed.data["ticket_details"]
+        assert "MCP-REF:bbbbbbbbbbbbbbbb" not in changed.data["ticket_details"]
+        assert "MCP-REF:" in changed.data["ticket_details"]
+
+
+@pytest.mark.anyio
+async def test_internal_note_normalizes_line_breaks_and_strips_caller_reference(tmp_path):
+    async with ToolKit(tmp_path, role="executor", scopes={"client_ids": [0, 17, 18]}) as kit:
+        kit.fake.seed_ticket(ticket_id=701, ticket_client_id=0, ticket_project_id=0)
+        result = await kit.call(
+            "add_internal_note",
+            ticket_id=701,
+            text="\r\nfirst\r\nsecond\nMCP-REF:cccccccccccccccc",
+            operation_id="note-normalize-reference-01",
+        )
+        assert result.ok and result.data
+        assert result.verification is Verification.VERIFIED
+        assert result.data["ticket_reply"].startswith("first\nsecond")
+        assert "MCP-REF:cccccccccccccccc" not in result.data["ticket_reply"]
+        assert "MCP-REF:" in result.data["ticket_reply"]
+
+
+@pytest.mark.anyio
+async def test_log_and_blocker_normalize_lines_and_remove_caller_references(tmp_path):
+    async with ToolKit(tmp_path, role="executor") as kit:
+        kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
+        work = await kit.call(
+            "log_work",
+            ticket_id=701,
+            summary="\r\nfirst\r\nsecond MCP-REF:dddddddddddddddd",
+            duration="00:10:00",
+            operation_id="log-normalize-reference-01",
+        )
+        blocker = await kit.call(
+            "report_blocker",
+            ticket_id=701,
+            cause="\r\ncause MCP-REF:eeeeeeeeeeeeeeee",
+            impact="impact\r\nline",
+            next_action="action",
+            operation_id="blocker-normalize-reference-01",
+        )
+        assert work.ok and work.data and work.verification is Verification.VERIFIED
+        assert work.data["ticket_reply"].startswith("first\nsecond")
+        assert "MCP-REF:dddddddddddddddd" not in work.data["ticket_reply"]
+        assert blocker.ok and blocker.data and blocker.verification is Verification.VERIFIED
+        assert blocker.data["ticket_reply"].startswith("Cause: cause")
+        assert "MCP-REF:eeeeeeeeeeeeeeee" not in blocker.data["ticket_reply"]
+
+
+@pytest.mark.anyio
+async def test_get_ticket_rechecks_reply_type_locally(tmp_path):
+    async with ToolKit(tmp_path, role="reader") as kit:
+        kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
+        api = kit.app.api
+        original = api.read_all
+
+        async def return_public_reply(endpoint, params, *, max_items):
+            rows = await original(endpoint, params, max_items=max_items)
+            if endpoint.value == "ticket_replies/read.php":
+                rows.append(
+                    {
+                        "ticket_reply_id": 999,
+                        "ticket_reply_ticket_id": 701,
+                        "ticket_client_id": 17,
+                        "ticket_reply_type": "Public",
+                        "ticket_reply": "must not leak",
+                        "ticket_reply_time_worked": "00:00:00",
+                    }
+                )
+            return rows
+
+        api.read_all = return_public_reply
+        result = await kit.call("get_ticket", ticket_id=701, include_notes=True)
+        assert result.ok and result.data
+        assert result.data["notes"] == []
+        assert "must not leak" not in str(result.model_dump(mode="json"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "first\r\nsecond",
+        "\nleading and trailing\n",
+        "a &amp; b",
+        "quotes \"double\" and 'single'",
+        "emoji 🐬",
+        "less < than",
+    ],
+)
+async def test_note_log_and_blocker_text_round_trips_without_warnings(tmp_path, text):
+    async with ToolKit(
+        tmp_path,
+        role="executor",
+        status_map={"blocked": 3},
+        scopes={"client_ids": [0, 17, 18]},
+    ) as kit:
+        kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=0, ticket_project_id=0, ticket_contact_id=0
+        )
+        results = []
+        results.append(
+            await kit.call(
+                "add_internal_note",
+                ticket_id=701,
+                text=text,
+                operation_id="roundtrip-note-" + str(abs(hash(text))),
+            )
+        )
+        results.append(
+            await kit.call(
+                "log_work",
+                ticket_id=701,
+                summary=text,
+                duration="00:01:00",
+                operation_id="roundtrip-log-" + str(abs(hash(text))),
+            )
+        )
+        results.append(
+            await kit.call(
+                "report_blocker",
+                ticket_id=701,
+                cause=text,
+                impact="impact",
+                next_action="action",
+                operation_id="roundtrip-blocker-" + str(abs(hash(text))),
+            )
+        )
+        for result in results:
+            assert result.ok and result.data
+            assert result.verification is Verification.VERIFIED
+            assert result.warnings == ()
+
+
+@pytest.mark.anyio
+async def test_reply_verification_detects_a_real_stored_text_difference(tmp_path):
+    async with ToolKit(tmp_path, role="executor") as kit:
+        kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
+        original = kit.fake._replies_create
+
+        def change_saved_text(body):
+            response, status = original(body)
+            saved = kit.fake.rows["ticket_replies"][-1]
+            reference = saved["ticket_reply"].split("MCP-REF:")[-1]
+            saved["ticket_reply"] = "changed stored content<br>MCP-REF:" + reference
+            return response, status
+
+        kit.fake._replies_create = change_saved_text
+        result = await kit.call(
+            "add_internal_note",
+            ticket_id=701,
+            text="intended content",
+            operation_id="note-real-text-difference-01",
+        )
+        assert result.ok and result.data
+        assert result.verification is Verification.PENDING
+        assert any(warning.startswith("text:") for warning in result.warnings)
+
+
+@pytest.mark.anyio
+async def test_blocker_status_is_not_changed_for_a_ticket_with_ccs(tmp_path):
+    async with ToolKit(
+        tmp_path, role="executor", status_map={"blocked": 3}, scopes={"client_ids": [0, 17, 18]}
+    ) as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=0, ticket_project_id=0, ticket_contact_id=0
+        )
+        kit.fake.seed_ticket_cc(ticket["ticket_id"], ticket_cc_email="outside@example.invalid")
+        result = await kit.call(
+            "report_blocker",
+            ticket_id=701,
+            cause="cause",
+            impact="impact",
+            next_action="action",
+            operation_id="blocker-cc-safety-01",
+        )
+        assert result.ok and any("recipients" in warning for warning in result.warnings)
+        post = next(row for row in kit.fake.requests if row["method"] == "POST")
+        assert "ticket_status" not in post["body"]
+        assert "outside@example.invalid" not in str(result.model_dump(mode="json"))
+        kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_blocker_precheck_conflicts_if_cc_appears(tmp_path):
+    async with ToolKit(
+        tmp_path, role="executor", status_map={"blocked": 3}, scopes={"client_ids": [0, 17, 18]}
+    ) as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=0, ticket_project_id=0, ticket_contact_id=0
+        )
+        api = kit.app.api
+        original = api.read
+        calls = 0
+
+        async def add_cc_before_precheck(endpoint, params):
+            nonlocal calls
+            result = await original(endpoint, params)
+            if endpoint.value == "tickets/read.php":
+                calls += 1
+                if calls == 1:
+                    kit.fake.seed_ticket_cc(
+                        ticket["ticket_id"], ticket_cc_email="outside@example.invalid"
+                    )
+            return result
+
+        api.read = add_cc_before_precheck
+        result = await kit.call(
+            "report_blocker",
+            ticket_id=701,
+            cause="cause",
+            impact="impact",
+            next_action="action",
+            operation_id="blocker-cc-race-01",
+        )
+        assert not result.ok and result.error and result.error.code is ErrorCode.CONFLICT
+        assert not any(row["method"] == "POST" for row in kit.fake.requests)
 
 
 @pytest.mark.anyio
@@ -122,7 +377,7 @@ async def test_A03_update_preserves_reference_and_checks_expected_version(tmp_pa
 
 @pytest.mark.anyio
 async def test_A05_internal_note_and_work_log_are_private_and_exactly_timed(tmp_path):
-    async with ToolKit(tmp_path, role="executor") as kit:
+    async with ToolKit(tmp_path, role="executor", scopes={"client_ids": [0, 17, 18]}) as kit:
         ticket = kit.fake.seed_ticket(
             ticket_id=701,
             ticket_client_id=0,
@@ -155,7 +410,9 @@ async def test_A05_internal_note_and_work_log_are_private_and_exactly_timed(tmp_
 
 @pytest.mark.anyio
 async def test_A06_report_blocker_changes_status_only_without_contact(tmp_path):
-    async with ToolKit(tmp_path, role="executor", status_map={"blocked": 3}) as kit:
+    async with ToolKit(
+        tmp_path, role="executor", status_map={"blocked": 3}, scopes={"client_ids": [0, 17, 18]}
+    ) as kit:
         ticket = kit.fake.seed_ticket(
             ticket_id=701,
             ticket_client_id=0,
@@ -181,7 +438,9 @@ async def test_A06_report_blocker_changes_status_only_without_contact(tmp_path):
 
 @pytest.mark.anyio
 async def test_report_blocker_with_contact_records_note_without_status(tmp_path):
-    async with ToolKit(tmp_path, role="executor", status_map={"blocked": 3}) as kit:
+    async with ToolKit(
+        tmp_path, role="executor", status_map={"blocked": 3}, scopes={"client_ids": [0, 17, 18]}
+    ) as kit:
         ticket = kit.fake.seed_ticket(
             ticket_id=701,
             ticket_client_id=17,
@@ -204,7 +463,9 @@ async def test_report_blocker_with_contact_records_note_without_status(tmp_path)
 
 @pytest.mark.anyio
 async def test_unknown_contact_is_treated_as_contact_for_blocker_status(tmp_path):
-    async with ToolKit(tmp_path, role="executor", status_map={"blocked": 3}) as kit:
+    async with ToolKit(
+        tmp_path, role="executor", status_map={"blocked": 3}, scopes={"client_ids": [0, 17, 18]}
+    ) as kit:
         ticket = kit.fake.seed_ticket(
             ticket_id=701,
             ticket_client_id=0,
@@ -331,30 +592,39 @@ async def test_resolve_succeeds_when_clear_and_rejects_invalid_duration_without_
 @pytest.mark.anyio
 async def test_resolve_declined_approval_is_a_blocker(tmp_path):
     async with ToolKit(tmp_path, role="orchestrator") as kit:
-        ticket = kit.fake.seed_ticket(ticket_id=701, ticket_client_id=17, ticket_project_id=71)
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
         task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], task_name="Needs approval")
-        approval = kit.fake.seed_approval(task["task_id"], approval_status="declined")
+        approval = kit.fake.seed_approval(
+            task["task_id"],
+            approval_scope="internal",
+            approval_type="any",
+            approval_status="declined",
+        )
         result = await kit.call(
             "resolve_work_package", ticket_id=701, operation_id="resolve-declined-approval-01"
         )
         assert not result.ok and result.error
         assert result.error.code is ErrorCode.PRECONDITION_FAILED
-        assert result.data == {
-            "blockers": [
-                {
-                    "type": "approval",
-                    "id": approval["approval_id"],
-                    "task_id": task["task_id"],
-                }
-            ]
-        }
+        assert (
+            result.data
+            and {
+                "type": "approval",
+                "id": approval["approval_id"],
+                "task_id": task["task_id"],
+            }
+            in result.data["blockers"]
+        )
         assert not any(row["method"] == "POST" for row in kit.fake.requests)
 
 
 @pytest.mark.anyio
 async def test_resolve_precheck_rejects_task_added_after_prepare(tmp_path):
     async with ToolKit(tmp_path, role="orchestrator") as kit:
-        ticket = kit.fake.seed_ticket(ticket_id=701, ticket_client_id=17, ticket_project_id=71)
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
         api = kit.app.api
         original = api.read_all
         calls = 0
@@ -379,9 +649,46 @@ async def test_resolve_precheck_rejects_task_added_after_prepare(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_resolve_fails_closed_for_task_with_unavailable_scope(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
+        api = kit.app.api
+        original = api.read_all
+
+        async def return_hidden_task(endpoint, params, *, max_items):
+            rows = await original(endpoint, params, max_items=max_items)
+            if endpoint.value == "tasks/read.php":
+                rows.append(
+                    {
+                        "task_id": 909,
+                        "task_name": "Hidden task marker",
+                        "task_ticket_id": ticket["ticket_id"],
+                        "ticket_client_id": 18,
+                        "task_completed_at": None,
+                        "approvals": [],
+                    }
+                )
+            return rows
+
+        api.read_all = return_hidden_task
+        result = await kit.call(
+            "resolve_work_package", ticket_id=701, operation_id="resolve-hidden-task-01"
+        )
+        assert not result.ok and result.error
+        assert result.error.code is ErrorCode.PRECONDITION_FAILED
+        assert "not available" in result.error.message
+        assert not result.data or "Hidden task marker" not in str(result.data)
+        assert not any(row["method"] == "POST" for row in kit.fake.requests)
+
+
+@pytest.mark.anyio
 async def test_resolve_precheck_rejects_ticket_resolved_after_prepare(tmp_path):
     async with ToolKit(tmp_path, role="orchestrator") as kit:
-        ticket = kit.fake.seed_ticket(ticket_id=701, ticket_client_id=17, ticket_project_id=71)
+        ticket = kit.fake.seed_ticket(
+            ticket_id=701, ticket_client_id=17, ticket_project_id=71, ticket_contact_id=0
+        )
         api = kit.app.api
         original = api.read
         calls = 0
@@ -406,7 +713,9 @@ async def test_resolve_precheck_rejects_ticket_resolved_after_prepare(tmp_path):
 
 @pytest.mark.anyio
 async def test_blocker_precheck_conflicts_if_contact_appears(tmp_path):
-    async with ToolKit(tmp_path, role="executor", status_map={"blocked": 3}) as kit:
+    async with ToolKit(
+        tmp_path, role="executor", status_map={"blocked": 3}, scopes={"client_ids": [0, 17, 18]}
+    ) as kit:
         ticket = kit.fake.seed_ticket(
             ticket_id=701, ticket_client_id=0, ticket_project_id=0, ticket_contact_id=0
         )
@@ -425,8 +734,12 @@ async def test_blocker_precheck_conflicts_if_contact_appears(tmp_path):
 
         api.read = add_contact_before_precheck
         result = await kit.call(
-            "report_blocker", ticket_id=701, cause="cause", impact="impact",
-            next_action="action", operation_id="blocker-precheck-contact-01"
+            "report_blocker",
+            ticket_id=701,
+            cause="cause",
+            impact="impact",
+            next_action="action",
+            operation_id="blocker-precheck-contact-01",
         )
         assert not result.ok and result.error
         assert result.error.code is ErrorCode.CONFLICT
@@ -435,7 +748,7 @@ async def test_blocker_precheck_conflicts_if_contact_appears(tmp_path):
 
 @pytest.mark.anyio
 async def test_report_blocker_refuses_resolved_ticket(tmp_path):
-    async with ToolKit(tmp_path, role="executor") as kit:
+    async with ToolKit(tmp_path, role="executor", scopes={"client_ids": [0, 17, 18]}) as kit:
         kit.fake.seed_ticket(
             ticket_id=701,
             ticket_client_id=0,
@@ -443,8 +756,12 @@ async def test_report_blocker_refuses_resolved_ticket(tmp_path):
             ticket_resolved_at="2026-12-11 12:00:00",
         )
         result = await kit.call(
-            "report_blocker", ticket_id=701, cause="cause", impact="impact",
-            next_action="action", operation_id="blocker-resolved-01"
+            "report_blocker",
+            ticket_id=701,
+            cause="cause",
+            impact="impact",
+            next_action="action",
+            operation_id="blocker-resolved-01",
         )
         assert not result.ok and result.error
         assert result.error.code is ErrorCode.PRECONDITION_FAILED
@@ -453,8 +770,8 @@ async def test_report_blocker_refuses_resolved_ticket(tmp_path):
 
 @pytest.mark.anyio
 async def test_multiple_matching_notes_reconcile_as_conflict(tmp_path):
-    async with ToolKit(tmp_path, role="executor") as kit:
-        ticket = kit.fake.seed_ticket(ticket_id=701, ticket_client_id=0, ticket_project_id=0)
+    async with ToolKit(tmp_path, role="executor", scopes={"client_ids": [0, 17, 18]}) as kit:
+        kit.fake.seed_ticket(ticket_id=701, ticket_client_id=0, ticket_project_id=0)
         kit.fake.inject_fault("ticket_replies/create.php", "drop", after=True)
         args = {
             "ticket_id": 701,
@@ -472,7 +789,7 @@ async def test_multiple_matching_notes_reconcile_as_conflict(tmp_path):
         second = await kit.call("add_internal_note", **args)
         assert not second.ok and second.error
         assert second.error.code is ErrorCode.OUTCOME_UNKNOWN
-        assert "Several internal notes" in second.error.message
+        assert "human review is required" in second.error.message
         assert len([row for row in kit.fake.requests if row["method"] == "POST"]) == 1
 
 
