@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import threading
 import time
 from importlib import import_module
 from pkgutil import iter_modules
@@ -27,6 +28,12 @@ logger = logging.getLogger(__name__)
 _SOURCE_LOG_INTERVAL_SECONDS = 60.0
 _SOURCE_LOG_CACHE_LIMIT = 1024
 _SOURCE_GLOBAL_LOG_LIMIT = 60
+_BEARER_LOG_INTERVAL_SECONDS = 60.0
+_BEARER_GLOBAL_LOG_LIMIT = 60
+_BEARER_LOG_LOCK = threading.Lock()
+_bearer_log_window_started = time.monotonic()
+_bearer_logged_in_window = 0
+_bearer_suppressed_in_window = 0
 
 _request_identity: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "miautrix_itflow_mcp_identity", default=None
@@ -157,26 +164,28 @@ class _BearerIdentityMiddleware:
     def __init__(self, app: ASGIApp, verifier: TokenVerifier) -> None:
         self.app = app
         self.verifier = verifier
-        self._log_window_started = time.monotonic()
-        self._logged_in_window = 0
-        self._suppressed_in_window = 0
 
     def _log_refusal(self) -> None:
-        now = time.monotonic()
-        if now - self._log_window_started >= _SOURCE_LOG_INTERVAL_SECONDS:
-            if self._suppressed_in_window:
-                logger.warning(
-                    "Suppressed %d refused HTTP Bearer authentication log lines",
-                    self._suppressed_in_window,
-                )
-            self._log_window_started = now
-            self._logged_in_window = 0
-            self._suppressed_in_window = 0
-        if self._logged_in_window >= _SOURCE_GLOBAL_LOG_LIMIT:
-            self._suppressed_in_window += 1
-            return
-        self._logged_in_window += 1
-        logger.warning("Refused HTTP Bearer authentication.")
+        global _bearer_log_window_started, _bearer_logged_in_window
+        global _bearer_suppressed_in_window
+        emit_refusal = False
+        suppressed = 0
+        with _BEARER_LOG_LOCK:
+            now = time.monotonic()
+            if now - _bearer_log_window_started >= _BEARER_LOG_INTERVAL_SECONDS:
+                suppressed = _bearer_suppressed_in_window
+                _bearer_log_window_started = now
+                _bearer_logged_in_window = 0
+                _bearer_suppressed_in_window = 0
+            if _bearer_logged_in_window >= _BEARER_GLOBAL_LOG_LIMIT:
+                _bearer_suppressed_in_window += 1
+            else:
+                _bearer_logged_in_window += 1
+                emit_refusal = True
+        if suppressed:
+            logger.warning("Suppressed %d refused HTTP Bearer authentication log lines", suppressed)
+        if emit_refusal:
+            logger.warning("Refused HTTP Bearer authentication.")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope.get("path") != "/mcp":

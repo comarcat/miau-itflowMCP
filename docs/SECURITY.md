@@ -39,7 +39,7 @@ Cada llamada registra: hora UTC, identidad, herramienta, `operation_id`, hash de
 
 En la capa de herramientas MCP también se registra una sola vez cada rechazo por autenticación, rol, solo lectura o argumentos inválidos. La auditoría no contiene los argumentos ni el valor que causó el rechazo. Los intentos de escritura quedan auditados en la misma transacción que la reserva, antes del POST; una escritura no comienza si no se pudo guardar ese registro.
 
-Los registros de llamadas y rechazos usan una clave idempotente estable y hasta tres intentos de persistencia. Si un rechazo no se puede guardar, la llamada responde como rechazada e indica que faltó la auditoría. Los rechazos anteriores a la capa MCP, como un Bearer inválido en HTTP, generan un registro fijo sin credenciales en el log del servidor, limitado por proceso, y no se guardan en esta tabla.
+Los registros de llamadas y rechazos usan una clave idempotente estable y hasta tres intentos de persistencia. Si un rechazo no se puede guardar, la llamada responde como rechazada e indica que faltó la auditoría. Si una escritura termina con resultado incierto y falla la actualización de auditoría, se conserva el resultado y se añade un aviso fijo. Los rechazos anteriores a la capa MCP, como un Bearer inválido en HTTP, generan un registro fijo sin credenciales en el log del servidor, limitado a 60 por ventana móvil de 60 segundos para todo el proceso y compartido entre instancias y threads; los rechazos adicionales se cuentan en un resumen fijo al comenzar la siguiente ventana. No se guardan en esta tabla.
 
 ## Retención
 
