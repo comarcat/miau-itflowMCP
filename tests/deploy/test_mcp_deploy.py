@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,6 +65,60 @@ def test_isolation_paths_positive_control_and_release_unit_render(tmp_path: Path
     config.unlink()
     with pytest.raises(DeployError):
         isolation_paths(System(paths), raw)
+
+
+def test_isolation_check_rejects_missing_configured_paths(tmp_path: Path) -> None:
+    config = tmp_path / "itflow/config.php"
+    uploads = tmp_path / "itflow/uploads"
+    sockets = tmp_path / "run/mysqld"
+    config.parent.mkdir(parents=True)
+    config.write_text("fake config")
+    uploads.mkdir()
+    sockets.mkdir(parents=True)
+    helper = ROOT / "deploy/check-isolation.py"
+    base_env = os.environ.copy()
+    base_env.update(
+        {
+            "WEB_CONFIG_FILE": str(config),
+            "WEB_UPLOADS_DIR": str(uploads),
+            "MARIADB_SOCKET_DIR": str(sockets),
+        }
+    )
+
+    config.rename(config.with_name("config.php.missing"))
+    result = subprocess.run(  # noqa: S603 -- fixed checked-in helper and interpreter.
+        [sys.executable, str(helper)],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "does not exist" in result.stderr
+
+
+def test_isolation_check_rejects_visible_itflow_paths(tmp_path: Path) -> None:
+    config = tmp_path / "itflow/config.php"
+    uploads = tmp_path / "itflow/uploads"
+    sockets = tmp_path / "run/mysqld"
+    config.parent.mkdir(parents=True)
+    config.write_text("fake config")
+    uploads.mkdir()
+    sockets.mkdir(parents=True)
+    result = subprocess.run(  # noqa: S603 -- fixed checked-in helper.
+        [sys.executable, str(ROOT / "deploy/check-isolation.py")],
+        env={
+            **os.environ,
+            "WEB_CONFIG_FILE": str(config),
+            "WEB_UPLOADS_DIR": str(uploads),
+            "MARIADB_SOCKET_DIR": str(sockets),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "readable" in result.stderr
 
 
 def test_bundle_rejects_empty_changed_missing_and_unlisted_files(tmp_path: Path) -> None:
