@@ -423,13 +423,14 @@ class Database:
             return None if row is None else self._step_row(row)
 
     @staticmethod
-    def _step_row(row: sqlite3.Row) -> dict[str, Any]:
-        return {
+    def _step_row(row: sqlite3.Row, *, named: bool = False) -> dict[str, Any]:
+        base = {
             "entity_id": row[0],
             "data": json.loads(row[1]) if row[1] else None,
             "verified": bool(row[2]),
             "warnings": load_warnings(row[3]),
         }
+        return {**base, "step_name": row[4]} if named else base
 
     async def audit(self, **fields: Any) -> None:
         await asyncio.to_thread(self._audit, fields)
@@ -473,14 +474,15 @@ class Database:
             row = (
                 self._db()
                 .execute(
-                    "SELECT entity_id,result_json,verified,warnings_json FROM operation_steps "
+                    "SELECT entity_id,result_json,verified,warnings_json,step_name "
+                    "FROM operation_steps "
                     "WHERE identity=? AND operation_id=? AND status IN ('written','succeeded') "
                     "ORDER BY rowid DESC LIMIT 1",
                     (identity, op_id),
                 )
                 .fetchone()
             )
-            return None if row is None else self._step_row(row)
+            return None if row is None else self._step_row(row, named=True)
 
     async def audit_call(self, **fields: Any) -> None:
         await self.audit(**fields)
