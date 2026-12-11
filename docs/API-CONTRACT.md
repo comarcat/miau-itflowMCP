@@ -187,6 +187,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 | C-13 | La API no lista los estados de ticket: sus IDs se fijan en la configuración |
 | C-14 | `apply_project_template` y `resolve_work_package` se rechazan en v0.1 si el proyecto o ticket tiene contacto, porque podrían enviarle un SMS |
 | C-15 | Al arrancar, comprobar que existen los endpoints de 26.12 y desactivar lo que falte. No escribir contra versiones anteriores |
+| C-16 | Cambiar el estado junto a una nota puede enviar un correo al contacto, a las personas en copia (`ticket_ccs`) y a compañeros del cliente (`ticketStatusMovedByAgent` → `ticketMailSend`). Solo se cambia en tickets internos (`client_id=0`), sin contacto y con `ticket_ccs` presente y vacío |
 
 ## 5. Pendiente de verificar en vivo
 

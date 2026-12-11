@@ -119,6 +119,20 @@ class MutationCase:
             not apply to this tool. The suite refuses a case that neither supplies
             ``scope_checks``, ``refusals``, ``body_keys``, ``client_id``, ``ref_steps``,
             ``satisfied_arguments`` and ``coerced_arguments`` nor says why not.
+        embedded_seed / embedded_scopes / embedded_hidden_strings / embedded_hidden_numbers:
+            ``embedded_seed(fake, seed)`` adds, to the target (or its project), items of
+            another client; ``embedded_scopes`` limit the identity (for example
+            ``{"client_ids": [0], "project_ids": [80]}``). No string or number of
+            ``embedded_hidden_*`` (subjects, ids, totals) may appear in the first call, the
+            replay, an already-satisfied repeat or the retry after a lost answer.
+            Required unless ``not_applicable`` says why the result embeds nothing.
+        foreign_arguments: overrides for the "other operation" of the reconcile-foreign
+            check when the same arguments would already be satisfied (a second task of the
+            same ticket, another ticket...), so that operation B really writes.
+        updated_row: ``(fake, seed) -> row`` of the entity the tool updates. Required when
+            the tool's input schema has ``expected_updated_at``; the kit then checks the
+            right value, a stale value, a lost answer, a hidden entity and a change between
+            prepare and precheck, and a case cannot opt out.
         definitive_arguments: kept for compatibility, unused.
     """
 
@@ -149,6 +163,12 @@ class MutationCase:
     not_applicable: dict[str, str] = field(default_factory=dict)
     hidden_states: tuple[HiddenState, ...] = ()
     is_update: bool = False
+    embedded_seed: Callable[[FakeITFlow, Any], Any] | None = None
+    embedded_scopes: dict[str, Any] | None = None
+    embedded_hidden_strings: tuple[str, ...] = ()
+    embedded_hidden_numbers: tuple[int, ...] = ()
+    updated_row: Callable[[FakeITFlow, Any], dict[str, Any]] | None = None
+    foreign_arguments: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -385,6 +405,15 @@ class ToolKit:
         result = ToolResult.model_validate(raw.structured_content)
         validate(instance=raw.structured_content, schema=await self.published_output_schema(tool))
         return result
+
+    async def published_tool(self, tool: str) -> Any:
+        """The ``tools/list`` entry of ``tool`` (input schema and annotations)."""
+        if self._client is None:
+            raise RuntimeError("ToolKit is closed")
+        for item in (await self._client.list_tools()).tools:
+            if item.name == tool:
+                return item
+        raise AssertionError(f"tools/list does not publish {tool}")
 
     async def published_output_schema(self, tool: str) -> dict[str, Any]:
         if self._client is None:
