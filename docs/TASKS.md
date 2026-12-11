@@ -155,8 +155,10 @@ Cubre A08 y A18.
 No hay sandbox de ITFlow: se aplica D-08.
 - [x] Reconocimiento del LXC en solo lectura (2026-12-11): Debian 13, Python 3.13.5, systemd 257, MariaDB 11.8.6, 2 vCPU, 1,0 GiB RAM, 8,9 GB libres, puerto 8765 libre, ITFlow 26.12.9 en `/var/www/flow.miautrix.tech`
 - [x] 3.1c lado MCP: HTTP solo en loopback con `Host` validado (D-20) y oyente que exige certificado (D-21); `32df792`, aceptado tras dos rondas
-- [ ] 3.1c lado instalador: emisión con certbot, gancho de renovación y runbook (va en 1.4c ronda 3)
-- [ ] El owner crea el registro A en modo DNS only y el token de Cloudflare acotado (D-21)
+- [x] 3.1c lado instalador, primera versión con certbot: entregada en `6dbac9b` y revisada; tres fallos altos llevaron a cambiar el mecanismo (D-23)
+- [ ] 3.1c lado instalador, versión definitiva: `configure-public-tls --cert --key` con el certificado de origen de Cloudflare, aviso de caducidad en `status` y `check`, y confianza por proceso en los tres clientes (D-23)
+- [x] El owner creó el registro A en modo DNS only (2026-12-11)
+- [ ] El owner crea el certificado de origen en Cloudflare para `mcp-flow.miautrix.tech`, 730 días, y coloca los dos PEM en el contenedor (D-23). El token de Cloudflare ya no se necesita
 - [ ] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
 - [ ] Smoke tests con Claude, Codex y Hermes; Windmill solo si hay cliente disponible
