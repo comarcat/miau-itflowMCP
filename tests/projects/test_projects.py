@@ -1,37 +1,31 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.toolkit import MutationCase, ToolKit
+from tests.toolkit import HiddenState, MutationCase, ReadCase, Refusal, ToolKit
 from tests.toolkit.checks import (
     definitive_rejection,
     forbidden_roles,
-    out_of_scope_equals_missing,
     payload_mismatch,
     read_only,
-    replay,
+    run_mutation_suite,
+    run_read_suite,
 )
 
+from miautrix_itflow_mcp.entities import Client, Project, ProjectStats, Ticket
+from miautrix_itflow_mcp.errors import ErrorCode
 from miautrix_itflow_mcp.models import Role
-
-
-class _InternalProjectKit(ToolKit):
-    """Temporary allowlist override; remove after the toolkit exposes adjustable IDs."""
-
-    def _settings(self, base_url: str) -> Any:
-        settings = super()._settings(base_url)
-        return replace(settings, allowed_client_ids=frozenset({0, 17, 18}))
 
 
 @pytest.mark.anyio
 async def test_A02_internal_project_creation_is_scoped_and_verified(tmp_path: Path) -> None:
-    async with _InternalProjectKit(
+    async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [0, 17, 18]},
+        scopes={"client_ids": [0]},
+        allowed_client_ids=[0],
     ) as kit:
         result = await kit.call(
             "create_project",
@@ -103,7 +97,7 @@ async def test_A04_update_verifies_fields_and_replay_does_not_post_twice(tmp_pat
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
         kit.fake.seed_client(17, name="Client 17")
         project = kit.fake.seed_project(project_client_id=17, project_name="Before")
@@ -125,13 +119,13 @@ async def test_A04_update_verifies_fields_and_replay_does_not_post_twice(tmp_pat
 
 
 @pytest.mark.anyio
-async def test_A09_project_stats_keep_tickets_and_tasks_distinct_and_use_api_values(
+async def test_A09_project_status_uses_compact_authoritative_stats_and_separate_ticket_list(
     tmp_path: Path,
 ) -> None:
     async with ToolKit(
         tmp_path,
         role=Role.READER,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
         project = kit.fake.seed_project(
             project_client_id=17,
@@ -145,15 +139,22 @@ async def test_A09_project_stats_keep_tickets_and_tasks_distinct_and_use_api_val
         status = await kit.call("get_project_status", project_id=project["project_id"])
         tickets = await kit.call("list_project_tickets", project_id=project["project_id"])
         assert project_result.ok and project_result.data is not None
-        assert project_result.data["tickets"][0]["ticket_id"] > 0
-        assert "ticket_details" not in project_result.data["tickets"][0]
+        assert "tickets" not in project_result.data
+        assert project_result.data["stats"]["tickets"] == 1
         assert status.ok and status.data is not None
-        stats = status.data["stats"]
-        assert stats["tickets"] == 1
-        assert stats["tasks"] == 0
-        assert stats["seconds"] == 0
-        assert status.data["project_budget_hours"] == 12.5
-        assert tickets.ok and tickets.data == {"items": project_result.data["tickets"]}
+        assert status.data["tickets"] == {
+            "total": 1,
+            "done": 0,
+            "open": 1,
+            "overdue": 0,
+            "percent_done": 0.0,
+        }
+        assert status.data["tasks"] == {"total": 0, "done": 0}
+        assert status.data["hours"] == {"worked": 0.0, "budget": 12.5}
+        assert status.data["dates"] == {"start": "2026-01-01", "due": "2026-12-01"}
+        assert tickets.ok and tickets.data is not None
+        assert tickets.data["items"][0]["ticket_id"] > 0
+        assert "ticket_details" not in tickets.data["items"][0]
 
 
 @pytest.mark.anyio
@@ -161,7 +162,7 @@ async def test_project_status_filters_and_search_only_narrow_results(tmp_path: P
     async with ToolKit(
         tmp_path,
         role=Role.READER,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
         kit.fake.seed_project(project_client_id=17, project_name="Open Visible")
         kit.fake.seed_project(
@@ -198,7 +199,7 @@ async def test_update_refuses_completed_archived_and_supports_explicit_clears(
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
         completed = kit.fake.seed_project(
             project_client_id=17, project_completed_at="2026-05-01 00:00:00"
@@ -244,10 +245,10 @@ async def test_apply_template_prechecks_existing_tickets_and_never_contacts_cust
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
         kit.fake.seed_client(17, name="Client 17")
-        project = kit.fake.seed_project(project_client_id=17)
+        project = kit.fake.seed_project(project_client_id=17, project_contact_id=0)
         kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=project["project_id"])
         kit.fake.seed_project_template(401, ticket_count=1)
         result = await kit.call(
@@ -267,7 +268,7 @@ async def test_contact_project_template_is_refused_before_post(tmp_path: Path) -
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
         project = kit.fake.seed_project(project_client_id=17, project_contact_id=5)
         result = await kit.call(
@@ -282,59 +283,305 @@ async def test_contact_project_template_is_refused_before_post(tmp_path: Path) -
         kit.fake.assert_no_customer_contact()
 
 
-def _create_case() -> MutationCase:
+@pytest.mark.anyio
+async def test_unknown_project_contact_is_treated_as_having_a_contact(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.ORCHESTRATOR,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        project = kit.fake.seed_project(project_id=1, project_client_id=17)
+        assert "project_contact_id" not in project
+        result = await kit.call(
+            "apply_project_template",
+            project_id=project["project_id"],
+            template_id=101,
+            operation_id="template-contact-unknown-001",
+        )
+        assert not result.ok and result.error is not None
+        assert result.error.code is ErrorCode.PRECONDITION_FAILED
+        assert not any(request["method"] == "POST" for request in kit.fake.requests)
+
+
+def _create_case(kit: ToolKit) -> MutationCase:
+    def seed(fake):
+        fake.seed_client(17, name="Client 17")
+        fake.seed_client(18, name="Hidden Client")
+
     return MutationCase(
-        "create_project",
-        {
+        tool="create_project",
+        arguments={
             "project_name": "Mutation Project",
             "client_id": 17,
             "operation_id": "project-create-case-001",
+            "description": "A project description",
+            "start": "2026-01-01",
+            "due": "2026-02-01",
+            "budget_hours": 12.5,
         },
-        1,
-        lambda fake: fake.seed_client(17, name="Client 17"),
-        lambda fake, _seed: sum(
-            p["project_name"] == "Mutation Project" for p in fake.rows["projects"]
+        posts=1,
+        seed=seed,
+        effect=lambda fake, _seed: sum(
+            row.get("project_name") == "Mutation Project" for row in fake.rows["projects"]
         ),
+        step_endpoints=("projects/create.php",),
+        scope_checks=(("client_id", 999, 18),),
+        refusals=(
+            Refusal(
+                "invalid_name", ErrorCode.INVALID_INPUT, {"project_name": "bad\nname"}, requests=0
+            ),
+            Refusal("invalid_date", ErrorCode.INVALID_INPUT, {"start": "2026-02-30"}, requests=0),
+            Refusal(
+                "due_before_start",
+                ErrorCode.INVALID_INPUT,
+                {"start": "2026-03-01", "due": "2026-02-01"},
+                requests=0,
+            ),
+            Refusal(
+                "budget_precision", ErrorCode.INVALID_INPUT, {"budget_hours": 12.345}, requests=0
+            ),
+            Refusal(
+                "budget_limit", ErrorCode.INVALID_INPUT, {"budget_hours": 1000000.0}, requests=0
+            ),
+        ),
+        body_keys=(
+            frozenset(
+                {
+                    "project_name",
+                    "client_id",
+                    "project_description",
+                    "project_start",
+                    "project_due",
+                    "project_budget_hours",
+                }
+            ),
+        ),
+        client_id=17,
+        ref_steps=(0,),
+        mismatch_arguments={"project_name": "Changed payload"},
+        declared_fields=set(Project.model_fields) | set(ProjectStats.model_fields),
+        not_applicable={
+            "hidden_states": "client existence has no state-based creation refusal",
+            "satisfied_arguments": "create_project intentionally creates a new entity each time",
+            "coerced_arguments": "values that ITFlow would alter are rejected before POST",
+        },
+        kit=kit,
     )
 
 
-def _update_case() -> MutationCase:
+def _update_case(kit: ToolKit) -> MutationCase:
+    def seed(fake):
+        fake.seed_client(17, name="Client 17")
+        fake.seed_client(18, name="Hidden Client")
+        fake.seed_project(project_client_id=17, project_id=1, project_name="Before")
+        fake.seed_project(project_client_id=18, project_id=18, project_name="Hidden")
+
     return MutationCase(
-        "update_project",
-        {
+        tool="update_project",
+        arguments={
             "project_id": 1,
             "operation_id": "project-update-case-001",
             "project_name": "Mutation Updated",
         },
-        1,
-        lambda fake: fake.seed_project(project_client_id=17, project_id=1),
-        lambda fake, _seed: sum(
-            p["project_name"] == "Mutation Updated" for p in fake.rows["projects"]
+        posts=1,
+        seed=seed,
+        effect=lambda fake, _seed: sum(
+            row.get("project_name") == "Mutation Updated" for row in fake.rows["projects"]
         ),
+        step_endpoints=("projects/update.php",),
+        scope_checks=(("project_id", 99999, 18),),
+        hidden_states=(
+            HiddenState(
+                "completed",
+                lambda fake, _seed: fake.rows["projects"][-1].update(
+                    project_completed_at="2026-12-01 00:00:00"
+                ),
+            ),
+            HiddenState(
+                "archived",
+                lambda fake, _seed: fake.rows["projects"][-1].update(
+                    project_archived_at="2026-12-01 00:00:00"
+                ),
+            ),
+            HiddenState("stale", arguments={"expected_updated_at": "1999-01-01 00:00:00"}),
+        ),
+        refusals=(
+            Refusal(
+                "stale",
+                ErrorCode.CONFLICT,
+                {"expected_updated_at": "1999-01-01 00:00:00"},
+            ),
+            Refusal(
+                "completed",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                seed=lambda fake, _seed: fake.rows["projects"][0].update(
+                    project_completed_at="2026-12-01 00:00:00"
+                ),
+            ),
+            Refusal(
+                "archived",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                seed=lambda fake, _seed: fake.rows["projects"][0].update(
+                    project_archived_at="2026-12-01 00:00:00"
+                ),
+            ),
+            Refusal("no_fields", ErrorCode.INVALID_INPUT, {"project_name": None}, requests=0),
+            Refusal(
+                "only_expected_updated_at",
+                ErrorCode.INVALID_INPUT,
+                {"project_name": None, "expected_updated_at": "2026-12-10 00:00:00"},
+                requests=0,
+            ),
+            Refusal(
+                "budget_conflict",
+                ErrorCode.INVALID_INPUT,
+                {"budget_hours": 8.0, "clear_budget": True},
+                requests=0,
+            ),
+            Refusal(
+                "invalid_due_order",
+                ErrorCode.INVALID_INPUT,
+                {"start": "2026-03-01", "due": "2026-02-01"},
+                requests=0,
+            ),
+            Refusal(
+                "invalid_budget_precision",
+                ErrorCode.INVALID_INPUT,
+                {"budget_hours": 8.123},
+                requests=0,
+            ),
+            Refusal(
+                "invalid_description_tag",
+                ErrorCode.INVALID_INPUT,
+                {"description": "unsafe<value"},
+                requests=0,
+            ),
+        ),
+        body_keys=(frozenset({"project_id", "client_id", "project_name", "project_description"}),),
+        client_id=17,
+        satisfied_arguments={},
+        unsatisfied_arguments={"project_name": "Mutation Updated Again"},
+        unsatisfied_body_keys=frozenset(
+            {"project_id", "client_id", "project_name", "project_description"}
+        ),
+        mismatch_arguments={"project_name": "Different update"},
+        declared_fields=set(Project.model_fields) | set(ProjectStats.model_fields),
+        is_update=True,
+        not_applicable={
+            "ref_steps": (
+                "updates reconcile the target state; ref_steps covers creation reconciliation"
+            ),
+            "coerced_arguments": "values that ITFlow would alter are rejected before POST",
+        },
+        kit=kit,
     )
 
 
-def _template_case() -> MutationCase:
+def _template_case(kit: ToolKit) -> MutationCase:
+    def seed(fake):
+        fake.seed_client(17, name="Client 17")
+        fake.seed_client(18, name="Hidden Client")
+        fake.seed_project(
+            project_client_id=17, project_id=1, project_contact_id=0, project_name="Project Alpha"
+        )
+        fake.seed_project(
+            project_client_id=18, project_id=18, project_contact_id=0, project_name="Project Hidden"
+        )
+        fake.seed_project_template(101, ticket_count=1)
+
     return MutationCase(
-        "apply_project_template",
-        {"project_id": 1, "template_id": 101, "operation_id": "project-template-case-001"},
-        1,
-        lambda fake: fake.seed_project(project_client_id=17, project_id=1),
-        lambda fake, _seed: len(fake.rows["tickets"]),
+        tool="apply_project_template",
+        arguments={
+            "project_id": 1,
+            "template_id": 101,
+            "operation_id": "project-template-case-001",
+            "allow_existing_tickets": True,
+        },
+        posts=1,
+        seed=seed,
+        effect=lambda fake, _seed: sum(
+            row.get("ticket_project_id") == 1 for row in fake.rows["tickets"]
+        ),
+        step_endpoints=("projects/apply_template.php",),
+        reconciliation_supported=False,
+        scope_checks=(("project_id", 99999, 18),),
+        hidden_states=(
+            HiddenState(
+                "completed",
+                lambda fake, _seed: fake.rows["projects"][-1].update(
+                    project_completed_at="2026-12-01 00:00:00"
+                ),
+            ),
+            HiddenState(
+                "archived",
+                lambda fake, _seed: fake.rows["projects"][-1].update(
+                    project_archived_at="2026-12-01 00:00:00"
+                ),
+            ),
+            HiddenState(
+                "contact",
+                lambda fake, _seed: fake.rows["projects"][-1].update(project_contact_id=5),
+            ),
+        ),
+        refusals=(
+            Refusal(
+                "completed",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                seed=lambda fake, _seed: fake.rows["projects"][0].update(
+                    project_completed_at="2026-12-01 00:00:00"
+                ),
+            ),
+            Refusal(
+                "archived",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                seed=lambda fake, _seed: fake.rows["projects"][0].update(
+                    project_archived_at="2026-12-01 00:00:00"
+                ),
+            ),
+            Refusal(
+                "contact",
+                ErrorCode.PRECONDITION_FAILED,
+                {},
+                seed=lambda fake, _seed: fake.rows["projects"][0].update(project_contact_id=5),
+            ),
+            Refusal(
+                "existing_tickets",
+                ErrorCode.CONFLICT,
+                {"allow_existing_tickets": False},
+                seed=lambda fake, _seed: fake.seed_ticket(ticket_client_id=17, ticket_project_id=1),
+            ),
+        ),
+        body_keys=(frozenset({"project_id", "client_id", "project_template_id"}),),
+        client_id=17,
+        mismatch_arguments={"template_id": 102},
+        declared_fields=set(Project.model_fields)
+        | set(ProjectStats.model_fields)
+        | {"tickets_raised"},
+        not_applicable={
+            "ref_steps": (
+                "apply_template has no reference field; uncertain outcomes require human review"
+            ),
+            "satisfied_arguments": "applying a template again raises another set of tickets",
+            "coerced_arguments": "template and project IDs are used without coercion",
+        },
+        kit=kit,
     )
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("case_factory", [_create_case, _update_case])
+@pytest.mark.parametrize("case_factory", [_create_case, _update_case, _template_case])
 async def test_project_mutation_shared_guarantees(tmp_path: Path, case_factory: Any) -> None:
-    case = case_factory()
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17]},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
-        await replay(kit, case)
-        assert case.effect(kit.fake, None) == 1
+        case = case_factory(kit)
+        await run_mutation_suite(case, kit)
 
 
 @pytest.mark.anyio
@@ -342,9 +589,9 @@ async def test_project_creation_role_readonly_and_rejection_guards(tmp_path: Pat
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17]},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
-        case = _create_case()
+        case = _create_case(kit)
         await forbidden_roles(kit, case, {Role.ORCHESTRATOR, Role.OWNER})
         kit.role = Role.ORCHESTRATOR
         await kit.reopen()
@@ -360,9 +607,9 @@ async def test_project_creation_payload_mismatch_does_not_post_again(tmp_path: P
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17]},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
-        await payload_mismatch(kit, _create_case(), {"project_name": "Changed payload"})
+        await payload_mismatch(kit, _create_case(kit), {"project_name": "Changed payload"})
         kit.fake.assert_no_customer_contact()
 
 
@@ -373,57 +620,12 @@ async def test_project_update_connect_failure_is_retryable_and_posts_once_per_at
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17]},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
-        case = _update_case()
+        case = _update_case(kit)
         from tests.toolkit.checks import uncertain_retry
 
         await uncertain_retry(kit, case, "projects/update.php", after=False)
-        kit.fake.assert_no_customer_contact()
-
-
-@pytest.mark.anyio
-async def test_project_update_scope_mismatch_and_uncertain_reconciliation(tmp_path: Path) -> None:
-    async with ToolKit(
-        tmp_path,
-        role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
-    ) as kit:
-        case = _update_case()
-        case.seed(kit.fake)
-        await out_of_scope_equals_missing(
-            kit,
-            case,
-            scope_arg="project_id",
-            missing_value=997,
-            hidden_value=kit.fake.seed_project(project_client_id=18, project_id=18)["project_id"],
-        )
-        await kit.reopen()
-        result = await kit.call(
-            "update_project",
-            project_id=1,
-            operation_id="project-update-uncertain-1",
-            project_name="Recovered Update",
-        )
-        assert result.ok
-        posts_before = sum(request["method"] == "POST" for request in kit.fake.requests)
-        kit.fake.inject_fault("projects/update.php", "drop", after=True)
-        uncertain = await kit.call(
-            "update_project",
-            project_id=1,
-            operation_id="project-update-uncertain-2",
-            project_name="Recovered After Commit",
-        )
-        assert not uncertain.ok and uncertain.error is not None
-        assert uncertain.error.code == "outcome_unknown"
-        recovered = await kit.call(
-            "update_project",
-            project_id=1,
-            operation_id="project-update-uncertain-2",
-            project_name="Recovered After Commit",
-        )
-        assert recovered.ok
-        assert sum(request["method"] == "POST" for request in kit.fake.requests) == posts_before + 1
         kit.fake.assert_no_customer_contact()
 
 
@@ -432,9 +634,9 @@ async def test_project_template_uncertain_response_requires_human_review(tmp_pat
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
-        case = _template_case()
+        case = _template_case(kit)
         case.seed(kit.fake)
         kit.fake.inject_fault("projects/apply_template.php", "drop", after=True)
         first = await kit.call("apply_project_template", **case.arguments)
@@ -452,9 +654,9 @@ async def test_project_template_requires_confirmed_ticket_count(tmp_path: Path) 
     async with ToolKit(
         tmp_path,
         role=Role.ORCHESTRATOR,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
-        project = kit.fake.seed_project(project_client_id=17)
+        project = kit.fake.seed_project(project_client_id=17, project_contact_id=0)
         kit.fake.seed_project_template(402, tickets=[])
         result = await kit.call(
             "apply_project_template",
@@ -463,7 +665,8 @@ async def test_project_template_requires_confirmed_ticket_count(tmp_path: Path) 
             operation_id="empty-template-count",
         )
         assert result.ok
-        assert result.verification.value == "pending"
+        assert result.verification.value == "verified"
+        assert result.data is not None and result.data["tickets_raised"] == 0
         kit.fake.assert_no_customer_contact()
 
 
@@ -474,7 +677,7 @@ async def test_client_and_project_lists_scope_from_itflow_and_omit_long_text(
     async with ToolKit(
         tmp_path,
         role=Role.READER,
-        scopes={"client_ids": [17], "project_ids": None, "ticket_ids": None},
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
     ) as kit:
         kit.fake.seed_client(17, name="Visible Client")
         kit.fake.seed_client(18, name="Hidden Client")
@@ -503,3 +706,200 @@ async def test_client_and_project_lists_scope_from_itflow_and_omit_long_text(
         item = projects.data["items"][0]
         assert item["project_client_id"] == 17
         assert "project_description" not in item
+
+
+def _list_clients_case(kit: ToolKit) -> ReadCase:
+    return ReadCase(
+        tool="list_clients",
+        arguments={},
+        seed_visible=lambda fake: fake.seed_client(17, name="Visible Client"),
+        seed_hidden=lambda fake: fake.seed_client(18, name="Hidden Client Marker"),
+        visible_effect=lambda _fake, row: row["client_id"] == 17,
+        declared_fields=set(Client.model_fields),
+        not_applicable={
+            "missing_arguments": "list_clients is a listing",
+            "embedded_seed": "client records do not embed other entities",
+        },
+        kit=kit,
+    )
+
+
+def _list_projects_case(kit: ToolKit) -> ReadCase:
+    return ReadCase(
+        tool="list_projects",
+        arguments={"status": "all"},
+        seed_visible=lambda fake: fake.seed_project(
+            project_id=71, project_client_id=17, project_name="Visible Project"
+        ),
+        seed_hidden=lambda fake: fake.seed_project(
+            project_id=90, project_client_id=18, project_name="Hidden Project Marker"
+        ),
+        visible_effect=lambda _fake, row: row["project_id"] == 71,
+        declared_fields=set(Project.model_fields) | set(ProjectStats.model_fields),
+        not_applicable={
+            "missing_arguments": "list_projects is a listing",
+            "embedded_seed": "a project listing does not embed child entities",
+        },
+        kit=kit,
+    )
+
+
+def _project_read_case(kit: ToolKit, tool: str) -> ReadCase:
+    def visible(fake):
+        project = fake.seed_project(
+            project_id=71, project_client_id=17, project_name="Visible Project"
+        )
+        fake.seed_ticket(
+            ticket_id=1,
+            ticket_client_id=17,
+            ticket_project_id=71,
+            ticket_subject="Visible Project Ticket",
+            ticket_status=2,
+        )
+        fake.seed_task(task_id=1, task_ticket_id=1, ticket_client_id=17, task_name="Visible task")
+        return project
+
+    def hidden(fake):
+        return fake.seed_project(
+            project_id=90, project_client_id=18, project_name="Hidden Project Marker"
+        )
+
+    def embedded(fake):
+        fake.seed_project(
+            project_id=80,
+            project_client_id=0,
+            project_name="Internal operations",
+        )
+        fake.seed_ticket(
+            ticket_id=11,
+            ticket_client_id=0,
+            ticket_project_id=80,
+            ticket_subject="Internal work",
+            ticket_status=2,
+        )
+        fake.seed_ticket(
+            ticket_id=905,
+            ticket_client_id=17,
+            ticket_project_id=80,
+            ticket_subject="Foreign Firewall Secret",
+            ticket_status=2,
+        )
+        fake.seed_ticket(
+            ticket_id=906,
+            ticket_client_id=18,
+            ticket_project_id=80,
+            ticket_subject="Foreign VPN Secret",
+            ticket_status=2,
+        )
+
+    if tool == "get_project_status":
+        declared = {
+            "project_id",
+            "project_name",
+            "project_client_id",
+            "dates",
+            "start",
+            "due",
+            "tickets",
+            "tasks",
+            "hours",
+            "total",
+            "done",
+            "open",
+            "overdue",
+            "percent_done",
+            "worked",
+            "budget",
+            "last_activity",
+        }
+    else:
+        declared = set(Project.model_fields) | set(ProjectStats.model_fields)
+    return ReadCase(
+        tool=tool,
+        arguments={"project_id": 71},
+        seed_visible=visible,
+        seed_hidden=hidden,
+        visible_effect=lambda _fake, row: row["project_id"] == 71,
+        declared_fields=declared,
+        hidden_arguments={"project_id": 90},
+        missing_arguments={"project_id": 99999},
+        embedded_seed=embedded,
+        embedded_arguments={"project_id": 80},
+        embedded_scopes={"client_ids": [0], "project_ids": [80]},
+        embedded_hidden_strings=("Foreign Firewall Secret", "Foreign VPN Secret"),
+        embedded_hidden_numbers=(905, 906, 3),
+        kit=kit,
+    )
+
+
+def _list_project_tickets_case(kit: ToolKit) -> ReadCase:
+    def seed_container(fake):
+        fake.seed_project(project_id=71, project_client_id=0, project_name="Internal project")
+        fake.seed_ticket(
+            ticket_id=11,
+            ticket_client_id=0,
+            ticket_project_id=71,
+            ticket_subject="Visible internal ticket",
+            ticket_status=2,
+        )
+        fake.seed_ticket(
+            ticket_id=905,
+            ticket_client_id=17,
+            ticket_project_id=71,
+            ticket_subject="Foreign firewall marker",
+            ticket_status=2,
+        )
+
+    def add_hidden(fake):
+        return fake.seed_ticket(
+            ticket_id=906,
+            ticket_client_id=18,
+            ticket_project_id=71,
+            ticket_subject="Foreign VPN marker",
+            ticket_status=2,
+        )
+
+    return ReadCase(
+        tool="list_project_tickets",
+        arguments={"project_id": 71},
+        seed_visible=seed_container,
+        seed_hidden=add_hidden,
+        visible_effect=lambda _fake, _row: any(
+            row.get("ticket_id") == 11 for row in _fake.rows["tickets"]
+        ),
+        declared_fields=set(Ticket.model_fields),
+        not_applicable={"missing_arguments": "list_project_tickets is a listing"},
+        embedded_seed=seed_container,
+        embedded_arguments={"project_id": 71},
+        embedded_scopes={"client_ids": [0], "project_ids": [71]},
+        embedded_hidden_strings=("Foreign firewall marker", "Foreign VPN marker"),
+        embedded_hidden_numbers=(905, 906, 3),
+        kit=kit,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("case_factory", "scopes"),
+    [
+        (_list_clients_case, {"client_ids": [17]}),
+        (_list_projects_case, {"client_ids": [17]}),
+        (
+            lambda kit: _project_read_case(kit, "get_project"),
+            {"client_ids": [17]},
+        ),
+        (
+            lambda kit: _project_read_case(kit, "get_project_status"),
+            {"client_ids": [17]},
+        ),
+        (
+            _list_project_tickets_case,
+            {"client_ids": [0], "project_ids": [71]},
+        ),
+    ],
+)
+async def test_project_read_shared_guarantees(
+    tmp_path: Path, case_factory: Any, scopes: dict[str, Any]
+) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes=scopes) as kit:
+        await run_read_suite(case_factory(kit), kit)

@@ -732,6 +732,56 @@ async def test_loopback_post_drop_or_stall_is_uncertain_once(stall: bool) -> Non
 
 
 @pytest.mark.anyio
+async def test_post_dripping_faster_than_phase_timeout_stops_at_total_deadline_once() -> None:
+    requests = 0
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal requests
+        requests += 1
+        headers = await reader.readuntil(b"\r\n\r\n")
+        length = next(
+            int(line.split(b":", 1)[1].strip())
+            for line in headers.split(b"\r\n")
+            if line.lower().startswith(b"content-length:")
+        )
+        await reader.readexactly(length)
+        body = b'{"success":true,"count":1}' + b" " * 100
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        try:
+            for byte in body:
+                writer.write(bytes([byte]))
+                await writer.drain()
+                await asyncio.sleep(0.06)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        writer.close()
+        with contextlib.suppress(ConnectionError):
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    started = asyncio.get_running_loop().time()
+    try:
+        async with HttpxITFlowApi(
+            configured_settings(
+                itflow_base_url=f"http://127.0.0.1:{port}", itflow_timeout_seconds=0.1
+            )
+        ) as api:
+            with pytest.raises(UpstreamUncertain):
+                await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "once"})
+        elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed < 0.8
+        assert requests == 1
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.anyio
 async def test_loopback_dropped_get_connection_retries() -> None:
     requests = 0
 
@@ -837,6 +887,29 @@ async def test_read_all_has_one_overall_timeout_budget() -> None:
     assert caught.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
     assert caught.value.retryable
     assert elapsed < 0.9
+
+
+@pytest.mark.anyio
+async def test_read_all_fast_failures_stop_at_overall_retry_budget() -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503)
+
+    started = asyncio.get_running_loop().time()
+    async with HttpxITFlowApi(
+        configured_settings(itflow_timeout_seconds=0.1),
+        transport=transport_for(handler),
+        jitter=lambda _low, high: high,
+    ) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read_all(ReadEndpoint.CLIENTS, max_items=10000)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert caught.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert calls == 3
+    assert elapsed < 1.1
 
 
 @pytest.mark.anyio

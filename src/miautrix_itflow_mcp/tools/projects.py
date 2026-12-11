@@ -5,9 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import date
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Literal
-from typing import Any
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import (
@@ -326,13 +325,13 @@ async def _get_project(app: AppContext, args: _ProjectId, *, status: bool = Fals
                 "dates": {"start": project.project_start, "due": project.project_due},
             }
             if not has_hidden and stats is not None:
-                tickets = {
+                tickets: dict[str, int | float] = {
                     "total": stats.tickets,
                     "done": stats.done,
                     "open": stats.open,
                     "overdue": stats.overdue,
                 }
-                tasks = {"total": stats.tasks, "done": stats.tasks_done}
+                tasks: dict[str, int | float] = {"total": stats.tasks, "done": stats.tasks_done}
                 if stats.tickets > 0:
                     tickets["percent_done"] = round(stats.done / stats.tickets * 100, 1)
                 if stats.tasks > 0:
@@ -381,34 +380,33 @@ async def _create_project(app: AppContext, args: _CreateProject) -> ToolResult:
     name = _validate_plain(args.project_name)
     _validate_date(args.start)
     _validate_date(args.due)
-    if args.description is not None and len(args.description) > 65535:
-        raise AppError(ErrorCode.INVALID_INPUT, "Description is too long.")
+    _validate_date_order(args.start, args.due)
+    description = _validate_description(args.description or "")
+    budget = _validate_budget(args.budget_hours)
 
     async def prepare(identity: Any, ref: str) -> Plan:
         if args.client_id != 0:
             clients = await app.api.read_all(ReadEndpoint.CLIENTS)
             if not any(Client.from_api(row).client_id == args.client_id for row in clients):
                 raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
-        description = (args.description or "").strip()
         full_description = f"{description} {ref}" if description else ref
         body: dict[str, Any] = {
             "project_name": name,
             "client_id": args.client_id,
-            "project_description": to_itflow_html(full_description),
+            "project_description": full_description,
         }
         if args.start is not None:
             body["project_start"] = args.start
         if args.due is not None:
             body["project_due"] = args.due
-        if args.budget_hours is not None:
-            body["project_budget_hours"] = args.budget_hours
+        if budget is not None:
+            body["project_budget_hours"] = budget
 
         async def verify(written: Any) -> VerifiedEntity:
             if written.insert_id is None:
                 raise AppError(ErrorCode.INTERNAL, "ITFlow did not return the new project ID.")
             project = await _read_project(app, written.insert_id)
-            _verify_project_fields(project, body)
-            return VerifiedEntity(project.project_id, project.to_data())
+            return _verified_project(project, body)
 
         async def reconcile() -> VerifiedEntity | None:
             candidates = await app.api.read_all(
@@ -425,8 +423,7 @@ async def _create_project(app: AppContext, args: _CreateProject) -> ToolResult:
                 )
             if not matches:
                 return None
-            _verify_project_fields(matches[0], body)
-            return VerifiedEntity(matches[0].project_id, matches[0].to_data())
+            return _verified_project(matches[0], body)
 
         return Plan(
             "project",
@@ -438,68 +435,98 @@ async def _create_project(app: AppContext, args: _CreateProject) -> ToolResult:
     return await app.runner.mutate(ToolName.CREATE_PROJECT, args.operation_id, payload, prepare)
 
 
-def _verify_project_fields(project: Project, body: Mapping[str, Any]) -> None:
+def _verified_project(project: Project, body: Mapping[str, Any]) -> VerifiedEntity:
     expected: dict[str, Any] = {
-        "project_id": project.project_id,
         "project_name": project.project_name,
         "client_id": project.project_client_id,
-        "project_description": to_itflow_html(project.project_description or ""),
+        "project_description": project.project_description,
         "project_start": project.project_start or "",
         "project_due": project.project_due or "",
         "project_budget_hours": project.project_budget_hours,
     }
+    warnings: list[str] = []
     for key, wanted in body.items():
+        if key not in expected:
+            continue
         actual = expected.get(key)
-        if key == "project_description":
-            actual = from_itflow_html(project.project_description)
-            wanted = from_itflow_html(str(wanted))
-        elif key == "project_budget_hours" and wanted == "":
-            wanted = None
-        if actual != wanted:
-            raise AppError(ErrorCode.INTERNAL, f"ITFlow did not preserve {key}.")
+        if not _same_value(key, actual, wanted):
+            warnings.append(f"{key}: ITFlow stored a different value.")
+    return VerifiedEntity(
+        project.project_id,
+        project.to_data(),
+        verified=not warnings,
+        warnings=tuple(warnings),
+    )
 
 
 async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
+    has_value = (
+        any(
+            getattr(args, field) is not None
+            for field in ("project_name", "description", "start", "due", "budget_hours")
+        )
+        or args.clear_budget
+    )
+    if not has_value:
+        raise AppError(ErrorCode.INVALID_INPUT, "At least one project field must be supplied.")
     if args.clear_budget and args.budget_hours is not None:
         raise AppError(ErrorCode.INVALID_INPUT, "Use either budget_hours or clear_budget.")
     if args.project_name is not None:
         _validate_plain(args.project_name)
+    if args.description is not None:
+        _validate_description(args.description)
     _validate_date(args.start, allow_clear=True)
     _validate_date(args.due, allow_clear=True)
+    if args.start is not None and args.due is not None:
+        _validate_date_order(args.start, args.due)
+    budget = _validate_budget(args.budget_hours)
 
-    async def prepare(_identity: Any, _ref: str) -> Plan:
+    async def prepare(identity: Any, ref: str) -> Plan:
         project = await _read_project(app, args.project_id)
+        app.policy.authorize_scope(identity, ToolName.UPDATE_PROJECT, project.scope())
         if project.project_completed_at or project.project_archived_at:
             raise AppError(
                 ErrorCode.PRECONDITION_FAILED, "Completed or archived projects cannot be updated."
             )
+        description_input = (
+            _validate_description(args.description)
+            if "description" in args.model_fields_set and args.description is not None
+            else _normalized_text(project.project_description)
+        )
+        retained_refs = re.findall(r"MCP-REF:[0-9a-f]{16}", project.project_description or "")
         values: dict[str, Any] = {}
         if args.project_name is not None:
             values["project_name"] = _validate_plain(args.project_name)
         if "description" in args.model_fields_set and args.description is not None:
-            old = project.project_description or ""
-            refs = re.findall(r"MCP-REF:[0-9a-f]{16}", old)
-            descr = args.description.strip()
-            for ref in refs:
-                if not contains_ref(descr, ref):
-                    descr = f"{descr}\n{ref}" if descr else ref
-            values["project_description"] = to_itflow_html(descr)
-        if "start" in args.model_fields_set:
+            values["project_description"] = description_input
+        if args.start is not None:
             values["project_start"] = args.start or ""
-        if "due" in args.model_fields_set:
+        if args.due is not None:
             values["project_due"] = args.due or ""
         if args.clear_budget:
             values["project_budget_hours"] = ""
-        elif args.budget_hours is not None:
-            values["project_budget_hours"] = args.budget_hours
+        elif "budget_hours" in args.model_fields_set and budget is not None:
+            values["project_budget_hours"] = budget
+        elif "budget_hours" in args.model_fields_set and budget is None:
+            values["project_budget_hours"] = ""
+
+        desired_start = args.start if "start" in args.model_fields_set else project.project_start
+        desired_due = args.due if "due" in args.model_fields_set else project.project_due
+        _validate_date_order(desired_start, desired_due)
+        if args.expected_updated_at is not None and (
+            project.project_updated_at != args.expected_updated_at
+        ):
+            raise AppError(ErrorCode.CONFLICT, "Project changed since expected_updated_at.")
         actual = {
             "project_name": project.project_name,
-            "project_description": to_itflow_html(project.project_description or ""),
+            "project_description": project.project_description,
             "project_start": project.project_start or "",
             "project_due": project.project_due or "",
             "project_budget_hours": project.project_budget_hours,
         }
-        values = {key: value for key, value in values.items() if actual[key] != value}
+        values = {
+            key: value for key, value in values.items() if not _same_value(key, actual[key], value)
+        }
         if not values:
             return Plan(
                 "project",
@@ -507,24 +534,37 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
                 [],
                 already_satisfied=VerifiedEntity(project.project_id, project.to_data()),
             )
+        # References are stored only when a real update is needed, so a second operation
+        # asking for the already-current values remains a no-op. Any actual update has a
+        # stable reconciliation marker, including updates to dates, name, or budget.
+        parts = [description_input] if description_input else []
+        for old_ref in retained_refs:
+            if old_ref not in parts:
+                parts.append(old_ref)
+        if ref not in parts:
+            parts.append(ref)
+        full_description = " ".join(parts)
+        if len(full_description) > 65535:
+            raise AppError(
+                ErrorCode.INVALID_INPUT, "Description is too long after references are kept."
+            )
+        values["project_description"] = full_description
         body = {"project_id": project.project_id, "client_id": project.project_client_id, **values}
 
         async def verify(_written: Any) -> VerifiedEntity:
             current = await _read_project(app, project.project_id)
-            _verify_project_fields(current, body)
-            return VerifiedEntity(current.project_id, current.to_data())
+            return _verified_project(current, body)
 
         async def reconcile() -> VerifiedEntity | None:
             current = await _read_project(app, project.project_id)
-            try:
-                _verify_project_fields(current, body)
-            except AppError:
+            if not contains_ref(current.project_description, ref):
                 return None
-            return VerifiedEntity(current.project_id, current.to_data())
+            return _verified_project(current, body)
 
         async def precheck() -> None:
             if args.expected_updated_at is not None:
                 latest = await _read_project(app, project.project_id)
+                app.policy.authorize_scope(identity, ToolName.UPDATE_PROJECT, latest.scope())
                 if latest.project_updated_at != args.expected_updated_at:
                     raise AppError(ErrorCode.CONFLICT, "Project changed since expected_updated_at.")
 
@@ -540,9 +580,10 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
 
 
 async def _apply_template(app: AppContext, args: _ApplyTemplate) -> ToolResult:
-    async def prepare(_identity: Any, _ref: str) -> Plan:
+    async def prepare(identity: Any, _ref: str) -> Plan:
         project = await _read_project(app, args.project_id)
-        if project.has_contact:
+        app.policy.authorize_scope(identity, ToolName.APPLY_PROJECT_TEMPLATE, project.scope())
+        if project.has_contact is not False:
             raise AppError(
                 ErrorCode.PRECONDITION_FAILED,
                 "Project has a contact; template application may notify a customer.",
@@ -555,7 +596,8 @@ async def _apply_template(app: AppContext, args: _ApplyTemplate) -> ToolResult:
 
         async def precheck() -> None:
             latest = await _read_project(app, project.project_id)
-            if latest.has_contact:
+            app.policy.authorize_scope(identity, ToolName.APPLY_PROJECT_TEMPLATE, latest.scope())
+            if latest.has_contact is not False:
                 raise AppError(
                     ErrorCode.PRECONDITION_FAILED,
                     "Project has a contact; template application may notify a customer.",
@@ -576,13 +618,18 @@ async def _apply_template(app: AppContext, args: _ApplyTemplate) -> ToolResult:
             if (
                 isinstance(raised, bool)
                 or not isinstance(raised, int)
-                or raised < 1
+                or raised < 0
                 or len(current.tickets) != initial_count + raised
             ):
                 raise AppError(
                     ErrorCode.INTERNAL, "ITFlow did not confirm the expected template ticket count."
                 )
-            return VerifiedEntity(current.project_id, current.to_data())
+            data = current.to_data()
+            data.pop("tickets", None)
+            return VerifiedEntity(
+                current.project_id,
+                {**data, "tickets_raised": raised},
+            )
 
         async def reconcile() -> None:
             return None
@@ -667,7 +714,10 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         ToolName.GET_PROJECT,
         _ProjectId,
         get_project,
-        description=f"Read one project and compact ticket details. {common}",
+        description=(
+            f"Read one project and its ITFlow statistics; use list_project_tickets for tickets. "
+            f"{common}"
+        ),
         destructive=False,
     )
     register_tool(
@@ -677,8 +727,9 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         _ProjectId,
         status,
         description=(
-            "Read ITFlow project progress statistics; ticket and task stats remain "
-            f"separate. {common}"
+            "Read compact ITFlow project progress: tickets, tasks, hours, dates, and activity. "
+            "Percentages appear only when a total is above zero. "
+            f"{common}"
         ),
         destructive=False,
     )
@@ -698,8 +749,9 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         _CreateProject,
         create,
         description=(
-            "Create a project without a template, manager, or contact; the owner can "
-            f"review it in ITFlow. {common}"
+            "Create a project without a template, manager, or contact. If the result is "
+            "outcome_unknown, retry with the same operation_id; the owner can review it in "
+            f"ITFlow. {common}"
         ),
         destructive=False,
     )
@@ -709,7 +761,11 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         ToolName.UPDATE_PROJECT,
         _UpdateProject,
         update,
-        description=f"Update an open project; the owner reviews the result in ITFlow. {common}",
+        description=(
+            "Update an open project; completed and archived projects are refused. If the result "
+            "is outcome_unknown, retry with the same operation_id. The owner reviews changes in "
+            f"ITFlow. {common}"
+        ),
         destructive=True,
     )
     register_tool(
@@ -722,7 +778,8 @@ def register(mcp: MCPServer, app: AppContext) -> None:
             "Apply a template only after confirming its ID in Admin > Templates > Projects. "
             "Existing tickets require explicit permission; duplicate applies add tickets, "
             "uncertain outcomes need owner review. It never applies when a contact is "
-            f"attached; the owner reviews the result in ITFlow. {common}"
+            "attached; the result includes the number of tickets raised. On outcome_unknown, "
+            f"do not use a new operation_id; the owner reviews it in ITFlow. {common}"
         ),
         destructive=True,
     )
