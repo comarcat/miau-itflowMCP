@@ -47,6 +47,7 @@ KNOWN_STATUS_KEYS = frozenset({"blocked"})
 KNOWN_VARIABLES = frozenset(
     {
         "ITFLOW_BASE_URL",
+        "ITFLOW_HOST_HEADER",
         "ITFLOW_API_KEY_FILE",
         "ITFLOW_API_KEY",
         "ITFLOW_CA_FILE",
@@ -174,6 +175,8 @@ class Settings:
     """Source networks allowed to connect: strict, private or loopback only, at least /16
     (IPv4) or /48 (IPv6). Non-empty when ``bind`` is not loopback. The server also always
     accepts loopback and ``bind`` itself."""
+    itflow_host_header: str = ""
+    """Host header Apache uses to select the ITFlow virtual host."""
 
     def identity_named(self, name: str) -> Identity | None:
         """Return the identity called ``name``, if any."""
@@ -184,7 +187,10 @@ def _is_loopback(host: str) -> bool:
     if host.lower() == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host.strip("[]")).is_loopback
+        address = ipaddress.ip_address(host.strip("[]"))
+        return (
+            address.version == 4 and address in ipaddress.ip_network("127.0.0.0/8")
+        ) or address == ipaddress.ip_address("::1")
     except ValueError:
         return False
 
@@ -438,6 +444,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     # --- ITFlow connection -------------------------------------------------------
     base_url = ""
     raw_url = required("ITFLOW_BASE_URL")
+    host_header = get("ITFLOW_HOST_HEADER") or ""
     if raw_url is not None:
         parts = urlsplit(raw_url)
         try:
@@ -453,6 +460,14 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             problems.add("ITFLOW_BASE_URL: http is only allowed for loopback hosts; use https.")
         else:
             base_url = raw_url.rstrip("/")
+    if host_header and not re.fullmatch(
+        r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
+        r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*",
+        host_header,
+    ):
+        problems.add("ITFLOW_HOST_HEADER: must be a hostname without a port or path.")
+    if base_url and _is_loopback(urlsplit(base_url).hostname or "") and not host_header:
+        problems.add("ITFLOW_HOST_HEADER: required when ITFLOW_BASE_URL is loopback.")
 
     key_value: str | None = None
     if get("ITFLOW_API_KEY") and get("ITFLOW_API_KEY_FILE"):
@@ -602,6 +617,12 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             problems.add("MCP_ALLOWED_HOSTS: required when MCP_BIND is not loopback.")
         elif any("*" in _host_part(h) for h in hosts):
             problems.add("MCP_ALLOWED_HOSTS: the host part must not contain a wildcard.")
+        if "mcp-flow.miautrix.tech" not in hosts:
+            problems.add("MCP_ALLOWED_HOSTS: must include mcp-flow.miautrix.tech.")
+        if "mcp-flow.miautrix.tech" in hosts:
+            hosts = (*hosts, "mcp-flow.miautrix.tech:8765")
+        elif "mcp-flow.miautrix.tech:8765" in hosts:
+            hosts = (*hosts, "mcp-flow.miautrix.tech")
     sources: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     if (raw_sources := get("MCP_ALLOWED_SOURCES")) is not None:
         for item in _csv(raw_sources):
@@ -639,6 +660,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
 
     return Settings(
         itflow_base_url=base_url,
+        itflow_host_header=host_header,
         itflow_api_key=Secret(key_value or ""),
         itflow_ca_file=ca_file,
         itflow_timeout_seconds=timeout,

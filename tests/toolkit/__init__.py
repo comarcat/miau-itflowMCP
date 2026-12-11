@@ -293,6 +293,7 @@ class ToolKit:
         identities_path.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
         env = {
             "ITFLOW_BASE_URL": base_url,
+            "ITFLOW_HOST_HEADER": "flow.miautrix.tech",
             "ITFLOW_API_KEY": self.fake.api_key,
             "MCP_ALLOWED_CLIENT_IDS": ",".join(map(str, self.allowed_client_ids)),
             "MCP_DB_PATH": str(self.db_path),

@@ -316,6 +316,12 @@ def test_http_server_uses_exact_configured_bind_and_port(monkeypatch) -> None:
     assert server.config.timeout_graceful_shutdown == HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
 
 
+def test_http_server_refuses_exposed_bind_without_tls() -> None:
+    settings = SimpleNamespace(bind="10.11.1.30", port=8765, tls_cert_file=None, tls_key_file=None)
+    with pytest.raises(AppError, match="network listener requires"):
+        _create_http_server(object(), settings, tls_context=None)
+
+
 def test_http_app_is_stateless(monkeypatch) -> None:
     from starlette.applications import Starlette
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ConfigDict
@@ -20,6 +22,16 @@ _HEALTH_PROBE_CONCURRENCY = 3
 _COULD_NOT_REACH_ITFLOW = "Could not reach ITFlow."
 _ITFLOW_DENIAL = "ITFlow refused the request."
 _INTERMEDIARY_DENIAL = "An intermediary refused the request."
+
+
+def _itflow_route(base_url: str) -> str:
+    host = urlsplit(base_url).hostname or ""
+    if host.lower() == "localhost":
+        return "loopback"
+    try:
+        return "loopback" if ipaddress.ip_address(host).is_loopback else "network"
+    except ValueError:
+        return "network"
 
 
 class _Args(BaseModel):
@@ -103,6 +115,7 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                 or any(value == _ITFLOW_DENIAL for value in denial_reasons.values()),
                 "mcp_version": __version__,
                 "transport": app.settings.transport,
+                "itflow_route": _itflow_route(app.settings.itflow_base_url),
                 "read_only": app.settings.read_only,
                 "read_endpoints": results,
                 "read_endpoint_denial_reasons": denial_reasons,

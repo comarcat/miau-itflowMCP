@@ -53,7 +53,9 @@ class _Policy:
 
 
 def _app(api: _Api, *, read_only: bool = True) -> AppContext:
-    settings = SimpleNamespace(transport="stdio", read_only=read_only)
+    settings = SimpleNamespace(
+        transport="stdio", read_only=read_only, itflow_base_url="http://127.0.0.1"
+    )
     return cast(
         AppContext,
         SimpleNamespace(
@@ -66,6 +68,18 @@ def _app(api: _Api, *, read_only: bool = True) -> AppContext:
     )
 
 
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://127.4.5.6", "loopback"),
+        ("https://localhost:443", "loopback"),
+        ("https://flow.miautrix.tech", "network"),
+    ],
+)
+def test_health_route_identifies_loopback_by_host(url: str, expected: str) -> None:
+    assert health_module._itflow_route(url) == expected
+
+
 @pytest.mark.anyio
 async def test_health_uses_valid_read_probes_and_reports_missing_endpoint() -> None:
     api = _Api()
@@ -76,6 +90,7 @@ async def test_health_uses_valid_read_probes_and_reports_missing_endpoint() -> N
     assert payload is not None
     assert payload["ok"] is True
     assert payload["data"]["itflow_available"] is True
+    assert payload["data"]["itflow_route"] == "loopback"
     assert payload["data"]["read_endpoints"]["projects/read.php"] == "missing"
     assert payload["data"]["read_endpoints"]["tasks/read.php"] == "denied"
     assert payload["data"]["read_endpoints"]["ticket_replies/read.php"] == "unavailable"

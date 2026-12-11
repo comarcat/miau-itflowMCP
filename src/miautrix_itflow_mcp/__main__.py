@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import logging
 import os
 import secrets
@@ -146,7 +147,15 @@ def _load_tls_context(settings: Settings) -> ssl.SSLContext | None:
             ErrorCode.INVALID_INPUT,
             "MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE must be configured together.",
         )
+    exposed = False
+    with contextlib.suppress(AttributeError, ValueError):
+        exposed = not ipaddress.ip_address(settings.bind.strip("[]")).is_loopback
     if settings.tls_cert_file is None or settings.tls_key_file is None:
+        if exposed:
+            raise AppError(
+                ErrorCode.INVALID_INPUT,
+                "A network listener requires MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE.",
+            )
         return None
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -174,6 +183,16 @@ def _create_http_server(
     import uvicorn
 
     from .server import create_http_app
+
+    try:
+        exposed = not ipaddress.ip_address(settings.bind.strip("[]")).is_loopback
+    except ValueError:
+        exposed = True
+    if exposed and tls_context is None:
+        raise AppError(
+            ErrorCode.INVALID_INPUT,
+            "A network listener requires MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE.",
+        )
 
     class SignalSafeServer(uvicorn.Server):
         @contextmanager
