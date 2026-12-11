@@ -1,8 +1,8 @@
 """Stateful fake for the ITFlow 26.12.9 MCP endpoint allowlist.
 
-Known approximations: CCs, invoice, fill-ins, category and phase; reply status
-corner cases; mail recipients; 405/401 order; key in the body; truncation; flat
-403. Behavior comments cite the read-only ITFlow source tree.
+Known approximations: invoice, fill-ins, category and phase; reply status
+corner cases; 405/401 order; key in the body; truncation; flat 403. Behavior
+comments cite the read-only ITFlow source tree.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ KEYS = {
     "project_phases": "project_phase_id",
     "ticket_replies": "ticket_reply_id",
     "documents": "document_id",
+    "ticket_ccs": "ticket_cc_id",
 }
 SCOPE = {
     "clients": "client_id",
@@ -156,6 +157,9 @@ class FakeITFlow:
             row.setdefault("ticket_closed_at", None)
             row.setdefault("ticket_created_at", now)
             row.setdefault("ticket_updated_at", None)
+        elif table == "ticket_ccs":
+            row.setdefault("ticket_cc_name", "Fixture CC")
+            row.setdefault("ticket_cc_email", "cc@example.invalid")
         elif table == "projects":
             row.setdefault("project_prefix", "PRJ-")
             row.setdefault("project_number", iid)
@@ -246,9 +250,13 @@ class FakeITFlow:
     def seed_reply(self, ticket_id: int, **values: Any) -> dict[str, Any]:
         return self.seed("ticket_replies", ticket_reply_ticket_id=ticket_id, **values)
 
+    def seed_ticket_cc(self, ticket_id: int, **values: Any) -> dict[str, Any]:
+        return self.seed("ticket_ccs", ticket_cc_ticket_id=ticket_id, **values)
+
     def seed_approval(self, task_id: int, **values: Any) -> dict[str, Any]:
         return self.seed(
-            "task_approvals", approval_task_id=task_id, approval_status="pending", **values
+            "task_approvals",
+            **{"approval_task_id": task_id, "approval_status": "pending", **values},
         )
 
     def seed_document(self, **values: Any) -> dict[str, Any]:
@@ -625,6 +633,15 @@ class FakeITFlow:
                 row.setdefault("project_reference", self._project_ref(row))
         if table == "tickets":
             for row in rows:
+                row["ticket_ccs"] = [
+                    {
+                        key: deepcopy(cc[key])
+                        for key in ("ticket_cc_id", "ticket_cc_name", "ticket_cc_email")
+                        if key in cc
+                    }
+                    for cc in self.rows["ticket_ccs"]
+                    if _intval(cc.get("ticket_cc_ticket_id")) == _intval(row.get("ticket_id"))
+                ]
                 row.setdefault("ticket_url_key", f"fixture-url-{row.get('ticket_id')}")
                 row.pop("ticket_url", None)
                 if "ticket_id" not in p:
@@ -1465,6 +1482,14 @@ class FakeITFlow:
                 ticket["ticket_resolved_at"] = self._now()
             if status != old:
                 ticket["ticket_updated_at"] = self._now()
+                if self.client_notifications_enabled and self._ticket_status_has_recipients(ticket):
+                    self.customer_events.append(
+                        {
+                            "kind": "email",
+                            "source": "ticket_status_change",
+                            "ticket_id": ticket["ticket_id"],
+                        }
+                    )
             if status == 4 and old != 4 and contact and self.sms_enabled:
                 self.customer_events.append(
                     {"kind": "sms", "source": "reply_status_4", "ticket_id": ticket["ticket_id"]}
@@ -1484,6 +1509,26 @@ class FakeITFlow:
                     }
                 )
         return self._created(row["ticket_reply_id"]), 200
+
+    def _ticket_status_has_recipients(self, ticket: dict[str, Any]) -> bool:
+        if ticket.get("ticket_contact_id"):
+            return True
+        if any(
+            _intval(cc.get("ticket_cc_ticket_id")) == _intval(ticket.get("ticket_id"))
+            for cc in self.rows["ticket_ccs"]
+        ):
+            return True
+        client_id = _intval(ticket.get("ticket_client_id"))
+        return bool(
+            client_id
+            and any(
+                _intval(contact.get("contact_client_id")) == client_id
+                and _intval(contact.get("contact_id")) != _intval(ticket.get("ticket_contact_id"))
+                and contact.get("contact_company_ticket_emails") == "all"
+                and not contact.get("contact_archived_at")
+                for contact in self.rows["contacts"]
+            )
+        )
 
     def _documents_create(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # documents/create.php:20 inserts document_client_id; client documents show in portal.

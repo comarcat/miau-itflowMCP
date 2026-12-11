@@ -178,6 +178,7 @@ class Ticket(_Entity):
     ticket_assigned_to: OptionalId = None
     ticket_internal: Flag = None
     has_contact: bool | None = None
+    has_ccs: bool | None = None
     ticket_billable: Flag = None
     ticket_created_at: Date = None
     ticket_updated_at: Date = None
@@ -196,6 +197,9 @@ class Ticket(_Entity):
             row["ticket_reference"] = _reference(row.get("ticket_prefix"), row.get("ticket_number"))
         if "has_contact" not in row and "ticket_contact_id" in row:
             row["has_contact"] = _zero_to_none(row["ticket_contact_id"]) is not None
+        if "has_ccs" not in row and "ticket_ccs" in row:
+            ccs = row["ticket_ccs"]
+            row["has_ccs"] = bool(ccs) if isinstance(ccs, list) else None
         return row
 
     @property

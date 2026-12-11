@@ -21,10 +21,10 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
 | 2.0 | Banco de pruebas común de las herramientas | Codex D + Sonnet | 1.2, 1.3, 1.4 | done |
 | 2.1 | Proyectos, clientes, progreso, plantillas | Codex A + C | 1.1, 1.2 ¹ | done |
-| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
+| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | done |
 | 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | done |
 | 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | done |
-| 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | planned |
+| 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | in_progress |
 | 3.2 | Instalación LXC y smoke tests | Codex | 3.1 | planned |
 | 3.3 | UAT en proyecto piloto y autorización de producción | Owner | 3.2 | planned |
 
@@ -122,8 +122,8 @@ El tope del apagado con SQLite ocupado se corrigió en `9dde02b`. Faltan dos pru
 Cubre A02, A04 y A09.
 
 ### 2.2 Tickets — Codex B
-- [ ] `get_ticket`, `create_work_package`, `update_work_package`, `resolve_work_package`
-- [ ] `add_internal_note`, `log_work`, `report_blocker` (siempre Internal)
+- [x] `get_ticket`, `create_work_package`, `update_work_package`, `resolve_work_package`
+- [x] `add_internal_note`, `log_work`, `report_blocker` (siempre Internal)
 
 Cubre A03, A05 y A06.
 

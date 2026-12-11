@@ -430,6 +430,59 @@ async def test_auth_permissions_methods_path_redaction_and_fault_controls():
 
 
 @pytest.mark.anyio
+async def test_ticket_cc_read_shape_and_status_change_mail_recipients():
+    fake = FakeITFlow()
+    ticket = fake.seed_ticket(ticket_id=1, ticket_client_id=8, ticket_contact_id=0)
+    fake.seed_ticket_cc(
+        ticket["ticket_id"], ticket_cc_name="Watcher", ticket_cc_email="watcher@example.invalid"
+    )
+    async with api(fake) as client:
+        response = await client.get("/api/v1/tickets/read.php", params={"ticket_id": 1})
+        row = response.json()["data"][0]
+        assert row["ticket_ccs"] == [
+            {
+                "ticket_cc_id": 1,
+                "ticket_cc_name": "Watcher",
+                "ticket_cc_email": "watcher@example.invalid",
+            }
+        ]
+        await client.post(
+            "/api/v1/ticket_replies/create.php",
+            json={"ticket_id": 1, "client_id": 8, "ticket_reply": "private", "ticket_status": 2},
+        )
+    assert any(event["source"] == "ticket_status_change" for event in fake.customer_events)
+    with pytest.raises(AssertionError):
+        fake.assert_no_customer_contact()
+
+    contact_fake = FakeITFlow()
+    contact_fake.seed_ticket(ticket_id=2, ticket_client_id=8, ticket_contact_id=55)
+    async with api(contact_fake) as client:
+        await client.post(
+            "/api/v1/ticket_replies/create.php",
+            json={"ticket_id": 2, "client_id": 8, "ticket_reply": "private", "ticket_status": 2},
+        )
+    assert any(event["source"] == "ticket_status_change" for event in contact_fake.customer_events)
+    with pytest.raises(AssertionError):
+        contact_fake.assert_no_customer_contact()
+
+    colleague_fake = FakeITFlow()
+    colleague_fake.seed_ticket(ticket_id=3, ticket_client_id=8, ticket_contact_id=0)
+    colleague_fake.seed_contact(
+        8, contact_id=66, contact_company_ticket_emails="all", contact_primary=1
+    )
+    async with api(colleague_fake) as client:
+        await client.post(
+            "/api/v1/ticket_replies/create.php",
+            json={"ticket_id": 3, "client_id": 8, "ticket_reply": "private", "ticket_status": 2},
+        )
+    assert any(
+        event["source"] == "ticket_status_change" for event in colleague_fake.customer_events
+    )
+    with pytest.raises(AssertionError):
+        colleague_fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
 async def test_human_helpers_raise_and_php_intval_and_fault_after_write_is_read_timeout():
     f = FakeITFlow()
     f.seed_ticket(ticket_id=1, ticket_client_id=0)
