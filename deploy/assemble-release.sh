@@ -83,7 +83,8 @@ UV_LINK_MODE=copy "$UV" run --no-project --with pip==24.3.1 python -m pip downlo
   "${platform_args[@]}" -r "$TMP/target-requirements.txt"
 [[ -n "$(find "$TMP/wheelhouse" -maxdepth 1 -name '*.whl' -print -quit)" ]] || { echo 'No target wheels downloaded.' >&2; exit 1; }
 mv "$TMP/wheelhouse" "$OUT/deploy/wheelhouse"
-cp "$ROOT/deploy/mcp_deploy.py" "$ROOT/deploy/server.env.example" "$OUT/deploy/"
+cp "$ROOT/deploy/mcp_deploy.py" "$OUT/deploy/"
+cp "$ROOT/.env.example" "$OUT/deploy/server.env.example"
 printf 'python=3.13\narchitecture=%s\n' "$ARCH" > "$OUT/deploy/TARGET"
 (cd "$OUT/deploy" && { sha256sum ./*.whl requirements.txt TARGET mcp_deploy.py server.env.example; sha256sum wheelhouse/*.whl; } > SHA256SUMS)
 echo "Release bundle assembled at $OUT; verify SHA256SUMS and transfer the entire directory."
