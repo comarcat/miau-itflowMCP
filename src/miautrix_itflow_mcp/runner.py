@@ -531,7 +531,15 @@ class OperationRunner:
                     retryable=True,
                 )
                 await self._audit_later(
-                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "failed",
+                    error,
+                    started,
+                    plan.scope,
+                    audit_key=audit_key,
                 )
                 return ToolResult.failure(error, operation_id)
             acquired, previous, audit_id = await self.database.reserve(
@@ -565,7 +573,15 @@ class OperationRunner:
                 )
             else:
                 await self._audit_later(
-                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "failed",
+                    error,
+                    started,
+                    plan.scope,
+                    audit_key=audit_key,
                 )
             return ToolResult.failure(error, operation_id)
         if acquired == "busy":
@@ -573,7 +589,15 @@ class OperationRunner:
                 ErrorCode.OPERATION_IN_PROGRESS, "This operation is already in progress."
             )
             await self._audit_later(
-                identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                "failed",
+                error,
+                started,
+                plan.scope,
+                audit_key=audit_key,
             )
             return ToolResult.failure(error, operation_id)
         if acquired == "mismatch":
@@ -582,7 +606,15 @@ class OperationRunner:
                 "This operation ID was used with different input.",
             )
             await self._audit_later(
-                identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                "failed",
+                error,
+                started,
+                plan.scope,
+                audit_key=audit_key,
             )
             return ToolResult.failure(error, operation_id)
         if acquired == "existing" and previous is not None:
@@ -599,6 +631,7 @@ class OperationRunner:
                     started,
                     _scope_from_record(previous),
                     replay.entity_id,
+                    audit_key=audit_key,
                 )
                 return replay
             if previous["status"] == "pending":
@@ -606,12 +639,28 @@ class OperationRunner:
                     ErrorCode.OPERATION_IN_PROGRESS, "This operation is already in progress."
                 )
                 await self._audit_later(
-                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                    identity,
+                    tool,
+                    operation_id,
+                    payload_hash,
+                    "failed",
+                    error,
+                    started,
+                    plan.scope,
+                    audit_key=audit_key,
                 )
                 return ToolResult.failure(error, operation_id)
             error = AppError(ErrorCode.INTERNAL, "The operation state changed unexpectedly.")
             await self._audit_later(
-                identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                "failed",
+                error,
+                started,
+                plan.scope,
+                audit_key=audit_key,
             )
             return ToolResult.failure(error, operation_id)
         if audit_id is None:

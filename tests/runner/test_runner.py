@@ -1872,3 +1872,54 @@ async def test_rate_window_boundary_and_replay_deadline_constants_are_pinned(tmp
 
 async def _outcome(value):
     return value
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("owned_audit_first", [False, True])
+async def test_reservation_refusal_and_deadline_share_one_audit_row(
+    tmp_path, monkeypatch, owned_audit_first
+):
+    import miautrix_itflow_mcp.runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_ATTEMPTED_REPLAY_TIMEOUT_SECONDS", 0.05)
+    runner, db, api, payload = await _unknown_operation(tmp_path, f"busy-audit-{owned_audit_first}")
+    operation_id = f"busy-audit-{owned_audit_first}"
+    before = await asyncio.to_thread(
+        lambda: db._connection.execute(
+            "SELECT count(*) FROM audit WHERE operation_id=?", (operation_id,)
+        ).fetchone()[0]
+    )
+
+    async def busy_reservation(*_args, **_kwargs):
+        if not owned_audit_first:
+            await asyncio.sleep(0.1)
+        return "busy", {"status": "pending"}, None
+
+    monkeypatch.setattr(db, "reserve", busy_reservation)
+    if owned_audit_first:
+        original_complete = runner._reserve_and_complete
+
+        async def audit_then_delay(*args, **kwargs):
+            result = await original_complete(*args, **kwargs)
+            await asyncio.sleep(0.1)
+            return result
+
+        monkeypatch.setattr(runner, "_reserve_and_complete", audit_then_delay)
+
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT,
+        operation_id,
+        payload,
+        lambda _identity, _ref: asyncio.sleep(0, result=build_plan(api)),
+    )
+    assert not result.ok and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    await asyncio.sleep(0.15)
+    rows = await asyncio.to_thread(
+        lambda: db._connection.execute(
+            "SELECT count(*),count(DISTINCT audit_key) FROM audit WHERE operation_id=?",
+            (operation_id,),
+        ).fetchone()
+    )
+    assert tuple(rows) == (before + 1, before + 1)
+    await runner.shutdown()
+    await db.close()
