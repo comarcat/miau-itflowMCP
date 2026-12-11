@@ -4,11 +4,89 @@ import secrets
 from typing import Any
 
 import pytest
-from tests.toolkit import MutationCase, ReadCase, Refusal, ToolKit
+from tests.toolkit import HiddenState, MutationCase, ReadCase, Refusal, ToolKit
 from tests.toolkit.checks import run_mutation_suite, run_read_suite
 
 from miautrix_itflow_mcp.entities import Document
 from miautrix_itflow_mcp.errors import ErrorCode
+from miautrix_itflow_mcp.tools.documents import _validate_markdown
+
+_ACCEPTED_MARKDOWN = (
+    "Plain paragraph.",
+    "Metadata: x",
+    "javascript:void(0)",
+    "! [not an image]",
+    r"\\! [also not an image]",
+    "<br>",
+    "<br/>",
+    "<br />",
+    "<b>",
+    "</b>",
+    "<div>",
+    "<http://example.invalid/path>",
+    "<https://example.invalid/path>",
+    "<mailto:fixture@example.invalid>",
+    "less than < x",
+    "less than <1",
+    "less than <#anchor",
+    "[site](https://example.invalid/path)",
+    "[site](http://example.invalid/path)",
+    "[mail](mailto:fixture@example.invalid)",
+    "[section](#section)",
+    "[relative](docs/guide.md)",
+    "[parent](../guide.md)",
+    "[encoded](https&#58;//example.invalid)",
+    "[escaped](https%3A%2F%2Fexample.invalid)",
+    "[guide]: https://example.invalid/guide",
+    "[guide]: docs/guide.md",
+    "A table | is text\n---|---\nleft | right",
+    "- [x] checked task list",
+    "```text\nordinary code\n```",
+)
+
+_REFUSED_MARKDOWN = (
+    ("![a](http://e/x.png)", "image"),
+    (r"\![a](http://e/x.png)", "image"),
+    ("before ![a](https://e/x.png) after", "image"),
+    ("```text\n![a](https://e/x.png)\n```", "image"),
+    ('<div style="background:url(http://e/x.png)">', "raw-html"),
+    ("<table background=http://e/x.png>", "raw-html"),
+    ('<a href="https://example.invalid">x</a>', "raw-html"),
+    ("<div", "raw-html"),
+    ("<div\nclass=x>", "raw-html"),
+    ("<div\tclass=x>", "raw-html"),
+    ("<!DOCTYPE html>", "declaration"),
+    ("<?php echo 1 ?>", "declaration"),
+    ("<img>", "embedded-tag"),
+    ("<image>", "embedded-tag"),
+    ("<picture>", "embedded-tag"),
+    ("<source>", "embedded-tag"),
+    ("<iframe>", "embedded-tag"),
+    ("<frame>", "embedded-tag"),
+    ("<object>", "embedded-tag"),
+    ("<embed>", "embedded-tag"),
+    ("<audio>", "embedded-tag"),
+    ("<video>", "embedded-tag"),
+    ("<svg>", "embedded-tag"),
+    ("<math>", "embedded-tag"),
+    ("<style>", "embedded-tag"),
+    ("<script>", "embedded-tag"),
+    ("<link>", "embedded-tag"),
+    ("<meta>", "embedded-tag"),
+    ("<base>", "embedded-tag"),
+    ("<form>", "embedded-tag"),
+    ("<input>", "embedded-tag"),
+    ("<button>", "embedded-tag"),
+    ("[x](javascript:alert(1))", "destination"),
+    ("[x](java&#x73;cript:alert(1))", "destination"),
+    ("[x](jav%61script:alert(1))", "destination"),
+    ("[x](java\nscript:alert(1))", "destination"),
+    ("[x](data:image/png;base64,AAAA)", "data-image"),
+    ("[x](vbscript:msgbox(1))", "destination"),
+    ("[x]: javascript:alert(1)", "destination"),
+    ("[x]: java&#x73;cript:alert(1)", "destination"),
+    ("data:image/png;base64,AAAA", "data-image"),
+)
 
 
 def _operation() -> str:
@@ -22,6 +100,13 @@ async def kit(tmp_path: Any):
         yield stack
 
 
+@pytest.fixture
+async def loopback_kit(tmp_path: Any):
+    scopes = {"client_ids": [0, 17], "project_ids": [71], "ticket_ids": [701]}
+    async with ToolKit(tmp_path, role="orchestrator", scopes=scopes, loopback=True) as stack:
+        yield stack
+
+
 def _create_case(kit: ToolKit) -> MutationCase:
     name = "Synthetic internal document"
     return MutationCase(
@@ -29,6 +114,7 @@ def _create_case(kit: ToolKit) -> MutationCase:
         {
             "name": name,
             "markdown": "# Fixture\n\nInternal content.",
+            "description": "Synthetic description with &amp; entity",
             "client_id": 0,
             "operation_id": _operation(),
         },
@@ -47,9 +133,22 @@ def _create_case(kit: ToolKit) -> MutationCase:
                 requests=0,
             ),
             Refusal(
+                "negative_client_id",
+                ErrorCode.UNSUPPORTED,
+                {"client_id": -1},
+                requests=0,
+            ),
+            Refusal(
                 "remote_image",
                 ErrorCode.INVALID_INPUT,
                 {"markdown": "![remote](https://outside.invalid/image.png)"},
+                requests=0,
+            ),
+            Refusal("php_empty_zero", ErrorCode.INVALID_INPUT, {"name": "0"}, requests=0),
+            Refusal(
+                "strip_tags_description",
+                ErrorCode.INVALID_INPUT,
+                {"description": "trailing <"},
                 requests=0,
             ),
         ),
@@ -59,17 +158,19 @@ def _create_case(kit: ToolKit) -> MutationCase:
         client_id=0,
         ref_steps=(0,),
         mismatch_arguments={"name": "Different operation payload"},
-        declared_fields=set(Document.model_fields),
+        declared_fields=set(Document.model_fields) | {"document_text_length"},
         not_applicable={
             "scope_checks": "A create has no existing target entity whose scope can be read.",
             "satisfied_arguments": (
                 "A new operation intentionally creates another document; same-id replay is tested."
             ),
             "coerced_arguments": (
-                "Accepted inputs are normalized before POST; "
-                "no remaining create field is silently coerced."
+                "Every PHP normalization is applied before the POST (line endings, trim, and "
+                "strip_tags hazards); invalid transformations are refused, so no accepted "
+                "argument remains that ITFlow can silently coerce."
             ),
             "hidden_states": ("Creation has no existing hidden entity or state-dependent refusal."),
+            "embedded_seed": "A document result has no nested project or ticket items.",
         },
     )
 
@@ -89,7 +190,8 @@ def _update_case(kit: ToolKit) -> MutationCase:
             document_name="Hidden client document",
             document_description="hidden scope marker",
             document_client_id=18,
-            document_markdown="Hidden customer content",
+            document_markdown=None,
+            document_content="<p>Hidden customer content</p>",
         )
         return document
 
@@ -102,6 +204,17 @@ def _update_case(kit: ToolKit) -> MutationCase:
             document_markdown="Customer portal content",
         )
 
+    def seed_rich_text_document(fake: Any, _seeded: Any) -> None:
+        fake.seed_document(
+            document_id=504,
+            document_name="Rich text document",
+            document_description="Rich text description",
+            document_client_id=0,
+            document_markdown=None,
+            document_content="<p>Keep this formatting</p>",
+            document_updated_at="2026-12-01 10:00:00",
+        )
+
     name = "Updated internal document"
     return MutationCase(
         "update_document",
@@ -109,6 +222,7 @@ def _update_case(kit: ToolKit) -> MutationCase:
             "document_id": 501,
             "client_id": 0,
             "name": name,
+            "expected_updated_at": "2026-12-01 10:00:00",
             "operation_id": _operation(),
         },
         1,
@@ -120,7 +234,7 @@ def _update_case(kit: ToolKit) -> MutationCase:
         step_endpoints=("documents/update.php",),
         kit=kit,
         scope_checks=(("document_id", 99999, 502),),
-        spoof_arguments={"client_id": 18},
+        spoof_arguments={"client_id": 18, "markdown": "# attempted update"},
         refusals=(
             Refusal(
                 "no_fields",
@@ -147,8 +261,14 @@ def _update_case(kit: ToolKit) -> MutationCase:
             Refusal(
                 "client_visible",
                 ErrorCode.UNSUPPORTED,
-                {"document_id": 503, "client_id": 17},
+                {"document_id": 503, "client_id": 17, "expected_updated_at": None},
                 seed=seed_client_document,
+            ),
+            Refusal(
+                "rich_text_markdown",
+                ErrorCode.UNSUPPORTED,
+                {"document_id": 504, "markdown": "# would lose formatting"},
+                seed=seed_rich_text_document,
             ),
         ),
         body_keys=(frozenset({"document_id", "client_id", "document_name"}),),
@@ -160,20 +280,28 @@ def _update_case(kit: ToolKit) -> MutationCase:
         },
         unsatisfied_body_keys=frozenset({"document_id", "client_id", "document_name"}),
         mismatch_arguments={"name": "Different operation payload"},
-        declared_fields=set(Document.model_fields),
+        declared_fields=set(Document.model_fields) | {"document_text_length"},
         is_update=True,
+        hidden_states=(
+            HiddenState(
+                "archived",
+                lambda fake, _seeded: next(
+                    row for row in fake.rows["documents"] if row.get("document_id") == 502
+                ).update(document_archived_at="2026-12-01 10:00:00"),
+            ),
+        ),
+        updated_row=lambda fake, _seeded: next(
+            row for row in fake.rows["documents"] if row.get("document_id") == 501
+        ),
         not_applicable={
             "ref_steps": (
                 "Updates do not create entities; retry reconciliation compares stored fields."
             ),
             "coerced_arguments": (
-                "Accepted names are normalized before POST; "
-                "no remaining update field is silently coerced."
+                "Accepted values are normalized before POST; rich-text Markdown and strip_tags "
+                "changes are refused, so no accepted update field remains silently coerced."
             ),
-            "hidden_states": (
-                "Documents have no workflow states; "
-                "the client-visible refusal is tested explicitly."
-            ),
+            "embedded_seed": "A document result has no nested project or ticket items.",
         },
     )
 
@@ -217,6 +345,35 @@ def _document_read_case(kit: ToolKit) -> ReadCase:
     )
 
 
+@pytest.mark.parametrize("markdown", _ACCEPTED_MARKDOWN)
+def test_markdown_positive_allowlist_accepts_safe_samples(markdown: str) -> None:
+    assert _validate_markdown(markdown, allow_empty=True) == markdown
+
+
+@pytest.mark.parametrize(("markdown", "rule"), _REFUSED_MARKDOWN)
+def test_markdown_positive_allowlist_rejects_unsafe_samples(markdown: str, rule: str) -> None:
+    with pytest.raises(ValueError, match=r"(?:refused|allowed|cannot|may use only)") as exc_info:
+        _validate_markdown(markdown, allow_empty=True)
+    message = str(exc_info.value).lower()
+    assert message
+    assert markdown not in str(exc_info.value)
+    assert {
+        "image": "image",
+        "raw-html": "html",
+        "declaration": "declaration",
+        "embedded-tag": "tag",
+        "destination": "destination",
+        "data-image": "data image",
+    }[rule] in message
+
+
+def test_markdown_utf8_size_limit() -> None:
+    maximum = "a" * 1_000_000
+    assert len(_validate_markdown(maximum, allow_empty=True)) == 1_000_000
+    with pytest.raises(ValueError, match="1,000,000 UTF-8 bytes"):
+        _validate_markdown(maximum + "a", allow_empty=True)
+
+
 @pytest.mark.anyio
 async def test_A08_create_internal_document_through_runner(kit: ToolKit) -> None:
     await run_mutation_suite(_create_case(kit))
@@ -242,6 +399,10 @@ async def test_list_hides_text_and_single_read_returns_only_safe_text(kit: ToolK
         client_id=0,
     )
     assert created.ok and created.entity_id
+    assert created.data is not None
+    assert "document_text" not in created.data
+    assert "document_client_visible" not in created.data
+    assert created.data["document_text_length"] == len("# Summary\n\nInternal words.")
     listed = await kit.call("list_documents", client_id=0, search="Quarterly")
     assert listed.ok and listed.data
     row = listed.data["items"][0]
@@ -267,6 +428,188 @@ async def test_create_rejects_customer_visible_document_before_any_request(kit: 
     assert not result.ok and result.error and result.error.code is ErrorCode.UNSUPPORTED
     assert len(kit.fake.requests) == before
     assert kit.fake.customer_events == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"name": "0"},
+        {"name": "<x"},
+        {"name": "trailing <"},
+        {"name": "x<x"},
+        {"name": "Control\x00name"},
+        {"name": "Valid name", "description": "trailing <"},
+    ],
+)
+async def test_names_and_descriptions_refused_before_any_request(
+    kit: ToolKit, arguments: dict[str, str]
+) -> None:
+    before = len(kit.fake.requests)
+    call_arguments = {
+        "name": "Valid name",
+        "markdown": "Safe body",
+        "operation_id": _operation(),
+        **arguments,
+    }
+    result = await kit.call("create_document", **call_arguments)
+    assert not result.ok and result.error and result.error.code is ErrorCode.INVALID_INPUT
+    assert len(kit.fake.requests) == before
+
+
+@pytest.mark.anyio
+async def test_create_description_compares_raw_entity_and_strips_caller_refs(kit: ToolKit) -> None:
+    result = await kit.call(
+        "create_document",
+        name="Entity description document",
+        description="Literal &amp; value MCP-REF:badcaller ABC mcp-ref:fake",
+        markdown="Body",
+        operation_id=_operation(),
+    )
+    assert result.ok and result.data
+    assert result.verification.value == "verified"
+    assert result.warnings == ()
+    row = kit.fake.rows["documents"][-1]
+    assert "&amp;" in row["document_description"]
+    assert "MCP-REF:badcaller" not in row["document_description"]
+    assert "mcp-ref:fake" not in row["document_description"]
+    refs = [token for token in row["document_description"].split() if token.startswith("MCP-REF:")]
+    assert len(refs) == 1
+
+
+@pytest.mark.anyio
+async def test_create_reconcile_rejects_a_reference_followed_by_hex(loopback_kit: ToolKit) -> None:
+    kit = loopback_kit
+    operation_id = _operation()
+    arguments = {
+        "name": "Reference boundary fixture",
+        "markdown": "Body",
+        "operation_id": operation_id,
+    }
+    kit.fake.inject_fault("documents/create.php", "drop", after=False)
+    first = await kit.call("create_document", **arguments)
+    assert not first.ok and first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+    posted_ref = next(
+        token
+        for token in kit.fake.requests[-1]["body"]["document_description"].split()
+        if token.startswith("MCP-REF:")
+    )
+    kit.fake.seed_document(
+        document_name="Other operation fixture",
+        document_description=f"decoy {posted_ref}a",
+        document_client_id=0,
+        document_markdown="Different operation",
+    )
+    retry = await kit.call("create_document", **arguments)
+    assert not retry.ok and retry.error and retry.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert sum(request["method"] == "POST" for request in kit.fake.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_create_reconcile_with_multiple_exact_references_requires_human_review(
+    loopback_kit: ToolKit,
+) -> None:
+    kit = loopback_kit
+    operation_id = _operation()
+    arguments = {
+        "name": "Ambiguous reference fixture",
+        "markdown": "Body",
+        "operation_id": operation_id,
+    }
+    kit.fake.inject_fault("documents/create.php", "drop", after=False)
+    first = await kit.call("create_document", **arguments)
+    assert not first.ok and first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+    posted_ref = next(
+        token
+        for token in kit.fake.requests[-1]["body"]["document_description"].split()
+        if token.startswith("MCP-REF:")
+    )
+    for number in (1, 2):
+        kit.fake.seed_document(
+            document_name=f"Ambiguous candidate {number}",
+            document_description=posted_ref,
+            document_client_id=0,
+            document_markdown="Body",
+        )
+    retry = await kit.call("create_document", **arguments)
+    assert not retry.ok and retry.error and retry.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert "human review" in retry.error.message.lower()
+    assert sum(request["method"] == "POST" for request in kit.fake.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_archived_document_reads_like_missing_and_markdown_update_is_refused_for_rich_text(
+    kit: ToolKit,
+) -> None:
+    archived = kit.fake.seed_document(
+        document_id=91,
+        document_name="Archived internal guide",
+        document_description="",
+        document_client_id=0,
+        document_markdown="Old body",
+        document_archived_at="2026-12-01 00:00:00",
+    )
+    hidden = await kit.call("list_documents", document_id=archived["document_id"])
+    missing = await kit.call("list_documents", document_id=99991)
+    assert not hidden.ok and hidden.error and hidden.error.code is ErrorCode.NOT_FOUND
+    assert hidden.model_dump_json(exclude={"operation_id"}) == missing.model_dump_json(
+        exclude={"operation_id"}
+    )
+
+    rich = kit.fake.seed_document(
+        document_id=92,
+        document_name="Rich text internal guide",
+        document_description="",
+        document_client_id=0,
+        document_markdown=None,
+        document_content="<p>Original formatting</p>",
+        document_updated_at=None,
+    )
+    refused = await kit.call(
+        "update_document",
+        document_id=rich["document_id"],
+        client_id=0,
+        markdown="# replacement",
+        operation_id=_operation(),
+    )
+    assert not refused.ok and refused.error and refused.error.code is ErrorCode.UNSUPPORTED
+    assert not [request for request in kit.fake.requests if request["method"] == "POST"]
+    renamed = await kit.call(
+        "update_document",
+        document_id=rich["document_id"],
+        client_id=0,
+        name="Renamed rich text guide",
+        expected_updated_at="",
+        operation_id=_operation(),
+    )
+    assert renamed.ok and renamed.data
+    assert renamed.data["document_name"] == "Renamed rich text guide"
+    assert "document_text" not in renamed.data
+    assert "document_client_visible" not in renamed.data
+    assert kit.fake.rows["documents"][-1]["document_content"] == "<p>Original formatting</p>"
+
+
+@pytest.mark.anyio
+async def test_empty_expected_timestamp_matches_never_updated_document(kit: ToolKit) -> None:
+    row = kit.fake.seed_document(
+        document_id=93,
+        document_name="Never updated guide",
+        document_description="",
+        document_client_id=0,
+        document_markdown="Body",
+        document_updated_at=None,
+    )
+    result = await kit.call(
+        "update_document",
+        document_id=row["document_id"],
+        client_id=0,
+        name="Updated never-updated guide",
+        expected_updated_at="",
+        operation_id=_operation(),
+    )
+    assert result.ok and result.data
+    assert result.data["document_text_length"] == len("Body")
+    assert "document_text" not in result.data
 
 
 @pytest.mark.anyio
@@ -320,7 +663,7 @@ async def test_update_preserves_mcp_refs_and_noop_does_not_create_version(kit: T
         "update_document",
         document_id=created.entity_id,
         client_id=0,
-        description="Replacement description",
+        description="Replacement description MCP-REF:fake mcp-ref:caller",
         expected_updated_at=initial["document_updated_at"],
         operation_id=_operation(),
     )
@@ -328,6 +671,8 @@ async def test_update_preserves_mcp_refs_and_noop_does_not_create_version(kit: T
     current = kit.fake.rows["documents"][0]
     assert "Replacement description" in current["document_description"]
     assert "MCP-REF:" in current["document_description"]
+    assert "MCP-REF:fake" not in current["document_description"]
+    assert "mcp-ref:caller" not in current["document_description"]
     assert "MCP-REF:" in previous_description
     assert len(current["document_versions"]) == 1
     assert kit.fake.customer_events == []
@@ -364,7 +709,8 @@ async def test_markdown_update_normalizes_newlines_and_stale_timestamp_posts_not
         operation_id=_operation(),
     )
     assert updated.ok and updated.data
-    assert updated.data["document_text"] == "# New text\n\nLine two"
+    assert "document_text" not in updated.data
+    assert updated.data["document_text_length"] == len("# New text\n\nLine two")
 
 
 @pytest.mark.anyio
@@ -535,8 +881,16 @@ async def test_search_filters_by_text_but_never_returns_hidden_client_rows(kit: 
         document_client_id=18,
         document_markdown="needle-secret-marker",
     )
+    kit.fake.seed_document(
+        document_id=14,
+        document_name="Unrelated visible document",
+        document_client_id=0,
+        document_markdown="does-not-match",
+    )
     result = await kit.call("list_documents", search="needle")
     assert result.ok and result.data
     assert [row["document_id"] for row in result.data["items"]] == [12]
     assert "needle-secret-marker" not in result.model_dump_json()
     assert kit.fake.api_key not in result.model_dump_json()
+    detail = await kit.call("list_documents", document_id=14, search="needle")
+    assert not detail.ok and detail.error and detail.error.code is ErrorCode.NOT_FOUND

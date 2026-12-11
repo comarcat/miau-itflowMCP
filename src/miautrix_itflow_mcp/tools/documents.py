@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from html import unescape
 from typing import Any
+from urllib.parse import unquote
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
@@ -18,13 +21,42 @@ from . import register_tool
 
 _MAX_MARKDOWN_CHARS = 1_000_000
 _MAX_DESCRIPTION_CHARS = 10_000
-_UNSAFE_DOCUMENT_MARKERS = re.compile(
-    r"(?is)(?<!\\)!\s*\[|<\s*img\b|<\s*(?:iframe|object|embed|audio|video|source)\b|"
-    r"(?:javascript|vbscript|data)\s*:"
+_IMAGE_MARKER = "!["
+_RAW_TAG_START = re.compile(r"<(?:(?:/)?[A-Za-z]|[!?])")
+_RAW_TAG = re.compile(r"</?([A-Za-z][A-Za-z0-9:-]*)(?: */?>)")
+_AUTOLINK = re.compile(r"<(?:https?|mailto):[^\s\"'<>()]+>", re.IGNORECASE)
+_INLINE_DESTINATION = re.compile(r"\]\(\s*(?:<([^<>]*)>|([^)]*))", re.IGNORECASE)
+_REFERENCE_DESTINATION = re.compile(
+    r"(?m)^[ \t]{0,3}\[[^\]\r\n]+\]:[ \t]*(?:<([^<>]*)>|([^\r\n]*))"
 )
+_DATA_IMAGE_SOURCE = re.compile(r"(?is)data\s*:\s*image\s*/")
+_FORBIDDEN_HTML_TAGS = frozenset(
+    {
+        "img",
+        "image",
+        "picture",
+        "source",
+        "iframe",
+        "frame",
+        "object",
+        "embed",
+        "audio",
+        "video",
+        "svg",
+        "math",
+        "style",
+        "script",
+        "link",
+        "meta",
+        "base",
+        "form",
+        "input",
+        "button",
+    }
+)
+_REF_TOKEN = re.compile(r"MCP-REF:[^\s]+", re.IGNORECASE)
 _TAG_LIKE = re.compile(r"<\S")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_REF_TOKEN = re.compile(r"MCP-REF:[0-9a-fA-F]{16}")
 
 
 class _ListArgs(BaseModel):
@@ -81,8 +113,9 @@ class _CreateArgs(BaseModel):
     )
     client_id: StrictInt = Field(
         default=0,
-        ge=0,
-        description="Must be 0; client-visible documents are unsupported.",
+        description=(
+            "Must be 0; any other value is unsupported because it creates a portal document."
+        ),
         json_schema_extra={"enum": [0]},
     )
 
@@ -154,8 +187,15 @@ class _UpdateArgs(BaseModel):
 
 def _validate_plain(value: str, field: str, *, allow_empty: bool = True) -> str:
     cleaned = value.strip()
-    if _CONTROL.search(value) or _TAG_LIKE.search(value) or (not allow_empty and not cleaned):
-        raise ValueError(f"invalid {field}")
+    if _CONTROL.search(value):
+        raise ValueError(f"{field} cannot contain control characters; remove them.")
+    if _TAG_LIKE.search(value) or ("<" in value and value.rstrip().endswith("<")):
+        raise ValueError(f"{field} cannot contain text that ITFlow strip_tags() would change.")
+    # documents/create.php:17 uses empty($name), for which the string "0" is empty in PHP.
+    if field == "name" and cleaned == "0":
+        raise ValueError("name cannot be 0 because ITFlow treats it as empty; choose another name.")
+    if not allow_empty and not cleaned:
+        raise ValueError(f"{field} cannot be empty; provide a non-empty value.")
     # escapeSql() calls strip_tags() and trim() on document names/descriptions.
     # Flatten whitespace so ITFlow's stored value compares to the requested value.
     return " ".join(cleaned.split())
@@ -163,23 +203,88 @@ def _validate_plain(value: str, field: str, *, allow_empty: bool = True) -> str:
 
 def _validate_markdown(value: str, *, allow_empty: bool = False) -> str:
     normalized = _normalize_markdown(value)
-    # PHP's Markdown renderer allows raw HTML then applies HTMLPurifier. It still permits
-    # HTTP(S) and data URI images (functions/markdown.php:45-72; functions/files.php:897-909;
-    # functions/sanitize.php:11-17), which can fetch outside resources when a document opens.
-    # Refuse image syntax and active URI markers; ordinary external links remain user-clicked.
-    if (
-        _CONTROL.search(normalized)
-        or (not allow_empty and not normalized.strip())
-        or _UNSAFE_DOCUMENT_MARKERS.search(normalized)
-    ):
-        raise ValueError("unsafe or empty Markdown")
+    # markdownToHtml() uses League\CommonMark's GitHubFlavoredMarkdownConverter with raw HTML
+    # enabled, unsafe-link filtering, nesting=50 and LF soft breaks (markdown.php:45-68).
+    # markdownSaveImages() rewrites data:image inputs into uploads (markdown.php:207-225),
+    # so even a plain-text data:image token is refused. GFM emits images only for ![ syntax;
+    # raw HTML attributes are blocked below. External autolinks become clickable anchors,
+    # not automatically fetched resources; raw table styling is only ITFlow's local CSS class.
+    if _CONTROL.search(normalized):
+        raise ValueError("Markdown cannot contain control characters; remove them.")
+    if not allow_empty and not normalized.strip():
+        raise ValueError("Markdown cannot be empty; add text or a heading.")
+    if _IMAGE_MARKER in normalized:
+        raise ValueError("Markdown images are refused; use a plain-text link instead.")
+    if _DATA_IMAGE_SOURCE.search(normalized):
+        raise ValueError(
+            "Inline data images are refused because ITFlow stores them as uploads; "
+            "remove the image and use plain text."
+        )
+    _validate_raw_html(normalized)
+    _validate_destinations(normalized)
     if len(normalized.encode("utf-8")) > _MAX_MARKDOWN_CHARS:
-        raise ValueError("Markdown exceeds the document size limit")
+        raise ValueError("Markdown exceeds 1,000,000 UTF-8 bytes; shorten the document.")
     return normalized
 
 
 def _normalize_markdown(value: str) -> str:
     return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _validate_raw_html(markdown: str) -> None:
+    for candidate in _RAW_TAG_START.finditer(markdown):
+        start = candidate.start()
+        if markdown[start + 1] in "!?":
+            raise ValueError(
+                "HTML declarations and processing instructions are refused; use Markdown text."
+            )
+        tag = _RAW_TAG.match(markdown, start)
+        if tag is not None:
+            name = tag.group(1).lower()
+            if name in _FORBIDDEN_HTML_TAGS:
+                raise ValueError(
+                    "Embedded media and active HTML tags are refused; use plain Markdown."
+                )
+            continue
+        if _AUTOLINK.match(markdown, start) is not None:
+            continue
+        raise ValueError(
+            "Raw HTML with attributes or incomplete tags is refused; use a tag without "
+            "attributes or write the content in Markdown."
+        )
+
+
+def _normalise_destination(destination: str) -> str:
+    decoded = unescape(destination)
+    for _ in range(3):
+        unquoted = unquote(decoded)
+        if unquoted == decoded:
+            break
+        decoded = unquoted
+    return "".join(
+        char
+        for char in decoded
+        if not char.isspace() and not unicodedata.category(char).startswith("C")
+    )
+
+
+def _destination_is_safe(destination: str) -> bool:
+    normalized = _normalise_destination(destination)
+    scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", normalized)
+    return scheme is None or scheme.group(1).lower() in {"http", "https", "mailto"}
+
+
+def _validate_destinations(markdown: str) -> None:
+    destinations = [
+        match.group(1) if match.group(1) is not None else match.group(2)
+        for pattern in (_INLINE_DESTINATION, _REFERENCE_DESTINATION)
+        for match in pattern.finditer(markdown)
+    ]
+    if any(not _destination_is_safe(destination) for destination in destinations):
+        raise ValueError(
+            "Link destinations may use only http, https, mailto, fragments, or relative paths; "
+            "change the destination."
+        )
 
 
 def _api_rows(rows: list[dict[str, Any]]) -> list[Document]:
@@ -190,6 +295,17 @@ def _document_payload(document: Document, *, include_text: bool) -> dict[str, An
     data = document.to_data()
     if not include_text:
         data.pop("document_text", None)
+    if document.document_client_id == 0:
+        # client/documents.php:20 requires document_client_id to match the portal client;
+        # db.sql:1806 defaults the flag to 1, but it has no portal meaning for client 0.
+        data.pop("document_client_visible", None)
+    return data
+
+
+def _document_result(document: Document) -> dict[str, Any]:
+    data = _document_payload(document, include_text=True)
+    text = data.pop("document_text", "")
+    data["document_text_length"] = len(text)
     return data
 
 
@@ -218,7 +334,10 @@ async def _read(app: AppContext, args: _ListArgs) -> ToolResult:
                 raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
             document = documents[0]
             return ReadOutcome.single(
-                "document", document.document_id, document.to_data(), document.scope()
+                "document",
+                document.document_id,
+                _document_payload(document, include_text=True),
+                document.scope(),
             )
         rows = await app.api.read_all(ReadEndpoint.DOCUMENTS, params, max_items=1000)
         docs = [doc for doc in _api_rows(rows) if _search_match(doc, args.search)]
@@ -239,16 +358,13 @@ def _refs(description: str | None) -> list[str]:
 
 def _with_ref(description: str | None, ref: str) -> str:
     text = " ".join((description or "").split())
-    lines = _refs(text)
-    if ref not in lines:
-        lines.append(ref)
     body = " ".join(_REF_TOKEN.sub("", text).split())
-    return " ".join(part for part in (body, *lines) if part)
+    return " ".join(part for part in (body, ref) if part)
 
 
 def _preserve_refs(description: str, previous_description: str) -> str:
     text = " ".join(description.split())
-    lines = _refs(text)
+    lines: list[str] = []
     for existing in _refs(previous_description):
         if existing not in lines:
             lines.append(existing)
@@ -320,7 +436,7 @@ async def _create(app: AppContext, args: _CreateArgs) -> ToolResult:
             )
             return VerifiedEntity(
                 document.document_id,
-                document.to_data(),
+                _document_result(document),
                 verified=not warnings,
                 warnings=warnings,
             )
@@ -343,7 +459,7 @@ async def _create(app: AppContext, args: _CreateArgs) -> ToolResult:
             )
             return VerifiedEntity(
                 document.document_id,
-                document.to_data(),
+                _document_result(document),
                 verified=not warnings,
                 warnings=warnings,
             )
@@ -367,7 +483,7 @@ def _document_warnings(
         warnings.append("document_name: ITFlow stored a different value.")
     if (
         description is not None
-        and " ".join((document.document_description or "").split()) != description
+        and " ".join(str(raw.get("document_description", "") or "").split()) != description
     ):
         warnings.append("document_description: ITFlow stored a different value.")
     if markdown is not None and (
@@ -395,14 +511,25 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
         app.policy.authorize_scope(identity, ToolName.UPDATE_DOCUMENT, scope)
         if args.client_id != document.document_client_id:
             raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
-        if (
-            args.expected_updated_at is not None
-            and args.expected_updated_at != document.document_updated_at
-        ):
-            raise AppError(ErrorCode.CONFLICT, "The document changed since it was read.")
 
-        async def reject_client_document() -> None:
-            if document.document_client_id != 0:
+        async def check_preconditions() -> None:
+            # Re-read in precheck: prepare can be separated from this point by a
+            # concurrent update. Scope authorization must precede timestamp comparison
+            # so a hidden document still answers like a missing one.
+            current_rows = await app.api.read(
+                ReadEndpoint.DOCUMENTS, {"document_id": args.document_id}
+            )
+            if not current_rows:
+                raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+            current = _safe_document(current_rows[0])
+            app.policy.authorize_scope(identity, ToolName.UPDATE_DOCUMENT, current.scope())
+            if args.client_id != current.document_client_id:
+                raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+            if args.expected_updated_at is not None and args.expected_updated_at != (
+                current.document_updated_at or ""
+            ):
+                raise AppError(ErrorCode.CONFLICT, "The document changed since it was read.")
+            if current.document_client_id != 0:
                 raise AppError(
                     ErrorCode.UNSUPPORTED,
                     "Client-visible documents are unsupported because ITFlow exposes them "
@@ -425,7 +552,7 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
                         _never_reconciled,
                     ),
                 ),
-                precheck=reject_client_document,
+                precheck=check_preconditions,
             )
 
         old_markdown = raw.get("document_markdown")
@@ -441,11 +568,11 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             else raw_description
         )
 
-        if args.markdown is not None and "document_markdown" not in raw:
+        if args.markdown is not None and raw.get("document_markdown") is None:
             raise AppError(
                 ErrorCode.UNSUPPORTED,
-                "ITFlow did not return document_markdown, so this document cannot be "
-                "compared safely.",
+                "This document is stored as rich text; change it in ITFlow to preserve its "
+                "formatting, or update only its name or description.",
             )
         fields: dict[str, Any] = {}
         if args.name is not None and args.name != " ".join(document.document_name.split()):
@@ -462,7 +589,7 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
                 "document",
                 scope,
                 steps=(),
-                already_satisfied=VerifiedEntity(document.document_id, document.to_data()),
+                already_satisfied=VerifiedEntity(document.document_id, _document_result(document)),
             )
 
         body: dict[str, Any] = {
@@ -501,7 +628,7 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             warnings = await compare(current, current_raw)
             return VerifiedEntity(
                 current.document_id,
-                current.to_data(),
+                _document_result(current),
                 verified=not warnings,
                 warnings=warnings,
             )
@@ -518,7 +645,7 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             warnings = await compare(current, current_raw)
             if warnings:
                 return None
-            return VerifiedEntity(current.document_id, current.to_data())
+            return VerifiedEntity(current.document_id, _document_result(current))
 
         # documents/update.php:49-60 versions every update, while lines 82-121
         # preserve or replace Markdown and normalize line endings before storage.
@@ -528,7 +655,7 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             steps=(
                 Step("update_document", WriteEndpoint.DOCUMENTS_UPDATE, body, verify, reconcile),
             ),
-            precheck=reject_client_document,
+            precheck=check_preconditions,
         )
 
     return await app.runner.mutate(ToolName.UPDATE_DOCUMENT, args.operation_id, payload, prepare)
