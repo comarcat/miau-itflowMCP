@@ -273,14 +273,21 @@ async def test_A15_crash_points_reopen_to_safe_recoverable_state(tmp_path, crash
 
     resumed = Database(path)
     await resumed.start()
-    expected_operation = "succeeded" if crash_at == "completed" else "unknown"
-    assert (await resumed.lookup("crash", "crash-op-001"))["status"] == expected_operation
+    expected_operation = {
+        "reserved": "failed",
+        "completed": "succeeded",
+    }.get(crash_at, "unknown")
+    operation = await resumed.lookup("crash", "crash-op-001")
+    assert operation["status"] == expected_operation
+    if crash_at == "reserved":
+        assert operation["error_code"] == "internal"
+        assert operation["retryable"] == 1
     audit_outcome = await asyncio.to_thread(
         lambda: resumed._connection.execute(
             "SELECT outcome FROM audit WHERE operation_id='crash-op-001'"
         ).fetchone()[0]
     )
-    assert audit_outcome == ("succeeded" if crash_at == "completed" else "unknown")
+    assert audit_outcome == expected_operation
     if crash_at in {"written", "verified", "completed"}:
         expected_step = "written" if crash_at == "written" else "succeeded"
         assert await resumed.step_status("crash", "crash-op-001", "create") == expected_step
