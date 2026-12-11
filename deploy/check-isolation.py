@@ -1,36 +1,47 @@
 #!/usr/bin/python3
-"""Fail closed when this service can see ITFlow or a MariaDB socket."""
+"""Refuse startup unless systemd hides the configured ITFlow and MariaDB paths."""
 
 import os
 import socket
 import sys
 
+
+def fail(reason: str) -> None:
+    sys.stderr.write(f"Isolation check failed: {reason}.\n")
+    raise SystemExit(1)
+
+
 config = os.environ.get("WEB_CONFIG_FILE", "")
 uploads = os.environ.get("WEB_UPLOADS_DIR", "")
 socket_dir = os.environ.get("MARIADB_SOCKET_DIR", "")
 if not config or not uploads or not socket_dir:
-    sys.stderr.write("Isolation paths are not configured.\n")
-    raise SystemExit(1)
-try:
-    with open(config, "rb"):
-        sys.stderr.write("ITFlow config.php is readable.\n")
-        raise SystemExit(1)
-except (PermissionError, FileNotFoundError):
-    pass
-try:
-    os.listdir(uploads)
-    sys.stderr.write("ITFlow uploads are listable.\n")
-    raise SystemExit(1)
-except (PermissionError, FileNotFoundError):
-    pass
-try:
-    names = os.listdir(socket_dir)
-except (PermissionError, FileNotFoundError):
-    names = []
-for name in names:
-    path = os.path.join(socket_dir, name)
-    if not os.path.exists(path):
-        continue
-    if not socket.socket(socket.AF_UNIX).connect_ex(path):
-        sys.stderr.write("A MariaDB socket is reachable.\n")
-        raise SystemExit(1)
+    fail("server.env isolation paths are missing")
+
+if os.path.exists(config):
+    try:
+        with open(config, "rb"):
+            fail("ITFlow config.php is visible and readable")
+    except PermissionError:
+        fail("ITFlow config.php is visible in the service namespace")
+
+if os.path.exists(uploads):
+    try:
+        os.listdir(uploads)
+    except PermissionError:
+        fail("ITFlow uploads are visible in the service namespace")
+    fail("ITFlow uploads are visible and listable")
+
+if os.path.exists(socket_dir):
+    try:
+        names = os.listdir(socket_dir)
+    except PermissionError:
+        fail("MariaDB socket directory is visible in the service namespace")
+    for name in names:
+        path = os.path.join(socket_dir, name)
+        connection = socket.socket(socket.AF_UNIX)
+        try:
+            if connection.connect_ex(path) == 0:
+                fail("a MariaDB socket accepted a connection")
+        finally:
+            connection.close()
+    fail("MariaDB socket directory is visible in the service namespace")

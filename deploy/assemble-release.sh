@@ -140,7 +140,7 @@ LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=
 AmbientCapabilities=
-InaccessiblePaths=-/run/mysqld
+InaccessiblePaths=@WEB_CONFIG_FILE@ @WEB_UPLOADS_DIR@ @MARIADB_SOCKET_DIR@
 UNIT
 printf 'python=3.13\narchitecture=%s\n' "$ARCH" > "$OUT/deploy/TARGET"
 (cd "$OUT/deploy" && { sha256sum ./*.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example; sha256sum wheelhouse/*.whl; } > SHA256SUMS)

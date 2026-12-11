@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -10,7 +11,16 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from deploy.mcp_deploy import DeployError, parse_env, parser, verify_bundle  # noqa: E402
+from deploy.mcp_deploy import (  # noqa: E402
+    DeployError,
+    Paths,
+    System,
+    isolation_paths,
+    parse_env,
+    parser,
+    release_unit,
+    verify_bundle,
+)
 
 
 def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
@@ -20,6 +30,40 @@ def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
     }
     with pytest.raises(DeployError):
         parse_env(b"MCP_BIND=$(touch /tmp/no)\n")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="server isolation paths are POSIX paths")
+def test_isolation_paths_positive_control_and_release_unit_render(tmp_path: Path) -> None:
+    config = tmp_path / "itflow/config.php"
+    uploads = tmp_path / "itflow/uploads"
+    sockets = tmp_path / "run/mysqld"
+    config.parent.mkdir(parents=True)
+    config.write_text("fake config")
+    uploads.mkdir()
+    sockets.mkdir(parents=True)
+    raw = (
+        f"WEB_CONFIG_FILE={config}\nWEB_UPLOADS_DIR={uploads}\nMARIADB_SOCKET_DIR={sockets}\n"
+    ).encode()
+    paths = Paths(
+        base=tmp_path / "opt",
+        etc=tmp_path / "etc",
+        state=tmp_path / "state",
+        deploy=tmp_path / "deploy",
+        unit=tmp_path / "unit.service",
+    )
+    paths.etc.mkdir()
+    (paths.etc / "server.env").write_bytes(raw)
+    release = paths.base / "releases" / "release-0123456789abcdef"
+    release.mkdir(parents=True)
+    (release / "unit.service").write_text(
+        "InaccessiblePaths=@WEB_CONFIG_FILE@ @WEB_UPLOADS_DIR@ @MARIADB_SOCKET_DIR@\n"
+    )
+    assert isolation_paths(System(paths), raw) == (str(config), str(uploads), str(sockets))
+    rendered = release_unit(System(paths), release).decode()
+    assert f"InaccessiblePaths={config} {uploads} {sockets}" in rendered
+    config.unlink()
+    with pytest.raises(DeployError):
+        isolation_paths(System(paths), raw)
 
 
 def test_bundle_rejects_empty_changed_missing_and_unlisted_files(tmp_path: Path) -> None:

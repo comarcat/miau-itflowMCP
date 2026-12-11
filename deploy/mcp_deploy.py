@@ -161,13 +161,20 @@ class System:
             f"{'https' if tls else 'http'}://{f'[{host}]' if ':' in host else host}:{port}/healthz"
         )
         args = ["curl", "--fail", "--silent", "--max-time", "2"]
+        args.append("--show-error")
         args.append(url)
         until = time.monotonic() + 30
+        last_error = "sin respuesta de /healthz"
         while time.monotonic() < until:
-            if self.active() and self.run(args, check=False, timeout=3).returncode == 0:
-                return
+            if self.active():
+                result = self.run(args, check=False, timeout=3)
+                if result.returncode == 0:
+                    return
+                last_error = result.stderr.decode(errors="replace").strip() or last_error
             time.sleep(1)
-        raise DeployError("El servicio no se estabilizó o /healthz no respondió en 30 s.")
+        raise DeployError(
+            f"El servicio no se estabilizó o /healthz no respondió en 30 s: {last_error}"
+        )
 
 
 def parse_env(raw: bytes) -> dict[str, str]:
@@ -243,14 +250,44 @@ def activate(system: System, release: Path) -> None:
     system.run(["systemctl", "stop", SERVICE])
     system.replace_link(system.p.base / "current", release)
     system.write(system.p.isolation, system.read(release / "check-isolation.py"), 0o755)
-    system.write(system.p.unit, system.read(release / "unit.service"))
+    system.write(system.p.unit, release_unit(system, release))
     system.run(["systemd-analyze", "verify", str(system.p.unit)])
     system.run(["systemctl", "daemon-reload"])
     system.run(["systemctl", "start", SERVICE])
     system.health(system.p.etc / "network.env")
 
 
-def preflight(system: System) -> None:
+def isolation_paths(system: System, raw: bytes | None = None) -> tuple[str, str, str]:
+    source = raw if raw is not None else system.read(system.p.etc / "server.env")
+    env = parse_env(source)
+    keys = ("WEB_CONFIG_FILE", "WEB_UPLOADS_DIR", "MARIADB_SOCKET_DIR")
+    paths = tuple(env.get(key, "") for key in keys)
+    for key, value in zip(keys, paths, strict=True):
+        if (
+            not value
+            or not Path(value).is_absolute()
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
+            or ".." in Path(value).parts
+        ):
+            raise DeployError(f"{key} debe ser una ruta absoluta simple.")
+    config, uploads, sockets = paths
+    if not Path(config).is_file() or not Path(uploads).is_dir() or not Path(sockets).is_dir():
+        raise DeployError("No existe config.php, uploads o el directorio de sockets indicado.")
+    return config, uploads, sockets
+
+
+def release_unit(system: System, release: Path) -> bytes:
+    content = system.read(release / "unit.service")
+    paths = isolation_paths(system)
+    tokens = (b"@WEB_CONFIG_FILE@", b"@WEB_UPLOADS_DIR@", b"@MARIADB_SOCKET_DIR@")
+    for token, value in zip(tokens, (path.encode() for path in paths), strict=True):
+        content = content.replace(token, value)
+    if any(token in content for token in tokens):
+        raise DeployError("Faltan rutas en la plantilla de aislamiento systemd.")
+    return content
+
+
+def preflight(system: System, paths: tuple[str, str, str] | None = None) -> None:
     system.run(["python3", "-c", "import sys; assert sys.version_info >= (3, 13)"])
     system.run(
         [
@@ -268,21 +305,35 @@ def preflight(system: System) -> None:
         ["flock", "--version"],
     ):
         system.run(argv)
-    result = system.run(
-        [
-            "systemd-run",
-            "--wait",
-            "--collect",
-            "--property=PrivateTmp=yes",
-            "--property=ProtectSystem=strict",
-            "/bin/true",
-        ],
-        check=False,
-    )
+    args = [
+        "systemd-run",
+        "--wait",
+        "--collect",
+        "--property=PrivateTmp=yes",
+        "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes",
+        "--property=ProtectKernelTunables=yes",
+        "--property=ProtectKernelModules=yes",
+        "--property=ProtectControlGroups=yes",
+        "--property=NoNewPrivileges=yes",
+        "--property=RestrictSUIDSGID=yes",
+        "--property=LockPersonality=yes",
+        "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "--property=CapabilityBoundingSet=",
+        "--property=AmbientCapabilities=",
+    ]
+    if paths is not None:
+        args.append(f"--property=InaccessiblePaths={' '.join(paths)}")
+    args.append("/bin/true")
+    result = system.run(args, check=False)
     if result.returncode:
-        raise DeployError(
-            "systemd no permite el aislamiento; habilite nesting en Proxmox y vuelva a probar."
-        )
+        detail = result.stderr.decode(errors="replace").strip()
+        if result.returncode == 226 or "NAMESPACE" in detail.upper():
+            raise DeployError(
+                "systemd rechazó el espacio de nombres; en Proxmox habilite nesting "
+                "para este LXC y vuelva a ejecutar preflight."
+            )
+        raise DeployError(f"systemd-run /bin/true falló ({result.returncode}): {detail}")
 
 
 def require_root(system: System) -> None:
@@ -365,7 +416,7 @@ def install(system: System, bundle: Path) -> None:
     if not (system.p.base / "current").exists():
         system.replace_link(system.p.base / "current", dest)
         system.write(system.p.isolation, system.read(dest / "check-isolation.py"), 0o755)
-        system.write(system.p.unit, system.read(dest / "unit.service"))
+        system.write(system.p.unit, release_unit(system, dest))
         system.run(["systemd-analyze", "verify", str(system.p.unit)])
         system.run(["systemctl", "daemon-reload"])
     sys.stdout.write(f"Instalación preparada en {dest}. Revise la configuración y ejecute start.\n")
@@ -601,6 +652,7 @@ def rollback(system: System, yes: bool) -> None:
 
 def status(system: System) -> None:
     current = system.p.base / "current"
+    active = system.active()
     pid = (
         system.run(["systemctl", "show", "--property=MainPID", "--value", SERVICE], check=False)
         .stdout.decode()
@@ -609,7 +661,44 @@ def status(system: System) -> None:
     running = "desconocido"
     if pid.isdigit() and int(pid):
         running = system.run(["readlink", f"/proc/{pid}/exe"], check=False).stdout.decode().strip()
-    sys.stdout.write(f"service={'active' if system.active() else 'stopped'}\n")
+    unit = (
+        system.run(
+            ["systemctl", "show", "--property=FragmentPath", "--value", SERVICE], check=False
+        )
+        .stdout.decode()
+        .strip()
+        or "not loaded"
+    )
+    health = "not checked"
+    if active:
+        try:
+            system.health(system.p.etc / "network.env")
+            health = "healthy"
+        except DeployError as exc:
+            health = f"unhealthy: {exc}"
+    isolation = "not verified (service stopped)"
+    if active and pid.isdigit() and int(pid):
+        isolation = "verified in service namespace"
+        try:
+            for path in isolation_paths(system):
+                target = f"/proc/{pid}/root{path}"
+                if system.run(["test", "-e", target], check=False).returncode == 0:
+                    isolation = "FAILED: configured path is visible"
+                    break
+        except DeployError:
+            isolation = "FAILED: configured path is missing"
+    last_backup = "none"
+    if current.is_dir():
+        try:
+            listing = database_helper(system, current.resolve(), "list", database_path(system))
+            backups = listing.get("backups")
+            if isinstance(backups, list) and backups:
+                last_backup = str(backups[0])
+        except (DeployError, ValueError):
+            last_backup = "unavailable"
+    sys.stdout.write(f"service={'active' if active else 'stopped'}\n")
+    sys.stdout.write(f"unit={unit}\nhealth={health}\nisolation={isolation}\n")
+    sys.stdout.write(f"last backup={last_backup}\n")
     sys.stdout.write(
         f"release={current.resolve() if current.exists() else 'none'}\nprocess={running}\n"
     )
@@ -706,6 +795,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if mutating:
             require_root(system)
+        if mutating:
+            if args.command == "install":
+                verify_bundle(args.bundle)
+                env = system.read(system.p.etc / "server.env")
+                if not env:
+                    env = system.read(args.bundle / "server.env.example")
+                paths = isolation_paths(system, env)
+            else:
+                paths = isolation_paths(system)
+            preflight(system, paths)
+        elif args.command == "preflight":
             preflight(system)
         with system.lock() if mutating else contextlib.nullcontext():
             if args.command == "install":
@@ -716,7 +816,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     and (rel / "DIGEST").read_text().strip() == digest
                     and (system.p.base / "current").is_symlink()
                     and (system.p.base / "current").resolve() == rel
-                    and system.p.unit.read_bytes() == (rel / "unit.service").read_bytes()
+                    and system.p.unit.read_bytes() == release_unit(system, rel)
                     and (system.p.etc / "server.env").is_file()
                     and (system.p.etc / "network.env").is_file()
                 ):
