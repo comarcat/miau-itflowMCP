@@ -26,7 +26,7 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-012 | 2026-12-10 | 1.4b | Alta | La instalación nueva no podía terminar y una actualización fallida dejaba el servicio caído | En corrección, con diseño nuevo (D-17) |
 | ERR-013 | 2026-12-10 | 0.2d | Media | Un valor vacío como `,` se aceptaba como lista de equipos permitidos | Resuelto (`e2e133c`) |
 
-Todos se detectaron en revisión, antes de integrar en `main`. Ninguno llegó a producción.
+Todos se detectaron en revisión antes de integrar en `main`, salvo ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, que se detectó y corrigió minutos después de integrarlo. Ninguno llegó a producción.
 
 ## Plantilla
 
