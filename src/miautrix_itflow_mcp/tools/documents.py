@@ -24,7 +24,7 @@ _UNSAFE_DOCUMENT_MARKERS = re.compile(
 )
 _TAG_LIKE = re.compile(r"<\S")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_REF_LINE = re.compile(r"(?m)^\s*MCP-REF:[^\r\n]+\s*$")
+_REF_TOKEN = re.compile(r"MCP-REF:[0-9a-fA-F]{16}")
 
 
 class _ListArgs(BaseModel):
@@ -71,14 +71,19 @@ class _CreateArgs(BaseModel):
             "remote-loading HTML are refused."
         ),
     )
-    operation_id: OperationId
+    operation_id: OperationId = Field(
+        description="Stable id for replay. If the outcome is unknown, inspect/retry this same id."
+    )
     description: StrictStr | None = Field(
         default=None,
         max_length=_MAX_DESCRIPTION_CHARS,
         description="Internal description; ITFlow limit is the document description column.",
     )
     client_id: StrictInt = Field(
-        default=0, ge=0, description="Must be 0; client-visible documents are unsupported."
+        default=0,
+        ge=0,
+        description="Must be 0; client-visible documents are unsupported.",
+        json_schema_extra={"enum": [0]},
     )
 
     @field_validator("name")
@@ -108,7 +113,9 @@ class _UpdateArgs(BaseModel):
         ge=0,
         description="Must match the real document client; only internal documents can be updated.",
     )
-    operation_id: OperationId
+    operation_id: OperationId = Field(
+        description="Stable id for replay. If the outcome is unknown, inspect/retry this same id."
+    )
     name: StrictStr | None = Field(
         default=None, min_length=1, max_length=200, description="Replacement document name."
     )
@@ -149,7 +156,9 @@ def _validate_plain(value: str, field: str, *, allow_empty: bool = True) -> str:
     cleaned = value.strip()
     if _CONTROL.search(value) or _TAG_LIKE.search(value) or (not allow_empty and not cleaned):
         raise ValueError(f"invalid {field}")
-    return cleaned
+    # escapeSql() calls strip_tags() and trim() on document names/descriptions.
+    # Flatten whitespace so ITFlow's stored value compares to the requested value.
+    return " ".join(cleaned.split())
 
 
 def _validate_markdown(value: str, *, allow_empty: bool = False) -> str:
@@ -221,26 +230,26 @@ async def _read(app: AppContext, args: _ListArgs) -> ToolResult:
 
 
 def _refs(description: str | None) -> list[str]:
-    return _REF_LINE.findall(description or "")
+    return _REF_TOKEN.findall(description or "")
 
 
 def _with_ref(description: str | None, ref: str) -> str:
-    text = (description or "").strip()
+    text = " ".join((description or "").split())
     lines = _refs(text)
     if ref not in lines:
         lines.append(ref)
-    body = _REF_LINE.sub("", text).strip()
-    return "\n".join(part for part in (body, *lines) if part)
+    body = " ".join(_REF_TOKEN.sub("", text).split())
+    return " ".join(part for part in (body, *lines) if part)
 
 
 def _preserve_refs(description: str, previous_description: str) -> str:
-    text = description.strip()
+    text = " ".join(description.split())
     lines = _refs(text)
     for existing in _refs(previous_description):
         if existing not in lines:
             lines.append(existing)
-    body = _REF_LINE.sub("", text).strip()
-    return "\n".join(part for part in (body, *lines) if part)
+    body = " ".join(_REF_TOKEN.sub("", text).split())
+    return " ".join(part for part in (body, *lines) if part)
 
 
 def _safe_document(row: dict[str, Any]) -> Document:
@@ -331,7 +340,7 @@ def _verify_document(
     markdown: str | None = None,
     description: str | None = None,
 ) -> None:
-    if name is not None and document.document_name != name:
+    if name is not None and " ".join(document.document_name.split()) != name:
         raise AppError(
             ErrorCode.PRECONDITION_FAILED, "ITFlow changed document_name during the write."
         )
@@ -339,11 +348,17 @@ def _verify_document(
         document.document_description, description_ref
     ):
         raise AppError(ErrorCode.PRECONDITION_FAILED, "ITFlow did not retain document_description.")
-    if description is not None and document.document_description != description:
+    if (
+        description is not None
+        and " ".join((document.document_description or "").split()) != description
+    ):
         raise AppError(
             ErrorCode.PRECONDITION_FAILED, "ITFlow changed document_description during the write."
         )
-    if markdown is not None and document.document_text != markdown:
+    if (
+        markdown is not None
+        and document.document_text.replace("\r\n", "\n").replace("\r", "\n") != markdown
+    ):
         raise AppError(
             ErrorCode.PRECONDITION_FAILED, "ITFlow changed document_markdown during the write."
         )
@@ -353,7 +368,7 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
     payload = args.model_dump(mode="json")
 
     async def prepare(identity: Any, ref: str) -> Plan:
-        del identity, ref
+        del ref
         if all(getattr(args, field) is None for field in ("name", "markdown", "description")):
             raise AppError(ErrorCode.INVALID_INPUT, "At least one document field must be supplied.")
         rows = await app.api.read(ReadEndpoint.DOCUMENTS, {"document_id": args.document_id})
@@ -361,9 +376,10 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
             raise AppError(ErrorCode.NOT_FOUND, "The requested document was not found.")
         raw = rows[0]
         document = _safe_document(raw)
+        scope = document.scope()
+        app.policy.authorize_scope(identity, ToolName.UPDATE_DOCUMENT, scope)
         if args.client_id != document.document_client_id:
             raise AppError(ErrorCode.NOT_FOUND, "The requested document was not found.")
-        scope = document.scope()
         if (
             args.expected_updated_at is not None
             and args.expected_updated_at != document.document_updated_at
@@ -414,13 +430,13 @@ async def _update(app: AppContext, args: _UpdateArgs) -> ToolResult:
                 "compared safely.",
             )
         fields: dict[str, Any] = {}
-        if args.name is not None and args.name != document.document_name:
+        if args.name is not None and args.name != " ".join(document.document_name.split()):
             fields["document_name"] = args.name
         # A supplied Markdown value is compared only against the raw Markdown column;
         # Document.document_text may instead be plain text extracted from HTML.
         if args.markdown is not None and args.markdown != old_markdown:
             fields["document_markdown"] = args.markdown
-        if new_description != raw_description:
+        if " ".join(new_description.split()) != " ".join(raw_description.split()):
             fields["document_description"] = new_description
 
         if not fields:

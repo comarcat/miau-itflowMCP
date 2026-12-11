@@ -183,6 +183,33 @@ async def test_markdown_update_normalizes_newlines_and_stale_timestamp_posts_not
 
 
 @pytest.mark.anyio
+async def test_markdown_verify_marks_silent_non_update_pending(
+    kit: ToolKit, monkeypatch: Any
+) -> None:
+    created = await kit.call(
+        "create_document",
+        name="Verify fixture",
+        markdown="Original Markdown",
+        operation_id=_operation(),
+    )
+    assert created.ok and created.entity_id
+
+    def report_success_without_changing_row(_body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        return kit.fake._updated(), 200
+
+    monkeypatch.setattr(kit.fake, "_documents_update", report_success_without_changing_row)
+    result = await kit.call(
+        "update_document",
+        document_id=created.entity_id,
+        client_id=0,
+        markdown="Requested Markdown",
+        operation_id=_operation(),
+    )
+    assert result.ok
+    assert result.verification.value == "pending"
+
+
+@pytest.mark.anyio
 async def test_client_visible_document_update_is_unsupported_and_scope_mismatch_is_hidden(
     kit: ToolKit,
 ) -> None:
@@ -212,6 +239,34 @@ async def test_client_visible_document_update_is_unsupported_and_scope_mismatch_
     )
     assert not mismatch.ok and mismatch.error and mismatch.error.code is ErrorCode.NOT_FOUND
     assert client_doc["document_id"] == 88
+
+
+@pytest.mark.anyio
+async def test_out_of_scope_client_document_is_not_identified_as_unsupported(tmp_path: Any) -> None:
+    async with ToolKit(
+        tmp_path,
+        role="orchestrator",
+        scopes={"client_ids": [0], "project_ids": [71], "ticket_ids": [701]},
+    ) as kit:
+        kit.fake.seed_document(
+            document_id=89,
+            document_name="Hidden portal doc",
+            document_client_id=17,
+            document_markdown="Hidden content marker",
+        )
+        before = len([request for request in kit.fake.requests if request["method"] == "POST"])
+        result = await kit.call(
+            "update_document",
+            document_id=89,
+            client_id=17,
+            name="Changed",
+            operation_id=_operation(),
+        )
+        after = len([request for request in kit.fake.requests if request["method"] == "POST"])
+        assert not result.ok and result.error and result.error.code is ErrorCode.NOT_FOUND
+        assert result.error.message == "The requested entity was not found."
+        assert after == before
+        assert "Hidden content marker" not in result.model_dump_json()
 
 
 @pytest.mark.anyio
