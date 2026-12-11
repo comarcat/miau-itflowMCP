@@ -415,10 +415,11 @@ class OperationRunner:
         final_entity_id: int | None = None
         status = "succeeded"
         error: AppError | None = None
-        # True only while the write of the LAST step is confirmed: an error after that can
-        # only be about recording it, so ok=True (pending) is truthful. An error with an
-        # earlier step confirmed leaves later steps unknown, which is never ok.
-        write_confirmed = False
+        # The entity of the LAST step once its write is confirmed, else None. An error after
+        # that can only be about recording it, so ok=True (pending) is truthful, and only
+        # this entity may be returned. An error with an earlier step confirmed leaves later
+        # steps unknown, which is never ok, and an earlier step's entity is never used.
+        confirmed: VerifiedEntity | None = None
         warnings: tuple[str, ...] = ()
         try:
             if plan.already_satisfied is not None:
@@ -448,20 +449,15 @@ class OperationRunner:
                                     "Several candidates match; human review is required. "
                                     "Do not retry with a new operation ID.",
                                 ) from None
-                            raise _unknown_error(
-                                await _last_written_entity(
-                                    self.database, identity.name, operation_id
-                                )
+                            raise await _unknown_after(
+                                self.database, identity.name, operation_id
                             ) from None
                         except Exception:
                             found = None
                         if found is None:
-                            known = await _last_written_entity(
-                                self.database, identity.name, operation_id
-                            )
-                            raise _unknown_error(known)
+                            raise await _unknown_after(self.database, identity.name, operation_id)
                         final = found
-                        write_confirmed = step is plan.steps[-1]
+                        confirmed = found if step is plan.steps[-1] else None
                         warnings = _clean((*warnings, *found.warnings))
                         if not found.verified:
                             verification = Verification.PENDING
@@ -504,10 +500,9 @@ class OperationRunner:
                             )
                         with contextlib.suppress(Exception):
                             await self.database.set_status(identity.name, operation_id, "unknown")
-                        known = final or await _last_written_entity(
+                        raise await _unknown_after(
                             self.database, identity.name, operation_id
-                        )
-                        raise _unknown_error(known) from exc
+                        ) from exc
                     except BaseException:
                         with contextlib.suppress(Exception):
                             await self.database.set_step(
@@ -517,10 +512,11 @@ class OperationRunner:
                             await self.database.set_status(identity.name, operation_id, "unknown")
                         raise _unknown_error() from None
 
-                    write_confirmed = step is plan.steps[-1]
+                    is_last = step is plan.steps[-1]
                     inserted_id = written.insert_id
                     result_id = inserted_id or _result_entity_id(step.body)
                     hinted = VerifiedEntity(result_id, {}) if result_id is not None else None
+                    confirmed = hinted if is_last else None
                     try:
                         await self.database.set_step(
                             identity.name,
@@ -537,7 +533,7 @@ class OperationRunner:
                     except Exception:
                         verification = Verification.PENDING
                         final = VerifiedEntity(result_id, {}) if result_id else None
-                        raise _unknown_error(final) from None
+                        raise _unknown_error(final, step.name) from None
                     step_warnings: tuple[str, ...]
                     try:
                         final = await step.verify(written)
@@ -549,6 +545,7 @@ class OperationRunner:
                     else:
                         step_verified = final.verified
                         step_warnings = _clean(final.warnings)
+                    confirmed = final if is_last else None
                     warnings = _clean((*warnings, *step_warnings))
                     if not step_verified:
                         verification = Verification.PENDING
@@ -566,9 +563,7 @@ class OperationRunner:
                             )
                         except Exception:
                             verification = Verification.PENDING
-                            raise _unknown_error(final) from None
-            if final is None:
-                final = await _last_written_entity(self.database, identity.name, operation_id)
+                            raise _unknown_error(final, step.name) from None
             if final is None:
                 raise AppError(ErrorCode.OUTCOME_UNKNOWN, "The write outcome remains unknown.")
             final_entity_id = final.entity_id
@@ -585,7 +580,7 @@ class OperationRunner:
                 )
             except Exception:
                 verification = Verification.PENDING
-                raise _unknown_error(final) from None
+                raise _unknown_error(final, plan.steps[-1].name if plan.steps else None) from None
             return ToolResult(
                 ok=True,
                 operation_id=operation_id,
@@ -608,11 +603,9 @@ class OperationRunner:
                     retryable=int(exc.retryable),
                     warnings_json=_dump_warnings(warnings),
                 )
-            if status == "unknown" and write_confirmed:
-                known = final or await _last_written_entity(
-                    self.database, identity.name, operation_id
-                )
-                if known is not None and verification is Verification.PENDING:
+            if status == "unknown" and confirmed is not None:
+                known: VerifiedEntity = confirmed
+                if verification is Verification.PENDING:
                     final_entity_id = known.entity_id
                     return ToolResult(
                         ok=True,
@@ -628,19 +621,18 @@ class OperationRunner:
             status = "unknown"
             with contextlib.suppress(Exception):
                 await self.database.set_status(identity.name, operation_id, status)
-            known = final or await _last_written_entity(self.database, identity.name, operation_id)
-            if write_confirmed and known is not None:
-                final_entity_id = known.entity_id
+            if confirmed is not None:
+                final_entity_id = confirmed.entity_id
                 return ToolResult(
                     ok=True,
                     operation_id=operation_id,
                     entity_type=plan.entity_type,
-                    entity_id=known.entity_id,
-                    data=known.data,
+                    entity_id=confirmed.entity_id,
+                    data=confirmed.data,
                     verification=Verification.PENDING,
-                    warnings=_clean((*warnings, *known.warnings, WARNING_UNRECORDED)),
+                    warnings=_clean((*warnings, *confirmed.warnings, WARNING_UNRECORDED)),
                 )
-            error = _unknown_error(known)
+            error = await _unknown_after(self.database, identity.name, operation_id)
             return ToolResult.failure(error, operation_id, warnings)
         finally:
             # The initial attempt audit was committed atomically with reservation.
@@ -750,8 +742,15 @@ class OperationRunner:
             task.exception()
 
 
+_FIXED_WARNINGS = frozenset({WARNING_UNREAD, WARNING_UNRECORDED})
+
+
 def _clean(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     """Normalise warnings: drop empties, truncate by length, remove repeats, keep order.
+
+    At most ``MAX_WARNINGS`` are kept, but the runner's own fixed warnings always are: the
+    others give way to them (the earliest others are kept), so a pending result never
+    loses the notice that says why it is pending.
 
     Only the length is limited here. That a warning carries no ITFlow text, argument value
     or secret is the responsibility of the code that produces it.
@@ -765,9 +764,17 @@ def _clean(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
             text = text[: MAX_WARNING_LENGTH - 3] + "..."
         if text not in kept:
             kept.append(text)
-        if len(kept) == MAX_WARNINGS:
-            break
-    return tuple(kept)
+    if len(kept) <= MAX_WARNINGS:
+        return tuple(kept)
+    room = MAX_WARNINGS - sum(1 for text in kept if text in _FIXED_WARNINGS)
+    result: list[str] = []
+    for text in kept:
+        if text in _FIXED_WARNINGS:
+            result.append(text)
+        elif room > 0:
+            result.append(text)
+            room -= 1
+    return tuple(result)
 
 
 def _dump_warnings(warnings: tuple[str, ...]) -> str | None:
@@ -894,22 +901,18 @@ async def _stored_step_entity(
     )
 
 
-async def _last_written_entity(
-    database: Database, identity: str, op_id: str
-) -> VerifiedEntity | None:
+async def _unknown_after(database: Database, identity: str, op_id: str) -> AppError:
+    """An ``outcome_unknown`` error that names the latest written entity and its step."""
     row = await database.last_step_result(identity, op_id)
     if row is None or not row["entity_id"]:
-        return None
-    return VerifiedEntity(
-        int(row["entity_id"]),
-        row["data"] or {},
-        verified=row["verified"],
-        warnings=row["warnings"],
-    )
+        return _unknown_error()
+    return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), row["step_name"])
 
 
-def _unknown_error(entity: VerifiedEntity | None = None) -> AppError:
-    suffix = f" Known entity ID: {entity.entity_id}." if entity and entity.entity_id else ""
+def _unknown_error(entity: VerifiedEntity | None = None, step_name: str | None = None) -> AppError:
+    """``outcome_unknown``. A known entity is always tied to the step it belongs to."""
+    where = f" (step '{step_name}')" if step_name else ""
+    suffix = f" Known entity ID: {entity.entity_id}{where}." if entity and entity.entity_id else ""
     return AppError(
         ErrorCode.OUTCOME_UNKNOWN,
         "The write outcome is unknown. Do not retry with a new operation ID; "
