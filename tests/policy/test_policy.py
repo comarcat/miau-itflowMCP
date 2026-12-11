@@ -182,3 +182,10 @@ def test_scope_requires_global_client_allowlist_even_when_identity_allows_client
     with pytest.raises(AppError) as caught:
         subject.authorize_scope(identity, ToolName.GET_TICKET, scope)
     assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.parametrize("role", [Role.ORCHESTRATOR, Role.OWNER])
+def test_created_project_exception_is_available_to_orchestrator_and_owner(role) -> None:
+    subject = policy(clients=frozenset({0}), projects=frozenset({7}), created=frozenset({8}))
+    identity = Identity("restricted", role, frozenset({0}), project_ids=frozenset({7}))
+    assert subject.allows(identity, Scope(0, project_id=8))
