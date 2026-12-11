@@ -28,3 +28,9 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - Herramientas de documentos: `list_documents`, `create_document` y `update_document`. Se crean y editan solo documentos internos, sin imágenes ni HTML con atributos, que podrían cargar direcciones externas al abrirlos (2.4).
 - Herramientas de tickets y notas: `get_ticket`, `create_work_package`, `update_work_package`, `add_internal_note`, `log_work`, `report_blocker` y `resolve_work_package`, sin ningún mensaje a clientes ni a personas en copia (2.2).
 - Pruebas de aceptación A01–A18 de todo el servidor contra el ITFlow simulado, con trabajos completos y varias identidades (3.1).
+- Composición real del servidor: cliente, identidad, permisos, operaciones y base de datos se construyen y se cierran en orden, sin contactar ITFlow al arrancar (1.3).
+- Parada ordenada en stdio aunque el cliente siga conectado; un segundo aviso cierra de inmediato (1.3).
+- `check` valida la configuración y la base de datos sin contactar ITFlow; C-15 comprueba una vez los endpoints de 26.12 antes de la primera escritura, con límite de 2 s (1.3).
+- `itflow_health` responde en 10 s como máximo, distingue un ITFlow inalcanzable de uno que responde con error, y marca como no comprobado lo que no llegó a consultar (1.3).
+- El filtro de direcciones de origen cubre todo tipo de conexión, rechaza WebSocket y limita sus propios avisos en el registro (1.3).
+- Ningún error conserva la clave de ITFlow en su cadena interna (1.3).

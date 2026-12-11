@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+import miautrix_itflow_mcp.server as server_module
 from miautrix_itflow_mcp.server import (
     _AllowedSourceMiddleware,
     create_http_app,
@@ -121,7 +122,7 @@ async def test_source_filter_allows_loopback_bind_and_mapped_ipv4() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("peer", [None, ("not-an-ip", 9000)])
+@pytest.mark.parametrize("peer", [None, ("not-an-ip", 9000), ("fe80::1%eth0", 9000)])
 async def test_missing_or_invalid_peer_is_refused(peer) -> None:
     app = _AllowedSourceMiddleware(_Downstream(), _settings())
     status, body, received = await _request(app, peer=peer)
@@ -137,3 +138,51 @@ async def test_source_filter_is_outermost_for_mcp_and_healthz() -> None:
     denied_health, body, _ = await _request(app, peer=("10.12.0.5", 1234), path="/healthz")
     assert denied_mcp == denied_health == 403
     assert body == b"" and body_reads == 0
+
+
+@pytest.mark.anyio
+async def test_source_filter_refuses_websockets_for_allowed_and_denied_peers() -> None:
+    settings = _settings(sources=(ipaddress.ip_network("10.11.0.0/16"),))
+    downstream = _Downstream()
+    app = _AllowedSourceMiddleware(downstream, settings)
+
+    async def websocket(peer: tuple[str, int]) -> list[Message]:
+        messages: list[Message] = []
+        scope: Scope = {"type": "websocket", "client": peer, "headers": []}
+
+        async def receive() -> Message:
+            return {"type": "websocket.connect"}
+
+        async def send(message: Message) -> None:
+            messages.append(message)
+
+        await app(scope, receive, send)
+        return messages
+
+    assert await websocket(("10.11.1.5", 9000)) == [{"type": "websocket.close", "code": 1008}]
+    assert await websocket(("10.12.1.5", 9000)) == [{"type": "websocket.close", "code": 1008}]
+    assert downstream.calls == 0
+
+
+@pytest.mark.anyio
+async def test_source_refusal_logs_have_a_global_budget(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(server_module, "_SOURCE_GLOBAL_LOG_LIMIT", 2)
+    settings = _settings(sources=(ipaddress.ip_network("10.11.0.0/16"),))
+    app = _AllowedSourceMiddleware(_Downstream(), settings)
+    caplog.set_level("WARNING", logger="miautrix_itflow_mcp.server")
+
+    for index in range(4):
+        await _request(app, peer=(f"10.12.0.{index + 1}", 9000))
+
+    address_lines = [record for record in caplog.records if record.args]
+    assert len(address_lines) == 2
+    assert all(len(record.args) == 1 for record in address_lines)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            server_module.time,
+            "monotonic",
+            lambda: app._log_window_started + 61,
+        )
+        app._log_refusal("10.12.0.20")
+    assert any("Suppressed 2" in record.message for record in caplog.records)
