@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import importlib
 import ipaddress
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 BASE = Path("/opt/miautrix-itflow-mcp")
 ETC = Path("/etc/miautrix-itflow-mcp")
@@ -97,11 +101,35 @@ class System:
         elif path.exists():
             shutil.rmtree(path)
 
-    def owner(self, path: Path, user: str = USER, group: str = USER) -> None:
-        self.run(["chown", f"{user}:{group}", str(path)])
+    @contextlib.contextmanager
+    def lock(self) -> Iterator[None]:
+        fcntl = cast(Any, importlib.import_module("fcntl"))
+
+        self.p.deploy.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.mode(self.p.deploy, 0o700)
+        lock_path = self.p.deploy / "deploy.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+            self.mode(lock_path, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def marker(self) -> Path:
+        return self.p.deploy / "interrupted.json"
+
+    def mark(self, operation: str) -> None:
+        self.write(self.marker(), f"{operation} {self.now()}\n".encode(), 0o600)
+
+    def clear_marker(self) -> None:
+        self.remove(self.marker())
 
     def mode(self, path: Path, value: int) -> None:
-        os.chmod(path, value)
+        if stat.S_IMODE(path.stat().st_mode) != value:
+            os.chmod(path, value)
 
     def user_exists(self) -> bool:
         return self.run(["getent", "passwd", USER], check=False).returncode == 0
@@ -210,6 +238,23 @@ def activate(system: System, release: Path) -> None:
 
 
 def preflight(system: System) -> None:
+    system.run(["python3", "-c", "import sys; assert sys.version_info >= (3, 13)"])
+    system.run(
+        [
+            "python3",
+            "-c",
+            "import platform; assert platform.freedesktop_os_release()['VERSION_ID']=='13'",
+        ]
+    )
+    for argv in (
+        ["python3", "-m", "venv", "--help"],
+        ["sqlite3", "--version"],
+        ["curl", "--version"],
+        ["systemd-analyze", "--version"],
+        ["systemd-run", "--version"],
+        ["flock", "--version"],
+    ):
+        system.run(argv)
     result = system.run(
         [
             "systemd-run",
@@ -234,10 +279,9 @@ def require_root(system: System) -> None:
 
 def install(system: System, bundle: Path) -> None:
     require_root(system)
-    preflight(system)
     digest = verify_bundle(bundle)
     release = release_name(bundle, digest)
-    system.run(["python3", "--version"])
+    dest = system.p.base / "releases" / release
     if not system.user_exists():
         system.run(
             [
@@ -258,7 +302,6 @@ def install(system: System, bundle: Path) -> None:
     ):
         path.mkdir(parents=True, exist_ok=True)
         system.mode(path, mode)
-    dest = system.p.base / "releases" / release
     if dest.exists():
         if (dest / "DIGEST").read_text().strip() != digest:
             raise DeployError("El nombre de versión ya existe con otro contenido.")
@@ -347,7 +390,6 @@ def set_network(system: System, args: argparse.Namespace) -> None:
 
 def upgrade(system: System, bundle: Path) -> None:
     require_root(system)
-    preflight(system)
     was_active = system.active()
     current = (system.p.base / "current").resolve()
     install(system, bundle)
@@ -428,6 +470,8 @@ def status(system: System) -> None:
     sys.stdout.write(
         f"release={current.resolve() if current.exists() else 'none'}\nprocess={running}\n"
     )
+    marker = system.read(system.marker())
+    sys.stdout.write(f"interrupted={marker.decode().strip() if marker else 'no'}\n")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -463,40 +507,87 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(f"Sin cambios: se ejecutaría {args.command}.\n")
         return 0
     try:
-        if args.command == "preflight":
-            preflight(system)
-        elif args.command == "install":
-            install(system, args.bundle)
-        elif args.command == "upgrade":
-            upgrade(system, args.bundle)
-        elif args.command == "set-network":
-            set_network(system, args)
-        elif args.command == "rollback":
-            rollback(system, args.yes)
-        elif args.command == "status":
-            status(system)
-        elif args.command == "backup":
-            sys.stdout.write(f"{backup(system)}\n")
-        elif args.command == "check":
-            system.run([str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"])
-        elif args.command == "start":
-            preflight(system)
-            system.run([str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"])
-            system.run(["systemctl", "start", SERVICE])
-            system.health(system.p.etc / "network.env")
-            system.run(["systemctl", "enable", SERVICE])
-        elif args.command == "clear-interrupted":
-            (system.p.deploy / "interrupted").unlink(missing_ok=True)
-        elif args.command == "uninstall":
+        mutating = args.command in {
+            "install",
+            "upgrade",
+            "rollback",
+            "set-network",
+            "start",
+            "backup",
+            "uninstall",
+        }
+        if args.command == "clear-interrupted":
             require_root(system)
-            if not args.yes:
-                raise DeployError("Repita con --yes tras revisar el runbook.")
-            system.run(["systemctl", "disable", "--now", SERVICE], check=False)
-            system.remove(system.p.unit)
-            system.run(["systemctl", "daemon-reload"])
-            system.remove(system.p.base)
-            system.run(["userdel", USER], check=False)
-            sys.stdout.write(f"Conserve {system.p.etc}, {system.p.state} y {system.p.deploy}.\n")
+            with system.lock():
+                system.clear_marker()
+            return 0
+        if mutating:
+            require_root(system)
+            preflight(system)
+        with system.lock() if mutating else contextlib.nullcontext():
+            if args.command == "install":
+                digest = verify_bundle(args.bundle)
+                rel = system.p.base / "releases" / f"release-{digest}"
+                if (
+                    rel.is_dir()
+                    and (rel / "DIGEST").read_text().strip() == digest
+                    and (system.p.base / "current").is_symlink()
+                    and (system.p.base / "current").resolve() == rel
+                    and system.p.unit.read_bytes() == (rel / "unit.service").read_bytes()
+                    and (system.p.etc / "server.env").is_file()
+                    and (system.p.etc / "network.env").is_file()
+                ):
+                    sys.stdout.write(f"Instalación existente sin cambios: {rel}.\n")
+                    return 0
+            if mutating:
+                marker = system.marker()
+                if marker.exists():
+                    raise DeployError(
+                        "Operación interrumpida; revise status y ejecute clear-interrupted."
+                    )
+                system.mark(args.command)
+            try:
+                if args.command == "preflight":
+                    preflight(system)
+                elif args.command == "install":
+                    install(system, args.bundle)
+                elif args.command == "upgrade":
+                    upgrade(system, args.bundle)
+                elif args.command == "set-network":
+                    set_network(system, args)
+                elif args.command == "rollback":
+                    rollback(system, args.yes)
+                elif args.command == "status":
+                    status(system)
+                elif args.command == "backup":
+                    sys.stdout.write(f"{backup(system)}\n")
+                elif args.command == "check":
+                    system.run(
+                        [str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"]
+                    )
+                elif args.command == "start":
+                    preflight(system)
+                    system.run(
+                        [str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"]
+                    )
+                    system.run(["systemctl", "start", SERVICE])
+                    system.health(system.p.etc / "network.env")
+                    system.run(["systemctl", "enable", SERVICE])
+                elif args.command == "uninstall":
+                    if not args.yes:
+                        raise DeployError("Repita con --yes tras revisar el runbook.")
+                    system.run(["systemctl", "disable", "--now", SERVICE], check=False)
+                    system.remove(system.p.unit)
+                    system.run(["systemctl", "daemon-reload"])
+                    system.remove(system.p.base)
+                    system.run(["userdel", USER], check=False)
+                    sys.stdout.write(
+                        f"Conserve {system.p.etc}, {system.p.state} y {system.p.deploy}.\n"
+                    )
+                if mutating:
+                    system.clear_marker()
+            except BaseException:
+                raise
         return 0
     except (DeployError, OSError, ValueError, KeyboardInterrupt) as exc:
         sys.stderr.write(f"mcp_deploy: {exc}\n")
