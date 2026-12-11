@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Transactional deployment for miautrix-itflow-mcp (Python 3.12+, stdlib only)."""
-# ruff: noqa: E501, S603, T201
 
 from __future__ import annotations
 
@@ -88,7 +87,8 @@ class System:
         if not argv or any(not isinstance(arg, str) for arg in argv):
             raise DeployError("Commands must be non-empty argument lists.")
         try:
-            proc = subprocess.run(
+            # This boundary accepts argv lists only and explicitly disables shell parsing.
+            proc = subprocess.run(  # noqa: S603 -- shell=False; callers build argument arrays.
                 list(argv),
                 input=input_text,
                 env=None if env is None else os.environ | dict(env),
@@ -310,98 +310,6 @@ class System:
                     )
 
 
-class FakeSystem(System):
-    """Filesystem-backed system double with deterministic systemd and failure injection."""
-
-    def __init__(self, paths: Paths) -> None:
-        super().__init__(paths)
-        self.calls: list[tuple[str, ...]] = []
-        self.units_loaded = False
-        self.active = False
-        self.fail_command: str | None = None
-        self.fail_after_mutation = False
-        self.undo_fail = False
-        self.user_present = False
-        self.fail_action_at: int | None = None
-        self.fail_mid_action_at: int | None = None
-        self.action_count = 0
-        self.owners: dict[str, tuple[str, str]] = {}
-
-    def before_action(self, index: int) -> None:
-        self.action_count = index
-        if self.fail_action_at == index:
-            raise DeployError("Injected before-action failure.")
-
-    def after_action(self, index: int) -> None:
-        if self.fail_mid_action_at == index:
-            raise DeployError("Injected mid-action failure.")
-
-    def chown(self, path: Path, user: str, group: str) -> None:
-        self.owners[str(path)] = (user, group)
-
-    def chmod(self, path: Path, mode: int) -> None:
-        target = self.paths.resolve(path)
-        if target.exists():
-            super().chmod(path, mode)
-
-    def user_exists(self, username: str) -> bool:
-        return username == "root" or (username == "miautrix-itflow-mcp" and self.user_present)
-
-    def symlink_swap(self, link: Path, target: Path) -> None:
-        marker = b"FAKE-SYMLINK:" + str(target).encode("utf-8")
-        self.write_atomic(link, marker, 0o600)
-
-    def run(
-        self,
-        argv: Sequence[str],
-        *,
-        input_text: str | None = None,
-        env: Mapping[str, str] | None = None,
-    ) -> Result:
-        del input_text, env
-        call = tuple(argv)
-        self.calls.append(call)
-        command = Path(argv[0]).name
-        if command == self.fail_command:
-            if self.fail_after_mutation and command == "systemctl" and "start" in argv:
-                self.active = True
-            return Result(1, stderr="injected command failure")
-        if command == "systemctl":
-            if "daemon-reload" in argv:
-                self.units_loaded = self.paths.resolve(self.paths.unit).is_file()
-            elif "stop" in argv:
-                self.active = False
-            elif "start" in argv or "restart" in argv:
-                if not self.units_loaded or self.fail_after_mutation:
-                    return Result(1, stderr="unit failed to start")
-                self.active = True
-            elif "is-active" in argv:
-                return Result(0 if self.active else 3)
-        elif command == "getent":
-            return Result(0 if self.user_present or argv[-1] == "root" else 2)
-        elif command == "useradd":
-            self.user_present = True
-            return Result(0)
-        elif command == "userdel":
-            self.user_present = False
-            return Result(0)
-        elif command == "python3" and len(argv) >= 4 and argv[1:3] == ["-m", "venv"]:
-            venv = Path(argv[3])
-            (venv / "bin").mkdir(parents=True, exist_ok=True)
-            (venv / "bin/pip").write_text("#!/bin/sh\n", encoding="utf-8")
-        elif command == "pip" and "install" in argv:
-            executable = Path(argv[0]).parent / "miautrix-itflow-mcp"
-            executable.write_text("#!/bin/sh\n", encoding="utf-8")
-            executable.chmod(0o755)
-        return Result(0)
-
-    def write_atomic(self, path: Path, data: bytes, mode: int = 0o644) -> None:
-        super().write_atomic(path, data, mode)
-        if self.fail_after_mutation:
-            self.fail_after_mutation = False
-            raise DeployError("Injected after-write failure.")
-
-
 @dataclasses.dataclass(slots=True)
 class Action:
     name: str
@@ -440,7 +348,7 @@ class Runner:
     def execute(self, operation: str, actions: Sequence[Action], *, dry_run: bool = False) -> None:
         if dry_run:
             for action in actions:
-                print(f"Would {action.name}")
+                sys.stdout.write(f"Would {action.name}\n")
             return
         old_term = signal.getsignal(signal.SIGTERM)
 
@@ -462,6 +370,9 @@ class Runner:
                 if after is not None:
                     after(index)
                 self._journal(operation, actions, index + 1)
+                after_checkpoint = getattr(self.system, "after_checkpoint", None)
+                if after_checkpoint is not None:
+                    after_checkpoint(index)
             self.system.paths.resolve(self.journal).unlink(missing_ok=True)
         except (Exception, KeyboardInterrupt) as exc:
             action_name = self.applied[-1].name if self.applied else "journal"
@@ -598,7 +509,12 @@ def _resolved_release(paths: Paths, system: System, name: str) -> Path:
 
 
 def _file_action(system: System, path: Path, content: bytes, mode: int) -> Action:
-    old = system.snapshot([path])
+    captured_paths = [path]
+    parent = path.parent
+    while not system.path_exists(Path(parent)):
+        captured_paths.append(parent)
+        parent = parent.parent
+    old = system.snapshot(captured_paths)
 
     def apply() -> None:
         system.write_atomic(path, content, mode)
@@ -903,7 +819,15 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
 def _check_wrapper() -> str:
     return """#!/usr/bin/python3
 import subprocess
-raise SystemExit(subprocess.run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--property=User=miautrix-itflow-mcp", "--property=Group=miautrix-itflow-mcp", "--property=EnvironmentFile=/etc/miautrix-itflow-mcp/server.env", "--property=EnvironmentFile=-/etc/miautrix-itflow-mcp/deploy.env", "/opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp", "check"], check=False).returncode)
+command = [
+    "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+    "--property=User=miautrix-itflow-mcp",
+    "--property=Group=miautrix-itflow-mcp",
+    "--property=EnvironmentFile=/etc/miautrix-itflow-mcp/server.env",
+    "--property=EnvironmentFile=-/etc/miautrix-itflow-mcp/deploy.env",
+    "/opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp", "check",
+]
+raise SystemExit(subprocess.run(command, check=False).returncode)
 """
 
 
@@ -967,7 +891,7 @@ def _install(system: System, args: argparse.Namespace) -> None:
             installed_digest.is_file()
             and installed_digest.read_text(encoding="ascii") == desired_digest
         ):
-            print("Already installed from this identical bundle; no changes made.")
+            sys.stdout.write("Already installed from this identical bundle; no changes made.\n")
             return
         raise DeployError("An installation exists; use configure or upgrade.")
     actions = _actions_for_install(system, bundle, release)
@@ -978,7 +902,7 @@ def _install(system: System, args: argparse.Namespace) -> None:
         return
     runner = Runner(system, system.paths.metadata / "journal.json")
     runner.execute("install", actions)
-    print("Installed. The service remains stopped until configuration is completed.")
+    sys.stdout.write("Installed. The service remains stopped until configuration is completed.\n")
 
 
 def _checked(system: System, argv: Sequence[str]) -> None:
@@ -999,15 +923,19 @@ def _preflight(system: System, args: argparse.Namespace, *, require_root: bool) 
     if system.paths.root == Path("/"):
         for command in ("python3", "sqlite3", "curl", "systemctl", "systemd-analyze"):
             if not system.command_exists(command) and not args.dry_run:
-                raise DeployError(
-                    f"Missing {command}; install with: apt-get update && apt-get install -y python3 python3-venv sqlite3 curl"
+                apt_command = (
+                    "apt-get update && apt-get install -y python3 python3-venv sqlite3 curl"
                 )
+                raise DeployError(f"Missing {command}; install with: {apt_command}")
         if not args.dry_run:
             check = system.run(
                 [
                     "python3",
                     "-c",
-                    "import sys, sqlite3, venv, ensurepip; raise SystemExit(sys.version_info < (3, 12))",
+                    (
+                        "import sys, sqlite3, venv, ensurepip; "
+                        "raise SystemExit(sys.version_info < (3, 12))"
+                    ),
                 ]
             )
             if check.returncode:
@@ -1074,9 +1002,13 @@ def _configure(system: System, args: argparse.Namespace) -> None:
         "\n".join(f"{key}={value}" for key, value in sorted(values.items())) + "\n"
     ).encode()
     was_active = _service_active(system)
+    isolation_prestart = (
+        "/usr/bin/python3 -I /usr/local/lib/miautrix-itflow-mcp/check-isolation.py "
+        f"{args.config} {args.uploads} {args.mariadb_dir}"
+    )
     dropin = f"""[Service]
 ExecStartPre=
-ExecStartPre=/usr/bin/python3 -I /usr/local/lib/miautrix-itflow-mcp/check-isolation.py {args.config} {args.uploads} {args.mariadb_dir}
+ExecStartPre={isolation_prestart}
 InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
 """.encode()
     old_files = [system.paths.etc / "deploy.env", system.paths.dropin]
@@ -1167,7 +1099,7 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
         )
         return
     Runner(system, system.paths.metadata / "journal.json").execute("configure", actions)
-    print("Configuration applied.")
+    sys.stdout.write("Configuration applied.\n")
 
 
 def _check_cli(system: System) -> None:
@@ -1235,7 +1167,7 @@ def _upgrade(system: System, args: argparse.Namespace) -> None:
         return
     Runner(system, system.paths.metadata / "journal.json").execute("upgrade", actions)
     _prune(system, keep=3)
-    print(f"Upgrade to {release_name} succeeded.")
+    sys.stdout.write(f"Upgrade to {release_name} succeeded.\n")
 
 
 def _upgrade_actions(
@@ -1389,35 +1321,17 @@ def _prune(system: System, keep: int) -> None:
             backup.unlink(missing_ok=True)
 
 
-def _rollback(system: System, args: argparse.Namespace) -> None:
-    _preflight(system, args, require_root=True)
+def _rollback_actions(
+    system: System,
+    target: Path,
+    database: Path,
+    backup: Path,
+    old_db: Path,
+    restore_db: bool,
+    was_active: bool,
+) -> list[Action]:
     paths = system.paths
-    current = paths.resolve(paths.base / "current").resolve(strict=True)
-    if current.parent != paths.resolve(paths.base / "releases").resolve():
-        raise DeployError("Current release resolves outside releases directory.")
-    metadata_file = paths.resolve(paths.metadata / "releases" / f"{current.name}.json")
-    if not metadata_file.is_file():
-        raise DeployError("No previous-release metadata exists.")
-    metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
-    target = _resolved_release(paths, system, Path(metadata["previous"]).name)
-    database = paths.resolve(
-        Path(
-            _strict_env(paths.resolve(paths.etc / "server.env")).get(
-                "MCP_DB_PATH", str(paths.state / "state.sqlite3")
-            )
-        )
-    )
-    backup = paths.resolve(Path(metadata["backup"]))
-    old_schema = int(metadata["schema"])
-    current_schema = system.schema_version(database)
-    restore_db = current_schema != old_schema
-    if restore_db and not args.yes:
-        raise DeployError(
-            "Schema differs: rollback loses operations recorded since the matching backup and forgets their duplicate-protection keys; repeat with --yes after reviewing."
-        )
-    was_active = _service_active(system)
     old_link = system.snapshot([paths.base / "current"])
-    old_db = paths.metadata / "backups" / f"before-rollback-{int(system.now())}.sqlite3"
     actions: list[Action] = [_snapshot_action(system, [paths.base / "current"])]
     if was_active:
         actions.append(_service_action(system, True, "stop"))
@@ -1470,6 +1384,39 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
                 {"type": "noop"},
             )
         )
+    return actions
+
+
+def _rollback(system: System, args: argparse.Namespace) -> None:
+    _preflight(system, args, require_root=True)
+    paths = system.paths
+    current = paths.resolve(paths.base / "current").resolve(strict=True)
+    if current.parent != paths.resolve(paths.base / "releases").resolve():
+        raise DeployError("Current release resolves outside releases directory.")
+    metadata_file = paths.resolve(paths.metadata / "releases" / f"{current.name}.json")
+    if not metadata_file.is_file():
+        raise DeployError("No previous-release metadata exists.")
+    metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+    target = _resolved_release(paths, system, Path(metadata["previous"]).name)
+    database = paths.resolve(
+        Path(
+            _strict_env(paths.resolve(paths.etc / "server.env")).get(
+                "MCP_DB_PATH", str(paths.state / "state.sqlite3")
+            )
+        )
+    )
+    backup = paths.resolve(Path(metadata["backup"]))
+    old_schema = int(metadata["schema"])
+    current_schema = system.schema_version(database)
+    restore_db = current_schema != old_schema
+    if restore_db and not args.yes:
+        raise DeployError(
+            "Schema differs: rollback loses operations recorded since the matching backup "
+            "and forgets their duplicate-protection keys; repeat with --yes after reviewing."
+        )
+    was_active = _service_active(system)
+    old_db = paths.metadata / "backups" / f"before-rollback-{int(system.now())}.sqlite3"
+    actions = _rollback_actions(system, target, database, backup, old_db, restore_db, was_active)
     if args.dry_run:
         Runner(system, paths.metadata / "journal.json").execute("rollback", actions, dry_run=True)
         return
@@ -1497,13 +1444,13 @@ def _status(system: System) -> None:
         else []
     )
     isolation = "configured" if paths.resolve(paths.dropin).is_file() else "not configured"
-    print(f"version: {version}")
-    print(f"service: {'active' if _service_active(system) else 'stopped'}")
-    print(f"mode: {'TLS/LAN' if env.get('MCP_TLS_CERT_FILE') else 'loopback'}")
-    print(f"address: {env.get('MCP_BIND', '127.0.0.1')}")
-    print(f"isolation: {isolation}")
-    print(f"last backup: {backups[0].name if backups else 'none'}")
-    print(f"unfinished operation: {unfinished}")
+    sys.stdout.write(f"version: {version}\n")
+    sys.stdout.write(f"service: {'active' if _service_active(system) else 'stopped'}\n")
+    sys.stdout.write(f"mode: {'TLS/LAN' if env.get('MCP_TLS_CERT_FILE') else 'loopback'}\n")
+    sys.stdout.write(f"address: {env.get('MCP_BIND', '127.0.0.1')}\n")
+    sys.stdout.write(f"isolation: {isolation}\n")
+    sys.stdout.write(f"last backup: {backups[0].name if backups else 'none'}\n")
+    sys.stdout.write(f"unfinished operation: {unfinished}\n")
 
 
 def _unfinished_rollback(system: System) -> None:
@@ -1595,13 +1542,13 @@ def main(argv: Sequence[str] | None = None, *, system: System | None = None) -> 
             _status(active_system)
         elif args.command == "check":
             _check_cli(active_system)
-            print("Configuration is valid; this does not test ITFlow connectivity.")
+            sys.stdout.write("Configuration is valid; this does not test ITFlow connectivity.\n")
         else:
             raise DeployError("Unsupported deployment command.")
     except KeyboardInterrupt as exc:
         raise DeployError("Deployment interrupted; rollback attempted.") from exc
     except (OSError, ValueError, DeployError) as exc:
-        print(f"mcp_deploy: {exc}", file=sys.stderr)
+        sys.stderr.write(f"mcp_deploy: {exc}\n")
         return 1
     return 0
 

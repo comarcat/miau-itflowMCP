@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import argparse
 import ast
 import hashlib
+import json
 import os
 import shlex
 import shutil
+import signal
 import sqlite3
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -17,14 +21,114 @@ sys.path.insert(0, str(ROOT))
 from deploy.mcp_deploy import (  # noqa: E402
     Action,
     DeployError,
-    FakeSystem,
     Paths,
+    Result,
     Runner,
+    System,
     _actions_for_install,
+    _configure,
+    _file_action,
     _parser,
+    _rollback_actions,
     _unfinished_rollback,
     _upgrade_actions,
 )
+
+from miautrix_itflow_mcp.__main__ import _parser as _application_parser  # noqa: E402
+
+
+class FakeSystem(System):
+    """Filesystem-backed system double with deterministic command and failure states."""
+
+    def __init__(self, paths: Paths) -> None:
+        super().__init__(paths)
+        self.calls: list[tuple[str, ...]] = []
+        self.units_loaded = False
+        self.active = False
+        self.fail_command: str | None = None
+        self.fail_after_mutation = False
+        self.undo_fail = False
+        self.user_present = False
+        self.fail_action_at: int | None = None
+        self.fail_mid_action_at: int | None = None
+        self.fail_after_action_at: int | None = None
+        self.power_cut_after_action_at: int | None = None
+        self.owners: dict[str, tuple[str, str]] = {}
+
+    def before_action(self, index: int) -> None:
+        if self.fail_action_at == index:
+            raise DeployError("Injected before-action failure.")
+
+    def after_action(self, index: int) -> None:
+        if self.power_cut_after_action_at == index:
+            raise SystemExit("Injected power cut.")
+        if self.fail_mid_action_at == index:
+            raise DeployError("Injected mid-action failure.")
+
+    def after_checkpoint(self, index: int) -> None:
+        if self.fail_after_action_at == index:
+            raise DeployError("Injected after-action failure.")
+
+    def chown(self, path: Path, user: str, group: str) -> None:
+        self.owners[str(path)] = (user, group)
+
+    def chmod(self, path: Path, mode: int) -> None:
+        if self.paths.resolve(path).exists():
+            super().chmod(path, mode)
+
+    def user_exists(self, username: str) -> bool:
+        return username == "root" or (username == "miautrix-itflow-mcp" and self.user_present)
+
+    def symlink_swap(self, link: Path, target: Path) -> None:
+        marker = b"FAKE-SYMLINK:" + str(target).encode("utf-8")
+        self.write_atomic(link, marker, 0o600)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        input_text: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Result:
+        del input_text, env
+        self.calls.append(tuple(argv))
+        command = Path(argv[0]).name
+        if command == self.fail_command:
+            if self.fail_after_mutation and command == "systemctl" and "start" in argv:
+                self.active = True
+            return Result(1, stderr="injected command failure")
+        if command == "systemctl":
+            if "daemon-reload" in argv:
+                self.units_loaded = self.paths.resolve(self.paths.unit).is_file()
+            elif "stop" in argv:
+                self.active = False
+            elif "start" in argv or "restart" in argv:
+                if not self.units_loaded or self.fail_after_mutation:
+                    return Result(1, stderr="unit failed to start")
+                self.active = True
+            elif "is-active" in argv:
+                return Result(0 if self.active else 3)
+        elif command == "getent":
+            return Result(0 if self.user_present or argv[-1] == "root" else 2)
+        elif command == "useradd":
+            self.user_present = True
+        elif command == "userdel":
+            self.user_present = False
+        elif command == "python3" and len(argv) >= 4 and argv[1:3] == ["-m", "venv"]:
+            venv = Path(argv[3])
+            (venv / "bin").mkdir(parents=True, exist_ok=True)
+            (venv / "bin/pip").write_text("#!/bin/sh\n", encoding="utf-8")
+        elif command == "pip" and "install" in argv:
+            executable = Path(argv[0]).parent / "miautrix-itflow-mcp"
+            executable.write_text("#!/bin/sh\n", encoding="utf-8")
+            executable.chmod(0o755)
+        return Result(0)
+
+    def write_atomic(self, path: Path, data: bytes, mode: int = 0o644) -> None:
+        super().write_atomic(path, data, mode)
+        if self.fail_after_mutation:
+            self.fail_after_mutation = False
+            raise DeployError("Injected after-write failure.")
 
 
 def _bundle(root: Path) -> Path:
@@ -53,13 +157,63 @@ def _tree(root: Path) -> dict[str, tuple[str, int, bytes | str | None]]:
         if path.is_symlink():
             result[relative] = ("link", 0, os.readlink(path))
         elif path.is_file():
-            result[relative] = ("file", path.stat().st_mode & 0o777, path.read_bytes())
+            if path.suffix == ".sqlite3":
+                with sqlite3.connect(path) as connection:
+                    database_state = {
+                        "user_version": connection.execute("PRAGMA user_version").fetchone()[0],
+                        "dump": list(connection.iterdump()),
+                    }
+                result[relative] = (
+                    "database",
+                    path.stat().st_mode & 0o777,
+                    json.dumps(database_state, sort_keys=True),
+                )
+            else:
+                result[relative] = ("file", path.stat().st_mode & 0o777, path.read_bytes())
         else:
             result[relative] = ("directory", path.stat().st_mode & 0o777, None)
     return result
 
 
-@pytest.mark.parametrize("failure_kind", ["before", "middle"])
+def _configure_plan(
+    fake: FakeSystem, input_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[Action]:
+    paths = [input_dir / "config.php", input_dir / "uploads", input_dir / "mysqld"]
+    input_dir.mkdir(parents=True, exist_ok=True)
+    paths[0].write_text("fake config", encoding="utf-8")
+    paths[1].mkdir()
+    paths[2].mkdir()
+    args = _parser().parse_args(
+        [
+            "--dry-run",
+            "configure",
+            "--config",
+            str(paths[0]),
+            "--uploads",
+            str(paths[1]),
+            "--mariadb-dir",
+            str(paths[2]),
+        ]
+    )
+    captured: list[Action] = []
+
+    def capture_plan(
+        self: Runner, operation: str, actions: list[Action], *, dry_run: bool = False
+    ) -> None:
+        del self
+        assert operation == "configure" and dry_run
+        captured.extend(actions)
+
+    original = Runner.execute
+    monkeypatch.setattr(Runner, "execute", capture_plan)
+    try:
+        _configure(fake, args)
+    finally:
+        monkeypatch.setattr(Runner, "execute", original)
+    return captured
+
+
+@pytest.mark.parametrize("failure_kind", ["before", "middle", "after"])
 def test_every_fresh_install_action_rolls_back(failure_kind: str, tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
     initial_root = tmp_path / "system"
@@ -84,8 +238,10 @@ def test_every_fresh_install_action_rolls_back(failure_kind: str, tmp_path: Path
         failure_actions = _actions_for_install(fake, bundle, "test-release")
         if failure_kind == "before":
             fake.fail_action_at = action_index
-        else:
+        elif failure_kind == "middle":
             fake.fail_mid_action_at = action_index
+        else:
+            fake.fail_after_action_at = action_index
         with pytest.raises(DeployError) as failure:
             Runner(fake, fake.paths.metadata / "journal.json").execute("install", failure_actions)
         assert _tree(case_root) == initial, (
@@ -100,8 +256,11 @@ def test_every_fresh_install_action_rolls_back(failure_kind: str, tmp_path: Path
         assert not fake.units_loaded
 
 
-@pytest.mark.parametrize("failure_kind", ["before", "middle"])
-def test_every_upgrade_action_rolls_back(failure_kind: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("was_active", [False, True])
+@pytest.mark.parametrize("failure_kind", ["before", "middle", "after"])
+def test_every_upgrade_action_rolls_back(
+    was_active: bool, failure_kind: str, tmp_path: Path
+) -> None:
     bundle = _bundle(tmp_path)
     initial_root = tmp_path / "upgrade-system"
     paths = Paths(root=initial_root)
@@ -121,6 +280,8 @@ def test_every_upgrade_action_rolls_back(failure_kind: str, tmp_path: Path) -> N
     (paths.resolve(paths.dropin)).write_text("old dropin", encoding="utf-8")
     initial = _tree(initial_root)
     planner = FakeSystem(paths)
+    planner.units_loaded = True
+    planner.active = was_active
     actions = _upgrade_actions(
         planner,
         bundle,
@@ -130,13 +291,15 @@ def test_every_upgrade_action_rolls_back(failure_kind: str, tmp_path: Path) -> N
         paths.state / "state.sqlite3",
         paths.metadata / "backups/next-release.sqlite3",
         1,
-        False,
+        was_active,
         {},
     )
     for index in range(len(actions)):
-        case_root = tmp_path / f"upgrade-{failure_kind}-{index}"
+        case_root = tmp_path / f"upgrade-{was_active}-{failure_kind}-{index}"
         shutil.copytree(initial_root, case_root)
         fake = FakeSystem(Paths(root=case_root))
+        fake.units_loaded = True
+        fake.active = was_active
         case_actions = _upgrade_actions(
             fake,
             bundle,
@@ -146,21 +309,150 @@ def test_every_upgrade_action_rolls_back(failure_kind: str, tmp_path: Path) -> N
             fake.paths.state / "state.sqlite3",
             fake.paths.metadata / "backups/next-release.sqlite3",
             1,
-            False,
+            was_active,
             {},
         )
         if failure_kind == "before":
             fake.fail_action_at = index
-        else:
+        elif failure_kind == "middle":
             fake.fail_mid_action_at = index
+        else:
+            fake.fail_after_action_at = index
         with pytest.raises(DeployError) as failure:
             Runner(fake, fake.paths.metadata / "journal.json").execute("upgrade", case_actions)
+        assert _tree(case_root) == initial, (
+            was_active,
+            failure_kind,
+            index,
+            case_actions[index].name,
+            str(failure.value),
+        )
+        assert fake.active is was_active and fake.units_loaded
+
+
+@pytest.mark.parametrize("failure_kind", ["before", "middle", "after"])
+def test_every_loopback_configure_action_rolls_back(
+    failure_kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial_root = tmp_path / "configure-system"
+    paths = Paths(root=initial_root)
+    (initial_root / "var/lib/miautrix-itflow-mcp-deploy").mkdir(parents=True)
+    paths.resolve(paths.metadata).chmod(0o700)
+    paths.resolve(paths.unit).parent.mkdir(parents=True, exist_ok=True)
+    paths.resolve(paths.unit).write_text("unit", encoding="utf-8")
+    (initial_root / "etc/systemd/system/miautrix-itflow-mcp.service.d").mkdir(parents=True)
+    initial = _tree(initial_root)
+    planner = FakeSystem(paths)
+    planner.units_loaded = True
+    actions = _configure_plan(planner, tmp_path / "inputs-plan", monkeypatch)
+    assert actions
+    for index in range(len(actions)):
+        case_root = tmp_path / f"configure-{failure_kind}-{index}"
+        shutil.copytree(initial_root, case_root)
+        fake = FakeSystem(Paths(root=case_root))
+        fake.units_loaded = True
+        case_actions = _configure_plan(
+            fake, tmp_path / f"inputs-{failure_kind}-{index}", monkeypatch
+        )
+        if failure_kind == "before":
+            fake.fail_action_at = index
+        elif failure_kind == "middle":
+            fake.fail_mid_action_at = index
+        else:
+            fake.fail_after_action_at = index
+        with pytest.raises(DeployError) as failure:
+            Runner(fake, fake.paths.metadata / "journal.json").execute("configure", case_actions)
         assert _tree(case_root) == initial, (
             failure_kind,
             index,
             case_actions[index].name,
             str(failure.value),
         )
+        assert not fake.active and fake.units_loaded and fake.owners == {}
+
+
+@pytest.mark.parametrize("schema_changed", [False, True])
+@pytest.mark.parametrize("was_active", [False, True])
+@pytest.mark.parametrize("failure_kind", ["before", "middle", "after"])
+def test_every_rollback_action_restores_full_state(
+    schema_changed: bool, was_active: bool, failure_kind: str, tmp_path: Path
+) -> None:
+    initial_root = tmp_path / "rollback-system"
+    paths = Paths(root=initial_root)
+    previous = paths.base / "releases/previous"
+    current = paths.base / "releases/current"
+    for relative in (
+        "etc/systemd/system/miautrix-itflow-mcp.service.d",
+        "var/lib/miautrix-itflow-mcp",
+        "var/lib/miautrix-itflow-mcp-deploy/backups",
+    ):
+        (initial_root / relative).mkdir(parents=True)
+    paths.resolve(paths.metadata).chmod(0o700)
+    paths.resolve(previous).mkdir(parents=True)
+    paths.resolve(current).mkdir()
+    paths.resolve(paths.base / "current").write_bytes(
+        b"FAKE-SYMLINK:/opt/miautrix-itflow-mcp/releases/current"
+    )
+    database = paths.resolve(paths.state / "state.sqlite3")
+    backup = paths.resolve(paths.metadata / "backups/previous.sqlite3")
+    for database_path, schema_version, row_value in (
+        (database, 2 if schema_changed else 1, "after"),
+        (backup, 1, "before"),
+    ):
+        with sqlite3.connect(database_path) as connection:
+            connection.execute("CREATE TABLE audit (value TEXT)")
+            connection.execute("INSERT INTO audit VALUES (?)", (row_value,))
+            connection.execute(f"PRAGMA user_version={schema_version}")
+    unit = paths.resolve(paths.unit)
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("unit", encoding="utf-8")
+    initial = _tree(initial_root)
+    planner = FakeSystem(paths)
+    planner.units_loaded = True
+    planner.active = was_active
+    actions = _rollback_actions(
+        planner,
+        previous,
+        database,
+        backup,
+        paths.metadata / "backups/before-rollback.sqlite3",
+        schema_changed,
+        was_active,
+    )
+    assert actions
+    for index in range(len(actions)):
+        case_root = tmp_path / f"rollback-{schema_changed}-{was_active}-{failure_kind}-{index}"
+        shutil.copytree(initial_root, case_root)
+        fake_paths = Paths(root=case_root)
+        fake = FakeSystem(fake_paths)
+        fake.units_loaded = True
+        fake.active = was_active
+        case_actions = _rollback_actions(
+            fake,
+            fake_paths.base / "releases/previous",
+            fake_paths.resolve(fake_paths.state / "state.sqlite3"),
+            fake_paths.resolve(fake_paths.metadata / "backups/previous.sqlite3"),
+            fake_paths.metadata / "backups/before-rollback.sqlite3",
+            schema_changed,
+            was_active,
+        )
+        if failure_kind == "before":
+            fake.fail_action_at = index
+        elif failure_kind == "middle":
+            fake.fail_mid_action_at = index
+        else:
+            fake.fail_after_action_at = index
+        with pytest.raises(DeployError) as failure:
+            Runner(fake, fake.paths.metadata / "journal.json").execute("rollback", case_actions)
+        assert _tree(case_root) == initial, (
+            schema_changed,
+            was_active,
+            failure_kind,
+            index,
+            case_actions[index].name,
+            str(failure.value),
+        )
+        assert fake.active is was_active and fake.units_loaded and fake.owners == {}
 
 
 def test_runner_continues_undo_after_one_undo_fails(tmp_path: Path) -> None:
@@ -212,6 +504,66 @@ def test_unfinished_journal_restores_state_after_simulated_power_cut(tmp_path: P
     assert old[str(file)]["type"] == "missing"  # type: ignore[index]
 
 
+def test_power_cut_keeps_journal_for_new_process_recovery(tmp_path: Path) -> None:
+    root = tmp_path / "powercut"
+    paths = Paths(root=root)
+    (root / "etc").mkdir(parents=True)
+    (root / "var/lib/miautrix-itflow-mcp-deploy").mkdir(parents=True)
+    paths.resolve(paths.metadata).chmod(0o700)
+    config = paths.etc / "deploy.env"
+    paths.resolve(config).parent.mkdir(parents=True)
+    paths.resolve(config).write_text("MCP_BIND=127.0.0.1\n", encoding="utf-8")
+    initial = _tree(root)
+    fake = FakeSystem(paths)
+    fake.power_cut_after_action_at = 0
+    actions = [
+        _file_action(fake, config, b"MCP_BIND=10.1.2.3\n", 0o640),
+        Action("later action", lambda: None, lambda: None, {"type": "noop"}),
+    ]
+    with pytest.raises(SystemExit, match="Injected power cut"):
+        Runner(fake, paths.metadata / "journal.json").execute("configure", actions)
+    assert paths.resolve(paths.metadata / "journal.json").is_file()
+    restarted = FakeSystem(paths)
+    _unfinished_rollback(restarted)
+    assert _tree(root) == initial
+    assert not paths.resolve(paths.metadata / "journal.json").exists()
+
+
+@pytest.mark.parametrize("interrupt", ["keyboard", "sigterm"])
+def test_interrupts_roll_back_applied_actions(interrupt: str, tmp_path: Path) -> None:
+    root = tmp_path / interrupt
+    paths = Paths(root=root)
+    (root / "etc").mkdir(parents=True)
+    (root / "var/lib/miautrix-itflow-mcp-deploy").mkdir(parents=True)
+    paths.resolve(paths.metadata).chmod(0o700)
+    config = paths.etc / "deploy.env"
+    paths.resolve(config).parent.mkdir(parents=True)
+    paths.resolve(config).write_text("MCP_BIND=127.0.0.1\n", encoding="utf-8")
+    initial = _tree(root)
+    fake = FakeSystem(paths)
+    if interrupt == "keyboard":
+        interrupt_action = Action(
+            "keyboard interrupt",
+            lambda: (_ for _ in ()).throw(KeyboardInterrupt()),
+            lambda: None,
+            {},
+        )
+    else:
+        interrupt_action = Action(
+            "SIGTERM",
+            lambda: signal.raise_signal(signal.SIGTERM),
+            lambda: None,
+            {},
+        )
+    actions = [
+        _file_action(fake, config, b"MCP_BIND=10.1.2.3\n", 0o640),
+        interrupt_action,
+    ]
+    with pytest.raises(DeployError, match="failed at"):
+        Runner(fake, paths.metadata / "journal.json").execute("configure", actions)
+    assert _tree(root) == initial
+
+
 def test_cli_parser_accepts_documented_deploy_commands() -> None:
     cases = [
         ["--dry-run", "install", "--bundle", "deploy"],
@@ -242,6 +594,18 @@ def test_cli_parser_accepts_documented_deploy_commands() -> None:
     ]
     for case in cases:
         assert _parser().parse_args(case).command
+
+
+def test_failure_matrix_covers_every_mutating_cli_subcommand() -> None:
+    command_parser = _parser()
+    subparsers = next(
+        action
+        for action in command_parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    mutating_commands = set(subparsers.choices) - {"status", "check"}
+    failure_matrix_operations = {"install", "configure", "upgrade", "rollback"}
+    assert failure_matrix_operations == mutating_commands
 
 
 def test_deploy_files_are_lf() -> None:
@@ -323,3 +687,18 @@ def test_runbook_deploy_cli_commands_parse() -> None:
             for part in args
         ]
         _parser().parse_args(normalized)
+
+    application_commands = [
+        line.strip()
+        for line in runbook.splitlines()
+        if "miautrix-itflow-mcp " in line
+        and line.strip().startswith("sudo ")
+        and "new-token" in line
+    ]
+    assert application_commands
+    for command in application_commands:
+        parts = shlex.split(command)
+        executable = max(
+            index for index, part in enumerate(parts) if part.endswith("miautrix-itflow-mcp")
+        )
+        _application_parser().parse_args(parts[executable + 1 :])
