@@ -1,0 +1,38 @@
+"""One table of the MCP annotations every tool must publish.
+
+The rule is in docs/ARCHITECTURE.md (section on tools) and in ``register_tool``: destructive
+is true for tools that update, complete or resolve existing records, and for
+``apply_project_template``, which raises many tickets at once and cannot be undone here.
+Creation and append-only tools, and every read, are false. Change both together.
+"""
+
+from __future__ import annotations
+
+EXPECTED_DESTRUCTIVE: dict[str, bool] = {
+    "itflow_health": False,
+    "list_clients": False,
+    "list_projects": False,
+    "get_project": False,
+    "list_project_tickets": False,
+    "get_project_status": False,
+    "create_project": False,
+    "update_project": True,
+    "apply_project_template": True,
+    "get_ticket": False,
+    "create_work_package": False,
+    "update_work_package": True,
+    "resolve_work_package": True,
+    "list_tasks": False,
+    "get_approval_status": False,
+    "create_task": False,
+    "update_task": True,
+    "complete_task": True,
+    "add_internal_note": False,
+    "log_work": False,
+    "report_blocker": False,
+    "request_approval": False,
+    "list_documents": False,
+    "create_document": False,
+    "update_document": True,
+    "prepare_project_closure": False,
+}

@@ -120,6 +120,15 @@ class ProjectArgs(BaseModel):
     project_id: int = Field(ge=1)
 
 
+class RenameProjectArgs(BaseModel):
+    model_config = _STRICT
+    project_id: int = Field(ge=1)
+    operation_id: OperationId
+    project_name: str = Field(min_length=1, max_length=255)
+    expected_updated_at: str | None = None
+    check_name = field_validator("project_name")(_plain)
+
+
 class CompleteArgs(BaseModel):
     model_config = _STRICT
     task_id: int = Field(ge=1)
@@ -395,18 +404,26 @@ def register_samples(kit: ToolKit, defect: str | None = None) -> None:
             scope = ticket.scope()
             app_stale = is_("stale_before_authorize")
 
-            async def stale() -> None:
-                if (
-                    args.expected_updated_at is not None
-                    and args.expected_updated_at != ticket.ticket_updated_at
-                ):
+            async def stale(seen: Ticket | None = None) -> None:
+                """Compare with what ITFlow holds now (``seen``: the prepare-time snapshot)."""
+                if args.expected_updated_at is None or is_("expected_ignored"):
+                    return
+                current = seen or await _ticket(app(), args.ticket_id)
+                stored = (
+                    current.ticket_created_at
+                    if is_("expected_wrong_field")
+                    else current.ticket_updated_at
+                )
+                if args.expected_updated_at != stored:
                     raise AppError(ErrorCode.CONFLICT, "The ticket changed since it was read.")
 
             if is_("stale_check_in_prepare") or app_stale:
-                await stale()  # DEFECT: before authorize / fails again on the lost-write retry
+                await stale(ticket)  # DEFECT: before authorize / fails on the lost-write retry
             app().policy.authorize_scope(identity, ToolName.UPDATE_WORK_PACKAGE, scope)
             if ticket.is_closed:
                 raise AppError(ErrorCode.PRECONDITION_FAILED, "The ticket is closed.")
+            if is_("expected_prepare_only"):
+                await stale(ticket)  # DEFECT: checked once, never again before the POST
             wanted: dict[str, Any] = {}
             if args.subject is not None and args.subject != ticket.ticket_subject:
                 wanted["ticket_subject"] = args.subject
@@ -460,11 +477,88 @@ def register_samples(kit: ToolKit, defect: str | None = None) -> None:
                 "ticket",
                 scope,
                 (Step("update", WriteEndpoint.TICKETS_UPDATE, body, verify, reconcile),),
-                precheck=None if is_("stale_check_in_prepare") or app_stale else stale,
+                precheck=(
+                    None
+                    if is_("stale_check_in_prepare") or app_stale or is_("expected_prepare_only")
+                    else stale
+                ),
             )
 
         return await app().runner.mutate(
             ToolName.UPDATE_WORK_PACKAGE, args.operation_id, payload, prepare
+        )
+
+    # --------------------------------------------------------------- update_project
+
+    async def update_project(args: RenameProjectArgs) -> ToolResult:
+        payload = args.model_dump(exclude={"operation_id"})
+
+        async def read_project() -> Project:
+            rows = await app().api.read(ReadEndpoint.PROJECTS, {"project_id": args.project_id})
+            if not rows:
+                raise _not_found()
+            return Project.from_api(rows[0])
+
+        async def prepare(identity: Any, _ref: str) -> Plan:
+            project = await read_project()
+            app().policy.authorize_scope(identity, ToolName.UPDATE_PROJECT, project.scope())
+
+            def shown(current: Project, defect: str = "") -> dict[str, Any]:
+                data = current.to_data()
+                if is_(defect):
+                    return data  # DEFECT: the embedded tickets of other clients stay in
+                kept = [
+                    ticket.to_data()
+                    for ticket in current.tickets
+                    if app().policy.allows(identity, ticket.scope())
+                ]
+                if len(kept) != len(current.tickets):
+                    data["tickets"] = kept
+                    if not is_("mutation_total_leak"):
+                        data["stats"] = None
+                return data
+
+            async def stale() -> None:
+                latest = await read_project()
+                if args.expected_updated_at not in (None, latest.project_updated_at):
+                    raise AppError(ErrorCode.CONFLICT, "The project changed since it was read.")
+
+            if project.project_name == args.project_name:
+                return Plan(
+                    "project",
+                    project.scope(),
+                    (),
+                    already_satisfied=VerifiedEntity(
+                        project.project_id, shown(project, "satisfied_embedded_leak")
+                    ),
+                )
+            body = {
+                "project_id": args.project_id,
+                "client_id": project.project_client_id,
+                "project_name": args.project_name,
+            }
+
+            async def verify(_written: WriteResult) -> VerifiedEntity:
+                current = await read_project()
+                if current.project_name != args.project_name:
+                    raise AppError(ErrorCode.PRECONDITION_FAILED, "Stored fields differ.")
+                return VerifiedEntity(current.project_id, shown(current, "mutation_embedded_leak"))
+
+            async def reconcile() -> VerifiedEntity | None:
+                current = await read_project()
+                if current.project_name != args.project_name:
+                    return None
+                return VerifiedEntity(current.project_id, shown(current))
+
+            return Plan(
+                "project",
+                project.scope(),
+                (Step("update", WriteEndpoint.PROJECTS_UPDATE, body, verify, reconcile),),
+                precheck=stale,
+            )
+
+        return await app().runner.mutate(
+            ToolName.UPDATE_PROJECT, args.operation_id, payload, prepare
         )
 
     # ------------------------------------------------------------ complete_task
@@ -616,7 +710,7 @@ def register_samples(kit: ToolKit, defect: str | None = None) -> None:
         ToolName.CREATE_TASK,
         TaskArgs,
         create_task,
-        destructive=False,
+        destructive=is_("create_destructive"),  # DEFECT: a creation advertised as destructive
         description="Test-only task creation.",
     )
     update_model: type[UpdateArgs] = UpdateArgs
@@ -635,8 +729,15 @@ def register_samples(kit: ToolKit, defect: str | None = None) -> None:
         ToolName.UPDATE_WORK_PACKAGE,
         update_model,
         update_ticket,
-        destructive=True,
+        destructive=not is_("update_not_destructive"),  # DEFECT: an update that is not flagged
         description="Test-only ticket update.",
+    )
+    add(
+        ToolName.UPDATE_PROJECT,
+        RenameProjectArgs,
+        update_project,
+        destructive=True,
+        description="Test-only project rename with embedded tickets.",
     )
     add(
         ToolName.COMPLETE_TASK,
@@ -667,6 +768,7 @@ def seed_world(fake: FakeITFlow) -> dict[str, Any]:
         ticket_updated_at="2026-12-01 10:00:00",
     )
     fake.seed_task(task_id=1, task_ticket_id=1, task_name="Review rules")
+    fake.seed_task(task_id=2, task_ticket_id=1, task_name="Second task")
     fake.seed_ticket(
         ticket_id=901,
         ticket_client_id=19,
@@ -710,6 +812,7 @@ TICKET_STATES = (
     _state("has_contact", ticket_contact_id=5),
 )
 NA_APPEND = {
+    "embedded_seed": "a note or ticket result embeds no other items",
     "satisfied_arguments": "append-only creation: a repeat is a new note",
     "coerced_arguments": "the text is stored verbatim",
 }
@@ -787,10 +890,7 @@ def update_case(kit: ToolKit) -> MutationCase:
         ),
         step_endpoints=("tickets/update.php",),
         scope_checks=(("ticket_id", 99999, 901),),
-        hidden_states=(
-            *TICKET_STATES,
-            HiddenState("stale", arguments={"expected_updated_at": "1999-01-01 00:00:00"}),
-        ),
+        hidden_states=TICKET_STATES,
         refusals=(
             Refusal(
                 "stale",
@@ -815,7 +915,70 @@ def update_case(kit: ToolKit) -> MutationCase:
         mismatch_arguments={"subject": "Another subject"},
         declared_fields=set(Ticket.model_fields),
         is_update=True,
-        not_applicable={"ref_steps": "an update has no created entity to find by MCP-REF"},
+        not_applicable={
+            "ref_steps": "the body carries no MCP-REF: reconciled by comparing the fields",
+            "embedded_seed": "a ticket result embeds no other items",
+        },
+        updated_row=lambda fake, _seed: fake.rows["tickets"][0],
+        kit=kit,
+    )
+
+
+def project_update_case(kit: ToolKit) -> MutationCase:
+    def internal_project(fake: FakeITFlow) -> dict[str, Any]:
+        return fake.seed_project(
+            project_id=80, project_client_id=0, project_name="Internal ops", project_contact_id=0
+        )
+
+    def foreign_tickets(fake: FakeITFlow, _seed: Any) -> None:
+        for number, client, subject in (
+            (11, 0, "Internal work"),
+            (905, 17, "Secret customer firewall"),
+            (906, 18, "Secret customer VPN"),
+        ):
+            fake.seed_ticket(
+                ticket_id=number,
+                ticket_client_id=client,
+                ticket_project_id=80,
+                ticket_subject=subject,
+                ticket_status=2,
+            )
+
+    def hidden_world(fake: FakeITFlow) -> dict[str, Any]:
+        project = internal_project(fake)
+        fake.seed_project(
+            project_id=90, project_client_id=19, project_name="Hidden project", project_contact_id=0
+        )
+        return project
+
+    return MutationCase(
+        "update_project",
+        {"project_id": 80, "project_name": "Renamed", "operation_id": "toolkit-operation-0001"},
+        1,
+        hidden_world,
+        lambda fake, _seed: sum(r.get("project_name") == "Renamed" for r in fake.rows["projects"]),
+        step_endpoints=("projects/update.php",),
+        scope_checks=(
+            ("project_id", 99999, 90, {"scopes": {"client_ids": [0], "project_ids": [80]}}),
+        ),
+        refusals=(
+            Refusal("tag_in_name", ErrorCode.INVALID_INPUT, {"project_name": "a<b"}, requests=0),
+        ),
+        body_keys=(frozenset({"project_id", "client_id", "project_name"}),),
+        client_id=0,
+        satisfied_arguments={},
+        embedded_seed=foreign_tickets,
+        embedded_scopes={"client_ids": [0], "project_ids": [80]},
+        embedded_hidden_strings=("Secret customer", "firewall", "VPN"),
+        embedded_hidden_numbers=(905, 906, 3),
+        updated_row=lambda fake, _seed: next(
+            r for r in fake.rows["projects"] if r["project_id"] == 80
+        ),
+        not_applicable={
+            "ref_steps": "the body carries no MCP-REF: reconciled by comparing the fields",
+            "coerced_arguments": "the name is stored verbatim",
+            "hidden_states": "the rename has no state that refuses",
+        },
         kit=kit,
     )
 
@@ -854,10 +1017,12 @@ def complete_case(kit: ToolKit) -> MutationCase:
             frozenset({"task_id", "client_id"}),
         ),
         client_id=17,
+        ref_steps=(0,),
+        foreign_arguments={"task_id": 2},
         satisfied_arguments={},
         declared_fields=set(Task.model_fields) | set(Reply.model_fields),
         not_applicable={
-            "ref_steps": "a second operation finds the task done and makes no POST",
+            "embedded_seed": "a task result embeds no other items",
             "coerced_arguments": "no field is stored in another form",
         },
         kit=kit,
@@ -971,6 +1136,7 @@ CASES: dict[str, Callable[[ToolKit], Any]] = {
     "add_internal_note": note_case,
     "create_task": task_case,
     "update_work_package": update_case,
+    "update_project": project_update_case,
     "complete_task": complete_case,
     "get_ticket": get_ticket_case,
     "list_project_tickets": list_case,

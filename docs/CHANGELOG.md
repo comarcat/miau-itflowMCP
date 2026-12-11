@@ -22,3 +22,4 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - Banco de pruebas común para las herramientas, con 38 variantes defectuosas que demuestran que detecta los fallos; el presupuesto simulado se redondea como en ITFlow (2.0).
 - El banco de pruebas también altera números con decimales y distingue sus propios fallos de los de la herramienta (2.0c).
 - Una operación de varios pasos nunca responde «hecho» con el elemento de un paso anterior, y los avisos fijos no se pierden por el límite de diez (0.2f).
+- El banco de pruebas comprueba en todas las herramientas que las respuestas de escritura no muestran datos de otros clientes, que repetir una edición tras perder la respuesta funciona y que `destructiveHint` es correcto (2.0d).
