@@ -184,27 +184,27 @@ class System:
             time.sleep(0.1)
         if pid and self.run(["kill", "-0", str(pid)], check=False).returncode == 0:
             raise DeployError(f"El proceso MCP {pid} no terminó tras detener el servicio.")
-        # A stopped service must not retain the database or its WAL sidecars.
+        # Check the exact MainPID that systemd stopped; test observers may also
+        # open the database, and must not be mistaken for the serving process.
         script = (
             "import os,sys\n"
-            "targets={os.path.realpath(sys.argv[1]+s) for s in ('','-wal','-shm')}\n"
+            "pid=sys.argv[1]; database=sys.argv[2]\n"
+            "try: descriptors=os.scandir('/proc/'+pid+'/fd')\n"
+            "except FileNotFoundError: print('stopped'); raise SystemExit(0)\n"
+            "except PermissionError: raise SystemExit(2)\n"
+            "targets={os.path.realpath(database+s) for s in ('','-wal','-shm')}\n"
             "found=[]\n"
-            "for proc in os.scandir('/proc'):\n"
-            " if not proc.name.isdigit(): continue\n"
-            " try: descriptors=os.scandir('/proc/'+proc.name+'/fd')\n"
-            " except (FileNotFoundError,PermissionError): continue\n"
-            " with descriptors:\n"
-            "  for descriptor in descriptors:\n"
-            "   path='/proc/'+proc.name+'/fd/'+descriptor.name\n"
-            "   try: target=os.path.realpath(path)\n"
-            "   except OSError: continue\n"
-            "   if target in targets: found.append(proc.name+'/'+descriptor.name)\n"
-            "print('\\n'.join(found))"
+            "with descriptors:\n"
+            " for descriptor in descriptors:\n"
+            "  path='/proc/'+pid+'/fd/'+descriptor.name\n"
+            "  try: target=os.path.realpath(path)\n"
+            "  except OSError: continue\n"
+            "  if target in targets: found.append(descriptor.name)\n"
+            "print('\\n'.join(found) if found else 'stopped')"
         )
-        open_fds = (
-            self.run(["python3", "-c", script, database], check=False).stdout.decode().strip()
-        )
-        if open_fds:
+        fd_check = self.run(["python3", "-c", script, str(pid), database], check=False)
+        open_fds = fd_check.stdout.decode().strip()
+        if fd_check.returncode or (open_fds and open_fds != "stopped"):
             raise DeployError(f"La base SQLite aún está abierta por: {open_fds}.")
 
     def health(self, env_file: Path | None = None) -> None:
