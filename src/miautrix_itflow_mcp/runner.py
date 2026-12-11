@@ -290,6 +290,23 @@ class OperationRunner:
                 _scope_dict(plan.scope),
                 audit,
             )
+        if self._closing:
+            error = AppError(
+                ErrorCode.OPERATION_IN_PROGRESS,
+                "The operation runner is shutting down; retry this operation later.",
+                retryable=True,
+            )
+            if acquired == "acquired" and audit_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.database.set_status(identity.name, operation_id, "unknown")
+                await self._finish_reserved_audit(
+                    audit_id, "unknown", error, plan.scope, None, started, plan.entity_type
+                )
+            else:
+                await self._audit_later(
+                    identity, tool, operation_id, payload_hash, "failed", error, started, plan.scope
+                )
+            return ToolResult.failure(error, operation_id)
         if acquired == "busy":
             error = AppError(
                 ErrorCode.OPERATION_IN_PROGRESS, "This operation is already in progress."
@@ -447,7 +464,10 @@ class OperationRunner:
                             )
                         with contextlib.suppress(Exception):
                             await self.database.set_status(identity.name, operation_id, "unknown")
-                        raise _unknown_error() from exc
+                        known = final or await _last_written_entity(
+                            self.database, identity.name, operation_id
+                        )
+                        raise _unknown_error(known) from exc
                     except BaseException:
                         with contextlib.suppress(Exception):
                             await self.database.set_step(
@@ -651,20 +671,23 @@ class OperationRunner:
 
     async def shutdown(self) -> None:
         """Wait for accepted operations; leave unfinished operations recoverable."""
-        async with self._lifecycle_lock:
-            self._closing = True
-        if not self._owned:
-            if self._audits:
-                await asyncio.wait(self._audits, timeout=min(1.0, self.shutdown_timeout))
-            return
-        _, pending = await asyncio.wait(self._owned, timeout=self.shutdown_timeout)
+        self._closing = True
+        deadline = asyncio.get_running_loop().time() + self.shutdown_timeout
+        owned = set(self._owned)
+        pending: set[asyncio.Task[ToolResult]] = set()
+        if owned:
+            _, pending = await asyncio.wait(
+                owned, timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+            )
         for task in pending:
             task.cancel()
-        if pending:
-            # Cleanup has its own bounded grace; a hung SQLite worker is recovered on next start.
-            await asyncio.wait(pending, timeout=min(1.0, self.shutdown_timeout))
-        if self._audits:
-            await asyncio.wait(self._audits, timeout=min(1.0, self.shutdown_timeout))
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        if pending and remaining:
+            # Any cleanup grace is part of the shutdown deadline.
+            await asyncio.wait(pending, timeout=remaining)
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        if self._audits and remaining:
+            await asyncio.wait(self._audits, timeout=remaining)
 
     def _observe_owned(self, task: asyncio.Task[ToolResult]) -> None:
         self._owned.discard(task)
