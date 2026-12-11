@@ -2,8 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-command -v uv >/dev/null 2>&1 || {
-  echo "uv must be available in the WSL environment." >&2
+UV=uv
+command -v "$UV" >/dev/null 2>&1 || UV=uv.exe
+command -v "$UV" >/dev/null 2>&1 || {
+  echo "uv (or uv.exe on the Windows PATH) must be available." >&2
   exit 1
 }
 WORK="$(mktemp -d "$ROOT/dist/wsl-proof.XXXXXX")"
@@ -11,7 +13,7 @@ CONFIG_WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK" "$CONFIG_WORK"' EXIT
 BUNDLE="$WORK/bundle"
 mkdir "$BUNDLE"
-bash "$ROOT/deploy/assemble-release.sh" --output "$BUNDLE" --arch x86_64
+UV="$UV" bash "$ROOT/deploy/assemble-release.sh" --output "$BUNDLE" --arch x86_64
 
 cd "$BUNDLE/deploy"
 sha256sum --check SHA256SUMS
