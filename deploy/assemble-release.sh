@@ -83,7 +83,7 @@ UV_LINK_MODE=copy "$UV" run --no-project --with pip==24.3.1 python -m pip downlo
   "${platform_args[@]}" -r "$TMP/target-requirements.txt"
 [[ -n "$(find "$TMP/wheelhouse" -maxdepth 1 -name '*.whl' -print -quit)" ]] || { echo 'No target wheels downloaded.' >&2; exit 1; }
 mv "$TMP/wheelhouse" "$OUT/deploy/wheelhouse"
-cp "$ROOT/deploy/install.sh" "$ROOT/deploy/upgrade.sh" "$ROOT/deploy/rollback.sh" "$ROOT/deploy/miautrix-itflow-mcp.service" "$ROOT/deploy/server.env.example" "$OUT/deploy/"
+cp "$ROOT/deploy/install.sh" "$ROOT/deploy/upgrade.sh" "$ROOT/deploy/rollback.sh" "$ROOT/deploy/lib.sh" "$ROOT/deploy/miautrix-itflow-mcp.service" "$ROOT/deploy/miautrix-itflow-mcp-check" "$ROOT/deploy/server.env.example" "$OUT/deploy/"
 printf 'python=3.13\narchitecture=%s\n' "$ARCH" > "$OUT/deploy/TARGET"
-(cd "$OUT/deploy" && { sha256sum ./*.whl requirements.txt TARGET install.sh upgrade.sh rollback.sh miautrix-itflow-mcp.service server.env.example .gitignore; sha256sum wheelhouse/*.whl; } > SHA256SUMS)
+(cd "$OUT/deploy" && { sha256sum ./*.whl requirements.txt TARGET install.sh upgrade.sh rollback.sh lib.sh miautrix-itflow-mcp.service miautrix-itflow-mcp-check server.env.example; sha256sum wheelhouse/*.whl; } > SHA256SUMS)
 echo "Release bundle assembled at $OUT; verify SHA256SUMS and transfer the entire directory."

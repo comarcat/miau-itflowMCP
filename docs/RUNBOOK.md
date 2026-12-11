@@ -4,9 +4,9 @@
 
 El servicio comparte el LXC Debian 13 con ITFlow. No cambia Apache/nginx, PHP, MariaDB ni permisos de ITFlow. Se ejecuta como `miautrix-itflow-mcp`, en solo lectura por defecto. El instalador verifica que systemd oculte la raíz web de ITFlow, su `config.php` y el socket MariaDB desde el espacio de montaje del servicio. Si no puede probar esa separación, se detiene.
 
-Por defecto, el MCP escucha únicamente en `127.0.0.1:8765`; los clientes remotos usan SSH. La opción LAN es explícita: una IP privada asignada a una interfaz, un CIDR de origen aprobado, certificado TLS con esa IP en SAN, CA privada y regla nftables limitada al destino TCP 8765. La regla tiene su propia tabla y no cambia reglas de ITFlow. La clave privada de la CA debe guardarse fuera del LXC; el servicio recibe solo el certificado público de CA, el certificado servidor y la clave servidor. No se publica nada en internet ni Cloudflare. Nunca desactive la validación TLS.
+Por defecto, el MCP escucha únicamente en `127.0.0.1:8765`; los clientes remotos usan SSH. La opción LAN es explícita: una IP privada asignada a una interfaz, un CIDR de origen aprobado, certificado TLS con esa IP en SAN, CA privada y filtro de origen dentro del MCP mediante `MCP_ALLOWED_SOURCES`; no se instala firewall ni se cambia ninguna regla de red. La clave privada de la CA debe guardarse fuera del LXC; el servicio recibe solo el certificado público de CA, el certificado servidor y la clave servidor. No se publica nada en internet ni Cloudflare. Nunca desactive la validación TLS.
 
-No se ha ejecutado el instalador ni se ha probado en un servidor real. No se han probado escrituras reales, aislamiento systemd dentro del LXC del owner, nftables, conectividad TLS, Claude Code ni Codex contra el servicio.
+No se ha ejecutado el instalador ni se ha probado en un servidor real. No se han probado escrituras reales, aislamiento systemd dentro del LXC del owner, filtro LAN, conectividad TLS, Claude Code ni Codex contra el servicio.
 
 ## Preparar una release
 
@@ -25,8 +25,8 @@ Como root en el LXC, especifique las rutas reales detectadas para evitar ambigü
 
 ```bash
 cd /ruta/miautrix-itflow-mcp-1.4
-bash deploy/install.sh --dry-run --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --mariadb-socket /run/mysqld/mysqld.sock
-bash deploy/install.sh --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --mariadb-socket /run/mysqld/mysqld.sock
+bash deploy/install.sh --dry-run --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --itflow-uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld
+bash deploy/install.sh --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --itflow-uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld
 ```
 
 Si falta un requisito, instálelo manualmente; el instalador solo imprime este comando:
@@ -47,10 +47,11 @@ umask 077
 mkdir -p ~/mcp-pki
 cd ~/mcp-pki
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out mcp-ca.key
-openssl req -x509 -new -key mcp-ca.key -sha256 -days 3650 -subj "/CN=Miautrix MCP Private CA" -out mcp-private-ca.crt
+printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nextendedKeyUsage=serverAuth\nsubjectAltName=URI:urn:miautrix:mcp-private-ca\n' > ca.ext
+openssl req -x509 -new -key mcp-ca.key -sha256 -days 3650 -subj "/CN=Miautrix MCP Private CA" -out mcp-private-ca.crt -extfile ca.ext
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out server.key
 openssl req -new -key server.key -subj "/CN=$LXC_IP" -out server.csr
-printf 'subjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$LXC_IP" > server.ext
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:%s\n' "$LXC_IP" > server.ext
 openssl x509 -req -in server.csr -CA mcp-private-ca.crt -CAkey mcp-ca.key -CAcreateserial -out server.crt -days 397 -sha256 -extfile server.ext
 openssl x509 -in server.crt -noout -checkip "$LXC_IP"
 openssl verify -CAfile mcp-private-ca.crt server.crt
@@ -63,7 +64,7 @@ Ejemplo de transferencia desde la estación protegida usando una cuenta administ
 ```bash
 ssh "admin@$LXC_IP" 'install -d -m 0700 "$HOME/mcp-upload"'
 scp server.crt server.key mcp-private-ca.crt "admin@$LXC_IP:mcp-upload/"
-ssh "admin@$LXC_IP" 'sudo install -d -o root -g root -m 0700 /root/mcp; sudo install -o root -g root -m 0600 "$HOME/mcp-upload/server.key" /root/mcp/server.key; sudo install -o root -g root -m 0644 "$HOME/mcp-upload/server.crt" /root/mcp/server.crt; sudo install -o root -g root -m 0644 "$HOME/mcp-upload/mcp-private-ca.crt" /root/mcp/mcp-private-ca.crt; rm -rf -- "$HOME/mcp-upload"'
+ssh -t "admin@$LXC_IP" 'sudo install -d -o root -g root -m 0755 /etc/miautrix-itflow-mcp/tls && sudo install -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0600 "$HOME/mcp-upload/server.key" /etc/miautrix-itflow-mcp/tls/server.key && sudo install -o root -g root -m 0644 "$HOME/mcp-upload/server.crt" /etc/miautrix-itflow-mcp/tls/server.crt && sudo install -o root -g root -m 0644 "$HOME/mcp-upload/mcp-private-ca.crt" /etc/miautrix-itflow-mcp/tls/client-ca.pem && rm -rf -- "$HOME/mcp-upload"'
 ```
 
 Ejemplo para revisar un certificado que ya se emitió (reemplace rutas e IP):
@@ -73,15 +74,15 @@ openssl x509 -in server.crt -noout -checkip "$LXC_IP"
 openssl verify -CAfile private-ca.crt server.crt
 ```
 
-Instale dando todos los valores explícitamente. El instalador confirma que la IP pertenece a una interfaz local, el puerto está libre, certificado y CA encajan, y nftables puede cargar su tabla aislada:
+Instale dando todos los valores explícitamente. El instalador confirma que la IP pertenece a una interfaz local, el puerto está libre, certificado y CA encajan, y el servicio aplicará `MCP_ALLOWED_SOURCES`:
 
 ```bash
 LXC_IP='IP_PRIVADA_ASIGNADA'
 ALLOWED_SOURCE_CIDR='CIDR_PRIVADO_APROBADO'
-bash deploy/install.sh --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --mariadb-socket /run/mysqld/mysqld.sock --lan-address "$LXC_IP" --allowed-source "$ALLOWED_SOURCE_CIDR" --tls-cert /root/mcp/server.crt --tls-key /root/mcp/server.key --client-ca /root/mcp/mcp-private-ca.crt
+bash deploy/install.sh --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --itflow-uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld --lan-address "$LXC_IP" --allowed-sources "$ALLOWED_SOURCE_CIDR" --tls-cert /etc/miautrix-itflow-mcp/tls/server.crt --tls-key /etc/miautrix-itflow-mcp/tls/server.key --client-ca /etc/miautrix-itflow-mcp/tls/client-ca.pem
 ```
 
-Use los valores aprobados por el administrador. La regla nftables solo acepta el CIDR indicado al destino elegido y puerto TCP 8765, y descarta otros orígenes hacia ese puerto. Verifique desde un equipo autorizado y desde otro no autorizado. systemd puede rechazar espacios de nombres de montaje en un LXC sin nesting; si ocurre, el instalador se detiene en vez de relajar el aislamiento. El firewall nftables también debe poder cargar su tabla en el LXC; el instalador prueba la regla y se detiene con un mensaje explícito si el unit no puede activarla. El main unit no usa filtrado de IP systemd porque `IPAddressDeny`/`IPAddressAllow` también afectan el tráfico saliente. Si el owner decide añadirlo como endurecimiento adicional, permita explícitamente TCP/UDP 53 a las direcciones de DNS de `/etc/resolv.conf` y TCP al puerto HTTPS de las direcciones obtenidas para `ITFLOW_BASE_URL`; esas IP pueden cambiar. Vuelva a ejecutar `miautrix-itflow-mcp check` y el health check tras cada cambio.
+Use los valores aprobados por el administrador. El propio MCP admite solo las direcciones de `MCP_ALLOWED_SOURCES` y rechaza otros pares antes de autenticar. No se instala firewall ni se cambia ninguna regla; la salida hacia DNS e ITFlow permanece disponible. Verifique desde una estación permitida y otra fuera de la lista. systemd puede rechazar espacios de nombres de montaje en un LXC sin nesting; si ocurre, el instalador se detiene en vez de relajar el aislamiento.
 
 Renueve el certificado servidor antes de su vencimiento. Genere el nuevo certificado con la misma CA privada, SAN IP correcto, valide con `openssl verify`, instálelo con acceso solo de root durante la copia, aplique propietario `miautrix-itflow-mcp` y modo `0600` a la clave del servidor, propietario root y modo `0644` al certificado público, y reinicie el servicio. No reemplace la CA ni su clave privada en una renovación ordinaria. Para cambiar la CA se requiere distribuir confianza nueva a todos los clientes y planificar una rotación coordinada.
 
@@ -113,6 +114,7 @@ Variables de `docs/ARCHITECTURE.md`, sección 7:
 | `MCP_BIND`, `MCP_PORT` | Loopback por defecto, puerto 8765. LAN solo con TLS y parámetros explícitos del instalador. |
 | `MCP_TLS_CERT_FILE`, `MCP_TLS_KEY_FILE` | Certificado servidor y clave privada; ambos o ninguno. La clave solo la puede leer el usuario del servicio. |
 | `MCP_ALLOWED_HOSTS` | Hosts HTTP explícitos cuando aplique; para LAN incluya IP y puerto, sin `*` desnudo. |
+| `MCP_ALLOWED_SOURCES` | Direcciones privadas o CIDR permitidos, separados por coma; obligatorio y explícito para LAN. |
 | `MCP_ALLOWED_ORIGINS` | Orígenes de navegador permitidos; vacío si ningún navegador conecta. |
 
 Instale la API key sin escribirla en el historial del shell ni mostrarla en pantalla:
@@ -122,13 +124,13 @@ sudo install -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0600 /dev/null /et
 sudo bash -c 'read -rsp "API key de ITFlow: " value; printf "\n" >&2; printf "%s\n" "$value" > /etc/miautrix-itflow-mcp/itflow-api-key; unset value; chown miautrix-itflow-mcp:miautrix-itflow-mcp /etc/miautrix-itflow-mcp/itflow-api-key; chmod 0600 /etc/miautrix-itflow-mcp/itflow-api-key'
 ```
 
-Cree una credencial bearer aleatoria para cada agente. El subcomando imprime el token una sola vez; cópielo directamente al gestor seguro del cliente, no al historial ni a un ticket:
+Cree una credencial bearer aleatoria para cada agente. El subcomando imprime el token y su hash una sola vez; cópielos directamente al gestor seguro y a `identities.toml`, sin guardarlos en historial ni tickets:
 
 ```bash
 sudo -u miautrix-itflow-mcp /opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp new-token
 ```
 
-Calcule el hash en la estación segura donde guardó el token, sin incluirlo en argumentos del shell, y anote solo el hash en TOML. Ejemplo completo (reemplace el hash de ejemplo por 64 dígitos hexadecimales reales; nunca reutilice el valor ficticio):
+Copie el SHA-256 que imprime `new-token` en `token_sha256`. Ejemplo completo (reemplace los valores ficticios):
 
 ```toml
 [[identity]]
@@ -147,14 +149,14 @@ client_ids = [0]
 project_ids = [12]
 ```
 
-Guarde el archivo con permisos estrictos:
+No vuelva a calcular el hash: `new-token` ya lo imprime. Guarde el archivo con permisos estrictos:
 
 ```bash
 sudo chown miautrix-itflow-mcp:miautrix-itflow-mcp /etc/miautrix-itflow-mcp/identities.toml
 sudo chmod 0600 /etc/miautrix-itflow-mcp/identities.toml
 ```
 
-El hash es SHA-256 del token completo. Puede calcularse en Python sin poner el token en argumentos ni historial, mediante un prompt oculto:
+`new-token` ya imprime el hash; no se vuelve a calcular.
 
 ```bash
 python3 -c 'import getpass,hashlib; print(hashlib.sha256(getpass.getpass("Token: ").encode()).hexdigest())'
@@ -164,10 +166,10 @@ Revise `MCP_ALLOWED_HOSTS` al configurar LAN; añada el host exacto `LXC_IP:8765
 
 ## Comprobar y arrancar
 
-Después de completar variables, key e identidades, ejecute la comprobación. Esta valida configuración y acceso a ITFlow; no hace escrituras:
+Después de completar variables, key e identidades, ejecute la comprobación. El comando `check` valida solo la configuración; compruebe acceso a ITFlow con la herramienta `itflow_health`:
 
 ```bash
-sudo -u miautrix-itflow-mcp /opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp check
+sudo miautrix-itflow-mcp-check
 sudo systemctl enable --now miautrix-itflow-mcp.service
 sudo systemctl status miautrix-itflow-mcp.service --no-pager
 for i in $(seq 1 30); do curl --fail --silent --max-time 2 http://127.0.0.1:8765/healthz >/dev/null && systemctl is-active --quiet miautrix-itflow-mcp.service && break; sleep 1; done
@@ -185,7 +187,7 @@ sleep 3
 sudo systemctl is-active --quiet miautrix-itflow-mcp.service && curl --cacert /etc/miautrix-itflow-mcp/client-ca.pem --fail "https://$LXC_IP:8765/healthz"
 ```
 
-Desde un cliente autorizado, use `curl --cacert private-ca.crt "https://$LXC_IP:8765/healthz"`. No debe haber listener en `0.0.0.0` ni `::`. Si nftables no puede instalarse en el LXC no privilegiado, la instalación LAN se detiene; use el túnel SSH. No quite el filtro ni exponga el servicio sin una ACL aprobada.
+Desde un cliente autorizado, use `curl --cacert private-ca.crt "https://$LXC_IP:8765/healthz"`. No debe haber listener en `0.0.0.0` ni `::`. Un LXC no privilegiado puede no permitir namespaces de montaje; la instalación se detiene si no verifica aislamiento. No quite el filtro ni exponga el servicio sin una ACL aprobada.
 
 ## Acceso remoto desde Claude Code, Codex y SSH
 
@@ -196,14 +198,14 @@ Instale el certificado público de CA privada como raíz de confianza del sistem
 ```powershell
 $env:LXC_IP = Read-Host 'IP privada aprobada del LXC'
 $env:NODE_EXTRA_CA_CERTS = 'C:\certs\mcp-private-ca.crt'
-curl.exe --cacert C:\certs\mcp-private-ca.crt "https://$env:LXC_IP:8765/healthz"
+curl.exe --cacert C:\certs\mcp-private-ca.crt "https://${env:LXC_IP}:8765/healthz"
 ```
 
 Importe solo el certificado público de la CA en el almacén Trusted Root del usuario Windows actual y verifique el servidor antes de abrir cualquiera de los dos clientes:
 
 ```powershell
 certutil.exe -user -addstore Root C:\certs\mcp-private-ca.crt
-curl.exe --cacert C:\certs\mcp-private-ca.crt "https://$env:LXC_IP:8765/healthz"
+curl.exe --cacert C:\certs\mcp-private-ca.crt "https://${env:LXC_IP}:8765/healthz"
 ```
 
 Pida el token sin mostrarlo y manténgalo solo en el entorno de ese proceso PowerShell. Inicie ambos clientes desde esta misma ventana; no ponga el token en argumentos ni en un archivo de configuración:
@@ -237,7 +239,7 @@ url = "https://<LXC-IP>:8765/mcp"
 bearer_token_env_var = "MCP_TOKEN"
 ```
 
-Ejecute `codex mcp list` y `codex` desde la misma sesión PowerShell. Codex usa el almacén de certificados de Windows; Claude Code recibe la CA PEM mediante `NODE_EXTRA_CA_CERTS`. Ambos requieren conectividad desde esa máquina. En una sesión posterior, vuelva a pedir el token de forma oculta y abra el cliente desde esa sesión. Al terminar, ejecute `Remove-Item Env:MCP_TOKEN` y `Remove-Item Env:NODE_EXTRA_CA_CERTS`. Consulte la [documentación de Claude Code MCP](https://code.claude.com/docs/en/mcp), la [configuración de red y CA de Claude Code](https://code.claude.com/docs/en/network-config#custom-ca-certificates) y la [documentación de configuración MCP de Codex](https://developers.openai.com/codex/mcp) para los campos vigentes. Nunca desactive la validación TLS.
+Ejecute `codex mcp list` y `codex` desde la misma sesión PowerShell. Claude Code documenta `NODE_EXTRA_CA_CERTS`; el cliente de Codex acepta CA adicional mediante `CODEX_CA_CERTIFICATE`, aunque su comportamiento con el certificado en el almacén de Windows queda **por comprobar** en la versión instalada. Para ambos, use el PEM entregado por el administrador y nunca desactive la validación TLS. En una sesión posterior, vuelva a pedir el token de forma oculta y abra el cliente desde esa sesión. Al terminar, ejecute `Remove-Item Env:MCP_TOKEN`, `Remove-Item Env:NODE_EXTRA_CA_CERTS` y `Remove-Item Env:CODEX_CA_CERTIFICATE`. Consulte la [documentación de Claude Code MCP](https://code.claude.com/docs/en/mcp), la [configuración de red y CA de Claude Code](https://code.claude.com/docs/en/network-config#custom-ca-certificates) y la [documentación de configuración MCP de Codex](https://developers.openai.com/codex/mcp) para los campos vigentes.
 
 ### SSH tunnel como alternativa
 
@@ -291,7 +293,7 @@ Para habilitar escrituras únicamente en el proyecto piloto, cambie a `MCP_READ_
 
 La key actual de ITFlow caduca al empezar el **2026-12-31** y deja de funcionar desde el inicio de ese día. Cree y pruebe una key de reemplazo en ITFlow antes de esa fecha. Ingrésela con el procedimiento oculto de arriba, ejecute `check`, reinicie y compruebe `itflow_health`; luego revoque la anterior en ITFlow.
 
-Para rotar un token, genere uno nuevo, calcule su hash, actualice la identidad correspondiente y distribuya el token nuevo por gestor seguro. Ejecute `check`, reinicie y confirme lectura/escritura permitida según rol. Revoque/bloquee el token anterior del cliente; elimine el token anterior de los gestores donde se almacenó.
+Para rotar un token, genere uno nuevo y copie el hash que imprime, actualice la identidad correspondiente y distribuya el token nuevo por gestor seguro. Ejecute `check`, reinicie y confirme lectura/escritura permitida según rol. Revoque/bloquee el token anterior del cliente; elimine el token anterior de los gestores donde se almacenó.
 
 ## Backup y restauración
 
@@ -327,7 +329,7 @@ Contenido del cron:
 15 2 * * * root /usr/local/sbin/backup-miautrix-itflow-mcp-state
 ```
 
-Copie el archivo cifrado a almacenamiento fuera del LXC. Pruebe integridad:
+Copie el archivo SQLite a almacenamiento protegido fuera del LXC. Este comando no cifra el archivo; aplique el cifrado del almacenamiento según el procedimiento del owner. Pruebe integridad:
 
 ```bash
 sudo install -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0600 /var/backups/miautrix-itflow-mcp/state-AAAA-MM-DD.sqlite3 /var/lib/miautrix-itflow-mcp/backups/check.sqlite3
