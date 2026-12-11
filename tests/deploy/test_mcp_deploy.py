@@ -17,6 +17,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
 from deploy.mcp_deploy import (  # noqa: E402
     Action,
@@ -33,8 +34,6 @@ from deploy.mcp_deploy import (  # noqa: E402
     _unfinished_rollback,
     _upgrade_actions,
 )
-
-from miautrix_itflow_mcp.__main__ import _parser as _application_parser  # noqa: E402
 
 
 class FakeSystem(System):
@@ -146,6 +145,18 @@ def _bundle(root: Path) -> Path:
         hashes.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
     (bundle / "SHA256SUMS").write_text("\n".join(hashes) + "\n", encoding="utf-8")
     return bundle
+
+
+def _application_parser() -> argparse.ArgumentParser:
+    source = (ROOT / "src/miautrix_itflow_mcp/__main__.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    parser_function = next(
+        node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_parser"
+    )
+    extracted = ast.Module(body=[parser_function], type_ignores=[])
+    namespace: dict[str, object] = {"argparse": argparse}
+    exec(compile(extracted, "src/miautrix_itflow_mcp/__main__.py", "exec"), namespace)  # noqa: S102 -- execute only the parser function extracted from local source
+    return namespace["_parser"]()  # type: ignore[operator, no-any-return]
 
 
 def _tree(root: Path) -> dict[str, tuple[str, int, bytes | str | None]]:

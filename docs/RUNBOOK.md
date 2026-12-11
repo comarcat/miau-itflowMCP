@@ -374,7 +374,14 @@ sudo python3 -I /ruta/release/deploy/mcp_deploy.py --dry-run rollback
 sudo python3 -I /ruta/release/deploy/mcp_deploy.py rollback
 ```
 
-Si `PRAGMA user_version` avanzó, el rollback copia primero la DB actual, comprueba integridad, y restaura el backup coincidente con la release previa. Las operaciones de auditoría agregadas desde ese backup no estarán en la base restaurada; conserve la copia previa para conciliación.
+Si `PRAGMA user_version` avanzó, el primer intento avisa que se restaurará el backup coincidente, tras guardar una copia de la DB actual. Revise la consecuencia y repita explícitamente con `--yes`:
+
+```bash
+sudo python3 -I /ruta/release/deploy/mcp_deploy.py --dry-run rollback --yes
+sudo python3 -I /ruta/release/deploy/mcp_deploy.py rollback --yes
+```
+
+Las operaciones de auditoría agregadas desde ese backup no estarán en la base restaurada; la protección contra duplicados también olvidará sus claves. Conserve la copia previa para conciliación.
 
 ## Operación con estado `unknown`
 
