@@ -233,20 +233,22 @@ def test_health_probe_deadline_is_ten_seconds() -> None:
 
 @pytest.mark.anyio
 async def test_health_expiry_marks_unfinished_probes_not_checked(monkeypatch) -> None:
-    monkeypatch.setattr(health_module, "_HEALTH_PROBE_TIMEOUT_SECONDS", 0.05)
+    # The margins are wide on purpose: a loaded machine can overshoot a sleep by tens of
+    # milliseconds, and this test is about which probes finish, not about how fast they do.
+    monkeypatch.setattr(health_module, "_HEALTH_PROBE_TIMEOUT_SECONDS", 0.6)
 
     class DelayedApi(_Api):
         async def read(self, endpoint: ReadEndpoint, params=None):
             self.calls.append((endpoint, dict(params or {})))
             await asyncio.sleep(
-                0.04
+                0.05
                 if endpoint
                 in {
                     ReadEndpoint.CLIENTS,
                     ReadEndpoint.PROJECTS,
                     ReadEndpoint.TICKETS,
                 }
-                else 0.2
+                else 3.0
             )
             return []
 
@@ -257,7 +259,7 @@ async def test_health_expiry_marks_unfinished_probes_not_checked(monkeypatch) ->
     elapsed = time.perf_counter() - started
     data = result.structured_content["data"]
 
-    assert elapsed < 0.15, f"probe deadline took {elapsed:.3f}s"
+    assert elapsed < 2.0, f"probe deadline took {elapsed:.3f}s"
     assert data["probe_timed_out"] is True
     statuses = data["read_endpoints"]
     assert sum(value == "available" for value in statuses.values()) == 3

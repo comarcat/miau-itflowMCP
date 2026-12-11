@@ -42,7 +42,7 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-028 | 2026-12-11 | 3.1b | Media | Un fallo de la base de datos antes de anotar el intento se informaba como «no sé si se escribió», cuando no se había enviado nada | Resuelto (`ff6914e`) |
 | ERR-029 | 2026-12-11 | 3.1b | Media | Con la lista de avisos llena, el aviso de «no se pudo auditar» desaparecía de la respuesta | Resuelto (`ff6914e`) |
 | ERR-030 | 2026-12-11 | 3.1b | Baja | Una auditoría pendiente de confirmar se describía como auditoría fallida | Resuelto (`ff6914e`) |
-| ERR-031 | 2026-12-11 | 3.1b | Baja | Una prueba falló una sola vez al mezclar 3.1b en `main` y no se ha podido reproducir en nueve ejecuciones; no se sabe cuál | Abierto, en investigación |
+| ERR-031 | 2026-12-11 | 1.3 | Baja | `test_health_expiry_marks_unfinished_probes_not_checked` fallaba una de cada tres veces con la máquina cargada: medía 0,04 s contra un plazo de 0,05 s. Defecto de la prueba, no del producto | Resuelto (márgenes ampliados; 8 ejecuciones seguidas en verde) |
 
 Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 
