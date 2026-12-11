@@ -22,7 +22,7 @@ from miautrix_itflow_mcp.ports import (
     VerifiedEntity,
     WriteResult,
 )
-from miautrix_itflow_mcp.runner import OperationRunner
+from miautrix_itflow_mcp.runner import WARNING_EXPIRED, OperationRunner, _payload_hash
 from miautrix_itflow_mcp.storage import Database
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -216,10 +216,13 @@ async def test_A10_A17_many_concurrent_same_operation_posts_once_and_mismatch_re
     )
     assert api.posts == 1
     assert all(
-        result.ok or result.error.code is ErrorCode.OPERATION_IN_PROGRESS for result in results
+        result.ok or result.error.code in {ErrorCode.OPERATION_IN_PROGRESS, ErrorCode.RATE_LIMITED}
+        for result in results
     )
     assert all(
-        result.error.code is ErrorCode.OPERATION_IN_PROGRESS for result in results if not result.ok
+        result.error.code in {ErrorCode.OPERATION_IN_PROGRESS, ErrorCode.RATE_LIMITED}
+        for result in results
+        if not result.ok
     )
     audit_count = await asyncio.to_thread(
         lambda: db._connection.execute(
@@ -1260,6 +1263,199 @@ async def test_A12_read_single_scope_and_listing_filter_are_runner_enforced(tmp_
         lambda identity: _outcome(ReadOutcome.unscoped("health", {"alive": True})),
     )
     assert invalid_health.error.code is ErrorCode.INTERNAL
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_per_identity_call_limit_refuses_ninth_concurrent_call(tmp_path):
+    runner, db = await make_runner(tmp_path, API())
+    entered = 0
+    all_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def call(_identity):
+        nonlocal entered
+        entered += 1
+        if entered == 8:
+            all_entered.set()
+        await release.wait()
+        return ReadOutcome.single("ticket", 1, {"ticket_id": 1}, Scope(0))
+
+    tasks = [asyncio.create_task(runner.read(ToolName.GET_TICKET, call)) for _ in range(8)]
+    await asyncio.wait_for(all_entered.wait(), timeout=2)
+    refused = await runner.read(ToolName.GET_TICKET, call)
+    assert refused.error is not None and refused.error.code is ErrorCode.RATE_LIMITED
+    assert entered == 8
+    release.set()
+    results = await asyncio.gather(*tasks)
+    assert all(result.ok for result in results)
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_per_identity_minute_limit_refuses_the_121st_call(tmp_path):
+    runner, db = await make_runner(tmp_path, API())
+    calls = 0
+
+    async def call(_identity):
+        nonlocal calls
+        calls += 1
+        return ReadOutcome.single("ticket", 1, {"ticket_id": 1}, Scope(0))
+
+    for _ in range(120):
+        assert (await runner.read(ToolName.GET_TICKET, call)).ok
+    refused = await runner.read(ToolName.GET_TICKET, call)
+    assert refused.error is not None and refused.error.code is ErrorCode.RATE_LIMITED
+    assert calls == 120
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_expired_success_replays_id_and_warning_without_prepare_or_post(tmp_path):
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    payload = {"project_name": "x"}
+    payload_hash = _payload_hash(ToolName.CREATE_PROJECT, payload)
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    audit = {
+        "identity": "fake-orchestrator",
+        "tool": ToolName.CREATE_PROJECT.value,
+        "operation_id": "expired-replay-001",
+        "payload_hash": payload_hash,
+        "outcome": "pending",
+        "duration_ms": 0,
+    }
+    await db.reserve(
+        "fake-orchestrator",
+        "expired-replay-001",
+        ToolName.CREATE_PROJECT.value,
+        payload_hash,
+        scope,
+        audit,
+    )
+    await db.set_status(
+        "fake-orchestrator",
+        "expired-replay-001",
+        "succeeded",
+        entity_type="project",
+        entity_id=456,
+        result_json=None,
+        verification="verified",
+    )
+
+    async def impossible_prepare(_identity, _ref):
+        raise AssertionError("replay must not prepare again")
+
+    replay = await runner.mutate(
+        ToolName.CREATE_PROJECT, "expired-replay-001", payload, impossible_prepare
+    )
+    assert replay.ok and replay.entity_id == 456
+    assert WARNING_EXPIRED in replay.warnings
+    assert api.posts == 0
+    await runner.shutdown()
+    await db.close()
+
+
+async def _unknown_operation(tmp_path, operation_id):
+    api = API(fail_write=UpstreamUncertain())
+    runner, db = await make_runner(tmp_path, api)
+    payload = {"name": "x"}
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT,
+        operation_id,
+        payload,
+        lambda _identity, _ref: asyncio.sleep(0, result=build_plan(api)),
+    )
+    assert not result.ok and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    return runner, db, api, payload
+
+
+@pytest.mark.anyio
+async def test_attempted_replay_read_timeout_is_nonretryable_unknown(tmp_path, monkeypatch):
+    import miautrix_itflow_mcp.runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_ATTEMPTED_REPLAY_TIMEOUT_SECONDS", 0.05)
+    runner, db, api, payload = await _unknown_operation(tmp_path, "replay-read-timeout-001")
+    posts_before = api.posts
+
+    async def hanging_read(_endpoint, _params=None):
+        await asyncio.Event().wait()
+
+    api.read = hanging_read
+
+    async def prepare(_identity, _ref):
+        await api.read(None)
+        return build_plan(api)
+
+    started = time.monotonic()
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "replay-read-timeout-001", payload, prepare
+    )
+    elapsed = time.monotonic() - started
+    assert not result.ok and result.error is not None
+    assert result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert result.error.retryable is False
+    assert "Do not retry with a new operation ID" in result.error.message
+    assert elapsed < 0.5
+    assert api.posts == posts_before
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_attempted_replay_prepare_invalid_input_becomes_unknown(tmp_path):
+    runner, db, api, payload = await _unknown_operation(tmp_path, "replay-invalid-001")
+
+    async def prepare(_identity, _ref):
+        raise AppError(ErrorCode.INVALID_INPUT, "The current state differs.")
+
+    posts_before = api.posts
+    result = await runner.mutate(ToolName.CREATE_PROJECT, "replay-invalid-001", payload, prepare)
+    assert result.error is not None and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert result.error.retryable is False
+    assert api.posts == posts_before
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_attempted_replay_probe_timeout_becomes_unknown(tmp_path, monkeypatch):
+    import miautrix_itflow_mcp.runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_ATTEMPTED_REPLAY_TIMEOUT_SECONDS", 0.05)
+    runner, db, api, payload = await _unknown_operation(tmp_path, "replay-probe-timeout-001")
+
+    async def probe(_identity, _ref):
+        await asyncio.sleep(10)
+        return build_plan(api)
+
+    posts_before = api.posts
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "replay-probe-timeout-001", payload, probe
+    )
+    assert result.error is not None and result.error.code is ErrorCode.OUTCOME_UNKNOWN
+    assert result.error.retryable is False
+    assert api.posts == posts_before
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_first_call_prepare_timeout_keeps_its_retryable_error(tmp_path):
+    runner, db = await make_runner(tmp_path, API())
+
+    async def prepare(_identity, _ref):
+        raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is unavailable.", True)
+
+    result = await runner.mutate(
+        ToolName.CREATE_PROJECT, "first-read-timeout-001", {"name": "x"}, prepare
+    )
+    assert result.error is not None
+    assert result.error.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert result.error.retryable is True
     await runner.shutdown()
     await db.close()
 

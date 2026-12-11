@@ -8,6 +8,7 @@ import logging
 import math
 import random
 import ssl
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -19,6 +20,7 @@ from .errors import AppError, ErrorCode, UpstreamRejected, UpstreamUncertain
 from .ports import WriteResult
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_DOCUMENT_LIST_BYTES = 8 * 1024 * 1024
 _MAX_RETRIES = 3
 _MAX_RETRY_AFTER = 10.0
 # One attempt is bounded to four times the configured per-phase timeout. This
@@ -26,6 +28,9 @@ _MAX_RETRY_AFTER = 10.0
 _TOTAL_TIMEOUT_FACTOR = 4.0
 _READ_ALL_TIMEOUT_FACTOR = 12.0
 _MAX_INTEGER = 2**63 - 1
+_REQUEST_SLOTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
 _LOG = logging.getLogger("httpx")
 _LOG.setLevel(logging.WARNING)
 _CREATIONS = frozenset(
@@ -39,6 +44,16 @@ _CREATIONS = frozenset(
     }
 )
 _DEFINITIVE_STATUS = {400, 401, 403, 404, 405}
+
+
+def _request_slots() -> asyncio.Semaphore:
+    """Share the four-request cap across client instances on the current event loop."""
+    loop = asyncio.get_running_loop()
+    slots = _REQUEST_SLOTS_BY_LOOP.get(loop)
+    if slots is None:
+        slots = asyncio.Semaphore(4)
+        _REQUEST_SLOTS_BY_LOOP[loop] = slots
+    return slots
 
 
 class HttpxITFlowApi:
@@ -133,10 +148,14 @@ class HttpxITFlowApi:
                 result: list[dict[str, Any]] = []
                 seen_ids: set[int] = set()
                 seen_pages: set[tuple[str, ...]] = set()
+                document_bytes = [0] if endpoint is ReadEndpoint.DOCUMENTS else None
                 id_field = _PRIMARY_KEYS[endpoint]
                 while True:
                     page = await self._read_page(
-                        endpoint, {**base, "limit": 100, "offset": offset}, deadline
+                        endpoint,
+                        {**base, "limit": 100, "offset": offset},
+                        deadline,
+                        document_bytes,
                     )
                     if len(result) + len(page) > max_items:
                         raise AppError(
@@ -190,14 +209,28 @@ class HttpxITFlowApi:
         if invalid:
             raise AppError(ErrorCode.INTERNAL, "The write request is invalid.")
         failure: str | None = None
+        deadline = asyncio.get_running_loop().time() + self._total_timeout
+        acquired = False
         try:
-            response = await self._send_bounded(request)
+            async with asyncio.timeout_at(deadline):
+                await _request_slots().acquire()
+            acquired = True
+        except TimeoutError:
+            # No slot means no request was sent, so this is a definitive rejection.
+            raise UpstreamRejected(
+                ErrorCode.UPSTREAM_UNAVAILABLE, "ITFlow is busy.", True
+            ) from None
+        try:
+            response = await self._send_bounded(request, deadline)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             failure = "connect"
         except AppError:
             failure = "uncertain"
         except Exception:
             failure = "uncertain"
+        finally:
+            if acquired:
+                _request_slots().release()
         if failure == "connect":
             raise UpstreamRejected(retryable=True)
         if failure is not None:
@@ -256,7 +289,12 @@ class HttpxITFlowApi:
                     key: value for key, value in params.items() if key.lower() != "api_key"
                 }
                 request = self._client.build_request("GET", endpoint.value, params=safe_params)
-                response = await self._send_bounded(request)
+                async with asyncio.timeout_at(deadline):
+                    await _request_slots().acquire()
+                try:
+                    response = await self._send_bounded(request, deadline)
+                finally:
+                    _request_slots().release()
             except AppError:
                 raise
             except Exception as exc:
@@ -293,8 +331,17 @@ class HttpxITFlowApi:
         endpoint: ReadEndpoint,
         params: Mapping[str, int | str],
         deadline: float,
+        byte_counter: list[int] | None = None,
     ) -> list[dict[str, Any]]:
         response = await self._get_until(endpoint, params, deadline)
+        if byte_counter is not None:
+            byte_counter[0] += len(response.content)
+            if byte_counter[0] > _MAX_DOCUMENT_LIST_BYTES:
+                raise AppError(
+                    ErrorCode.PRECONDITION_FAILED,
+                    "The document listing reached its response-size limit; narrow the search or "
+                    "read one document.",
+                )
         payload = self._decode(response)
         success = payload.get("success")
         if self._is_false(success):
@@ -357,8 +404,15 @@ class HttpxITFlowApi:
             else None
         )
 
-    async def _send_bounded(self, request: httpx.Request) -> httpx.Response:
-        async with asyncio.timeout(self._total_timeout):
+    async def _send_bounded(
+        self, request: httpx.Request, deadline: float | None = None
+    ) -> httpx.Response:
+        end = (
+            deadline
+            if deadline is not None
+            else asyncio.get_running_loop().time() + self._total_timeout
+        )
+        async with asyncio.timeout_at(end):
             response = await self._client.send(request, stream=True)
             return await self._read_bounded_response(response)
 

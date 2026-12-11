@@ -10,6 +10,7 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -43,6 +44,8 @@ WARNING_UNREAD = "The write was accepted but could not be re-read; check it in I
 WARNING_UNRECORDED = (
     "The write was accepted but its outcome could not be fully recorded; check it in ITFlow."
 )
+WARNING_EXPIRED = "Stored result details have expired; entity data is no longer stored."
+_ATTEMPTED_REPLAY_TIMEOUT_SECONDS = 20.0
 """Fixed warning when the runner could not store the result of a confirmed write."""
 
 
@@ -72,6 +75,8 @@ class OperationRunner:
         self._audits: set[asyncio.Task[None]] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._closing = False
+        self._identity_calls: dict[str, int] = {}
+        self._identity_starts: dict[str, deque[float]] = {}
 
     async def read(
         self, tool: ToolName, call: Callable[[Identity], Awaitable[ReadOutcome]]
@@ -81,9 +86,12 @@ class OperationRunner:
         error: AppError | None = None
         scope: Scope | None = None
         entity_id: int | None = None
+        admitted = False
         try:
             identity = self.identities.current()
             self.policy.authorize_tool(identity, tool)
+            self._admit_identity(identity)
+            admitted = True
             outcome = await call(identity)
             if outcome.kind is ReadKind.SINGLE:
                 if outcome.scope is None or outcome.entity_id is None:
@@ -134,6 +142,8 @@ class OperationRunner:
             error = AppError(ErrorCode.INTERNAL, "The operation could not be completed.")
             raise
         finally:
+            if identity is not None and admitted:
+                self._release_identity(identity)
             await self._audit_owned(
                 identity,
                 tool,
@@ -159,9 +169,12 @@ class OperationRunner:
         scope: Scope | None = None
         owned_task: asyncio.Task[ToolResult] | None = None
         stored_warnings: tuple[str, ...] = ()
+        admitted = False
         try:
             identity = self.identities.current()
             self.policy.authorize_tool(identity, tool)
+            self._admit_identity(identity)
+            admitted = True
             payload_hash = _payload_hash(tool, payload)
             if self._closing:
                 raise AppError(
@@ -202,22 +215,61 @@ class OperationRunner:
                     stored_warnings = load_warnings(prior.get("warnings_json"))
                     raise _stored_error(prior)
 
+            attempted_before_prepare = prior is not None and (
+                prior["status"] == "unknown"
+                or await self.database.has_attempted_step(identity.name, operation_id)
+            )
             ref = operation_ref(identity, operation_id, await self.database.reference_secret())
-            plan = await prepare(identity, ref)
-            scope = plan.scope
-            self.policy.authorize_scope(identity, tool, plan.scope)
-            step_attempted = False
-            if prior is not None:
-                for step in plan.steps:
-                    step_attempted = step_attempted or (
-                        await self.database.step_status(identity.name, operation_id, step.name)
-                        in {"attempting", "written", "unknown", "succeeded"}
+            if attempted_before_prepare:
+                plan: Plan | None = None
+                deadline = asyncio.get_running_loop().time() + _ATTEMPTED_REPLAY_TIMEOUT_SECONDS
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        plan = await prepare(identity, ref)
+                        scope = plan.scope
+                        self.policy.authorize_scope(identity, tool, plan.scope)
+                        step_attempted = False
+                        for step in plan.steps:
+                            step_attempted = step_attempted or (
+                                await self.database.step_status(
+                                    identity.name, operation_id, step.name
+                                )
+                                in {"attempting", "written", "unknown", "succeeded"}
+                            )
+                        if (
+                            not step_attempted
+                            and plan.already_satisfied is None
+                            and plan.precheck is not None
+                        ):
+                            await plan.precheck()
+                except Exception:
+                    unknown = _unknown_error()
+                    if plan is not None:
+                        with contextlib.suppress(Exception):
+                            async with asyncio.timeout_at(deadline):
+                                unknown = await _unknown_for_last_step(
+                                    self.database, identity.name, operation_id, plan
+                                )
+                    await self._audit_before_deadline(
+                        deadline,
+                        identity,
+                        tool,
+                        operation_id,
+                        payload_hash,
+                        "unknown",
+                        unknown,
+                        started,
+                        scope,
                     )
-            if step_attempted or plan.already_satisfied is not None:
-                # A previous write was attempted; do not rerun self-invalidating checks.
-                pass
-            elif plan.precheck is not None:
-                await plan.precheck()
+                    return ToolResult.failure(unknown, operation_id, stored_warnings)
+            else:
+                plan = await prepare(identity, ref)
+                scope = plan.scope
+                self.policy.authorize_scope(identity, tool, plan.scope)
+                if plan.already_satisfied is None and plan.precheck is not None:
+                    await plan.precheck()
+            if plan is None:
+                raise AppError(ErrorCode.INTERNAL, "The operation plan is unavailable.")
 
             task = asyncio.create_task(
                 self._reserve_and_complete(
@@ -228,6 +280,8 @@ class OperationRunner:
             owned_task = task
             self._owned.add(task)
             task.add_done_callback(self._observe_owned)
+            task.add_done_callback(lambda _task: self._release_identity(identity))
+            admitted = False
             return await asyncio.shield(task)
         except AppError as exc:
             if identity is None or payload_hash is None:
@@ -283,6 +337,43 @@ class OperationRunner:
                 self._audits.add(audit_task)
                 audit_task.add_done_callback(self._audits.discard)
             raise
+        finally:
+            if admitted and identity is not None:
+                self._release_identity(identity)
+
+    def _admit_identity(self, identity: Identity) -> None:
+        now = time.monotonic()
+        starts = self._identity_starts.setdefault(identity.name, deque())
+        while starts and starts[0] <= now - 60:
+            starts.popleft()
+        active = self._identity_calls.get(identity.name, 0)
+        if active >= 8 or len(starts) >= 120:
+            raise AppError(ErrorCode.RATE_LIMITED, "Too many requests; retry later.", True)
+        starts.append(now)
+        self._identity_calls[identity.name] = active + 1
+
+    def _release_identity(self, identity: Identity) -> None:
+        active = self._identity_calls.get(identity.name, 0)
+        if active <= 1:
+            self._identity_calls.pop(identity.name, None)
+        else:
+            self._identity_calls[identity.name] = active - 1
+
+    async def audit_refusal(
+        self, identity: Identity | None, tool: ToolName, error: AppError, started: float
+    ) -> None:
+        await self._audit_later(identity, tool, None, None, _audit_outcome(error), error, started)
+
+    async def _audit_before_deadline(self, deadline: float, *args: Any) -> None:
+        task = asyncio.create_task(self._audit_later(*args), context=contextvars.Context())
+        self._audits.add(task)
+        task.add_done_callback(self._audits.discard)
+        try:
+            async with asyncio.timeout_at(deadline):
+                await asyncio.shield(task)
+        except TimeoutError:
+            # The audit remains tracked; the caller still gets the bounded safe result.
+            return
 
     async def _reserve_and_complete(
         self,
@@ -648,6 +739,9 @@ class OperationRunner:
             )
 
     def _replay(self, row: dict[str, Any], operation_id: str) -> ToolResult:
+        warnings = load_warnings(row.get("warnings_json"))
+        if row.get("result_json") is None:
+            warnings = _clean((*warnings, WARNING_EXPIRED))
         return ToolResult(
             ok=True,
             operation_id=operation_id,
@@ -655,7 +749,7 @@ class OperationRunner:
             entity_id=row["entity_id"],
             data=json.loads(row["result_json"] or "{}"),
             verification=Verification(row["verification"] or "pending"),
-            warnings=load_warnings(row.get("warnings_json")),
+            warnings=warnings,
         )
 
     async def _audit_later(
@@ -907,6 +1001,18 @@ async def _unknown_after(database: Database, identity: str, op_id: str) -> AppEr
     if row is None or not row["entity_id"]:
         return _unknown_error()
     return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), row["step_name"])
+
+
+async def _unknown_for_last_step(
+    database: Database, identity: str, op_id: str, plan: Plan
+) -> AppError:
+    """Expose a known ID during failed replay preparation only for the plan's final step."""
+    if not plan.steps:
+        return _unknown_error()
+    row = await database.last_step_result(identity, op_id)
+    if row is None or row["step_name"] != plan.steps[-1].name or not row["entity_id"]:
+        return _unknown_error()
+    return _unknown_error(VerifiedEntity(int(row["entity_id"]), {}), str(row["step_name"]))
 
 
 def _unknown_error(entity: VerifiedEntity | None = None, step_name: str | None = None) -> AppError:

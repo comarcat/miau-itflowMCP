@@ -9,17 +9,16 @@ import os
 import sqlite3
 import sys
 import threading
-from collections.abc import Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
-
-
-MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 
 def load_warnings(raw: str | None) -> tuple[str, ...]:
@@ -38,16 +37,20 @@ def load_warnings(raw: str | None) -> tuple[str, ...]:
 class Database:
     """Thread-serialized SQLite store; all blocking calls run via ``to_thread``."""
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, clock: Callable[[], datetime] | None = None) -> None:
         self.path = Path(path)
         self._connection: sqlite3.Connection | None = None
         self._guard = threading.RLock()
         self._lock_handle: Any = None
         self._projects: set[int] = set()
         self._reference_secret: bytes | None = None
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._retention_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         await asyncio.to_thread(self._start)
+        await asyncio.to_thread(self._retention_pass)
+        self._retention_task = asyncio.create_task(self._retention_loop())
 
     def _start(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +91,7 @@ class Database:
             with self._guard:
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.execute("PRAGMA foreign_keys=ON")
+                connection.execute("PRAGMA secure_delete=ON")
                 connection.execute("PRAGMA busy_timeout=5000")
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 migration_files = sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql"))
@@ -189,7 +193,69 @@ class Database:
         self._lock_handle = None
 
     async def close(self) -> None:
+        if self._retention_task is not None:
+            self._retention_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._retention_task
+            self._retention_task = None
         await asyncio.to_thread(self._close)
+
+    async def _retention_loop(self) -> None:
+        while True:
+            await asyncio.sleep(24 * 60 * 60)
+            await asyncio.to_thread(self._retention_pass)
+
+    async def run_retention_once(self) -> None:
+        """Run one bounded retention batch; exposed for deterministic maintenance tests."""
+        await asyncio.to_thread(self._retention_pass)
+
+    def _timestamp(self) -> str:
+        now = self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        return now.astimezone(UTC).isoformat()
+
+    def _retention_pass(self) -> None:
+        with self._guard:
+            db = self._db()
+            now = self._clock()
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=UTC)
+            completed_before = (now.astimezone(UTC) - timedelta(days=30)).isoformat()
+            audit_before = (now.astimezone(UTC) - timedelta(days=400)).isoformat()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                expired = db.execute(
+                    "SELECT identity,operation_id FROM operations "
+                    "WHERE status IN ('succeeded','failed') AND updated_at<=? "
+                    "AND (result_json IS NOT NULL OR EXISTS (SELECT 1 FROM operation_steps "
+                    "WHERE operation_steps.identity=operations.identity "
+                    "AND operation_steps.operation_id=operations.operation_id "
+                    "AND operation_steps.result_json IS NOT NULL)) LIMIT 100",
+                    (completed_before,),
+                ).fetchall()
+                for row in expired:
+                    db.execute(
+                        "UPDATE operations SET result_json=NULL "
+                        "WHERE identity=? AND operation_id=?",
+                        (row[0], row[1]),
+                    )
+                    db.execute(
+                        "UPDATE operation_steps SET result_json=NULL "
+                        "WHERE identity=? AND operation_id=?",
+                        (row[0], row[1]),
+                    )
+                db.execute(
+                    "DELETE FROM audit WHERE id IN (SELECT id FROM audit "
+                    "WHERE timestamp<=? ORDER BY id LIMIT 100)",
+                    (audit_before,),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def _close(self) -> None:
         with self._guard:
@@ -203,6 +269,9 @@ class Database:
             raise RuntimeError("Database is not started.")
         return self._connection
 
+    async def lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._lookup, identity, op_id)
+
     async def reference_secret(self) -> bytes:
         return await asyncio.to_thread(self._get_reference_secret)
 
@@ -211,9 +280,6 @@ class Database:
             if self._reference_secret is None:
                 raise RuntimeError("Database reference secret is unavailable.")
             return self._reference_secret
-
-    async def lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
-        return await asyncio.to_thread(self._lookup, identity, op_id)
 
     def _lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
         with self._guard:
@@ -414,6 +480,22 @@ class Database:
 
     async def step_status(self, identity: str, op_id: str, name: str) -> str | None:
         return await asyncio.to_thread(self._step_status, identity, op_id, name)
+
+    async def has_attempted_step(self, identity: str, op_id: str) -> bool:
+        return await asyncio.to_thread(self._has_attempted_step, identity, op_id)
+
+    def _has_attempted_step(self, identity: str, op_id: str) -> bool:
+        with self._guard:
+            row = (
+                self._db()
+                .execute(
+                    "SELECT 1 FROM operation_steps WHERE identity=? AND operation_id=? "
+                    "AND status IN ('attempting','written','unknown','succeeded') LIMIT 1",
+                    (identity, op_id),
+                )
+                .fetchone()
+            )
+            return row is not None
 
     def _step_status(self, identity: str, op_id: str, name: str) -> str | None:
         with self._guard:

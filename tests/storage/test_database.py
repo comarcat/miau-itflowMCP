@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -110,7 +111,9 @@ async def test_synthetic_second_migration_is_atomic_and_retryable(tmp_path, monk
     (migration_dir / "001_initial.sql").write_text(
         source.read_text(encoding="utf-8"), encoding="utf-8"
     )
-    second = migration_dir / "002_synthetic.sql"
+    meta = Path(database_module.__file__).parent / "migrations" / "002_meta.sql"
+    (migration_dir / "002_meta.sql").write_text(meta.read_text(encoding="utf-8"), encoding="utf-8")
+    second = migration_dir / "003_synthetic.sql"
     second.write_text(
         "CREATE TABLE synthetic_migration (value INTEGER NOT NULL);"
         "INSERT INTO table_that_does_not_exist VALUES (1);",
@@ -147,7 +150,7 @@ async def test_synthetic_second_migration_is_atomic_and_retryable(tmp_path, monk
     assert rollbacks == 1
     monkeypatch.setattr(sqlite3, "connect", original_connect)
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
         assert (
             connection.execute(
                 "SELECT name FROM sqlite_master WHERE name='synthetic_migration'"
@@ -161,7 +164,7 @@ async def test_synthetic_second_migration_is_atomic_and_retryable(tmp_path, monk
     recovered = Database(path)
     await recovered.start()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         assert (
             connection.execute(
                 "SELECT name FROM sqlite_master WHERE name='synthetic_migration'"
@@ -276,3 +279,76 @@ def test_load_warnings_tolerates_garbage() -> None:
     load = database_module.load_warnings
     assert load(None) == () and load("") == () and load("not json") == ()
     assert load('{"a": 1}') == () and load('["a", 3, "b"]') == ("a", "b")
+
+
+@pytest.mark.anyio
+async def test_retention_scrubs_completed_results_but_preserves_unknown(tmp_path) -> None:
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    db = Database(tmp_path / "retention.sqlite", clock=lambda: now)
+    await db.start()
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    for op_id, state in (("expired", "succeeded"), ("unresolved", "unknown")):
+        fields = _audit()
+        fields.update(identity="retention", operation_id=op_id)
+        await db.reserve("retention", op_id, "create_project", op_id, scope, fields)
+        await db.set_step("retention", op_id, "create", "succeeded", 90, {"secret": op_id})
+        await db.set_status(
+            "retention",
+            op_id,
+            state,
+            result_json=(
+                '{"secret":"retention-marker-unique"}'
+                if op_id == "expired"
+                else '{"secret":"kept-unresolved"}'
+            ),
+            entity_type="project",
+            entity_id=90,
+            verification="verified",
+            warnings_json='["fixed warning"]',
+        )
+    await asyncio.to_thread(
+        db._connection.execute,
+        "UPDATE operations SET updated_at='2026-10-01T00:00:00+00:00'",
+    )
+    await asyncio.to_thread(
+        db._connection.execute,
+        "UPDATE audit SET timestamp='2025-01-01T00:00:00+00:00'",
+    )
+    await db.close()
+    db = Database(db.path, clock=lambda: now)
+    await db.start()
+    assert db._retention_task is not None
+    completed = await db.lookup("retention", "expired")
+    unresolved = await db.lookup("retention", "unresolved")
+    assert completed is not None and completed["result_json"] is None
+    assert completed["entity_id"] == 90 and completed["warnings_json"] == '["fixed warning"]'
+    assert unresolved is not None and unresolved["result_json"] is not None
+    expired_step = await db.step_result("retention", "expired", "create")
+    assert expired_step is not None and expired_step["entity_id"] == 90
+    assert expired_step["data"] is None
+    assert await db.step_result("retention", "unresolved", "create") is not None
+    audit_count = await asyncio.to_thread(
+        lambda: db._connection.execute("SELECT count(*) FROM audit").fetchone()[0]
+    )
+    assert audit_count == 0
+    wal = Path(str(db.path) + "-wal")
+    file_bytes = await asyncio.to_thread(db.path.read_bytes)
+    wal_exists = await asyncio.to_thread(wal.exists)
+    wal_bytes = await asyncio.to_thread(wal.read_bytes) if wal_exists else b""
+    assert b"retention-marker-unique" not in file_bytes
+    assert b"retention-marker-unique" not in wal_bytes
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_reference_secret_persists_across_database_reopen(tmp_path) -> None:
+    path = tmp_path / "secret.sqlite"
+    first = Database(path)
+    await first.start()
+    secret = await first.reference_secret()
+    assert len(secret) == 32
+    await first.close()
+    reopened = Database(path)
+    await reopened.start()
+    assert await reopened.reference_secret() == secret
+    await reopened.close()
