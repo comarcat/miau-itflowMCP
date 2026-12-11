@@ -9,8 +9,8 @@ import math
 import random
 import ssl
 import threading
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from typing import Any, cast
 
 import httpx
 
@@ -63,7 +63,7 @@ class _CountingByteStream(httpx.AsyncByteStream):
         self._counter = counter
         self._limit = limit
 
-    async def __aiter__(self):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
         async for chunk in self._stream:
             self._counter[0] += len(chunk)
             if self._counter[0] > self._limit:
@@ -474,7 +474,9 @@ class HttpxITFlowApi:
         )
         if byte_counter is not None:
             response.stream = _CountingByteStream(
-                response.stream, byte_counter, _MAX_DOCUMENT_LIST_BYTES
+                cast(httpx.AsyncByteStream, response.stream),
+                byte_counter,
+                _MAX_DOCUMENT_LIST_BYTES,
             )
         try:
             async for chunk in response.aiter_bytes(chunk_size=min(64 * 1024, response_limit)):
