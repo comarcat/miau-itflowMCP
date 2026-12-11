@@ -6,18 +6,26 @@ import argparse
 import asyncio
 import hashlib
 import logging
+import os
 import secrets
 import signal
+import sqlite3
 import ssl
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from types import FrameType
 from typing import Any
 
 from .config import ConfigError, Settings, load_settings
 from .errors import AppError, ErrorCode
 from .ports import AppContext
+from .storage.database import MIGRATIONS_DIR
 
 logger = logging.getLogger("miautrix_itflow_mcp")
 ContextFactory = Callable[[Settings], AbstractAsyncContextManager[AppContext]]
@@ -145,19 +153,85 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_state(settings: Settings) -> None:
+    """Read-only validation of state-directory permissions and SQLite schema version."""
+    state_dir = settings.db_path.parent
+    writable = state_dir.is_dir() and os.access(state_dir, os.W_OK)
+    if os.name == "posix" and state_dir.is_dir():
+        try:
+            writable = writable and bool(state_dir.stat().st_mode & 0o222)
+        except OSError:
+            writable = False
+    if not writable:
+        raise ConfigError(["MCP_DB_PATH: state directory is not writable."])
+
+    if not settings.db_path.exists():
+        return
+    latest = max(
+        (int(path.name[:3]) for path in MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql")),
+        default=0,
+    )
+    uri = f"{settings.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+        try:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        raise ConfigError(["MCP_DB_PATH: existing state database cannot be read."]) from None
+    if version > latest:
+        raise ConfigError(["MCP_DB_PATH: database schema version is not supported."])
+
+
 @asynccontextmanager
 async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
-    """Lazy composition boundary for client, identity, policy, runner and storage.
+    """Build and close the real client, identity, policy, runner, and database stack.
 
-    The phase 1.1 and 1.2 modules are integrated by the coordinator. Keep their imports
-    here so config commands and the MCP transport remain independently testable.
+    Construction performs no ITFlow requests. Resources are registered immediately after
+    successful acquisition so later startup failures and close failures still release all
+    earlier resources in runner, API, database order.
     """
-    del settings
-    raise AppError(
-        ErrorCode.UNSUPPORTED,
-        "The runtime client, identity, policy, runner, and storage wiring is pending integration.",
-    )
-    yield  # pragma: no cover - makes this a typed async context manager seam.
+    from .client import HttpxITFlowApi
+    from .compatibility import C15Runner
+    from .identity import HttpIdentityProvider, StdioIdentityProvider
+    from .policy import DefaultPolicy
+    from .runner import OperationRunner
+    from .server import current_identity_name
+    from .storage import Database
+
+    database = Database(settings.db_path)
+    async with AsyncExitStack() as stack:
+        try:
+            await database.start()
+        except RuntimeError as exc:
+            message = str(exc)
+            if message == "The database is already in use by another instance.":
+                raise AppError(ErrorCode.CONFLICT, message) from None
+            if message == "Database schema is newer than this application supports.":
+                raise AppError(ErrorCode.PRECONDITION_FAILED, message) from None
+            raise
+        stack.push_async_callback(database.close)
+
+        api = HttpxITFlowApi(settings)
+        stack.push_async_callback(api.aclose)
+
+        identities = (
+            StdioIdentityProvider(settings)
+            if settings.transport == "stdio"
+            else HttpIdentityProvider(settings, current_identity_name)
+        )
+        policy = DefaultPolicy(settings, database)
+        operation_runner = OperationRunner(identities, policy, api, database)
+        stack.push_async_callback(operation_runner.shutdown)
+
+        yield AppContext(
+            settings=settings,
+            api=api,
+            policy=policy,
+            runner=C15Runner(operation_runner, api),
+            identities=identities,
+        )
 
 
 def _run(
@@ -205,7 +279,12 @@ def main() -> int:
         sys.stderr.write(f"{exc}\n")
         return 2
     if args.command == "check":
-        sys.stdout.write("Configuration is valid.\n")
+        try:
+            _check_state(settings)
+        except ConfigError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+        sys.stdout.write("Configuration is valid; ITFlow was not contacted.\n")
         return 0
     try:
         _run(settings)

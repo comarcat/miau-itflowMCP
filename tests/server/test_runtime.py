@@ -41,15 +41,6 @@ def _factory(events: list[str]):
     return provide
 
 
-def test_build_context_fails_closed_until_integration() -> None:
-    async def enter() -> None:
-        async with entrypoint._build_context(cast(Settings, SimpleNamespace())):
-            pytest.fail("the incomplete runtime must not yield a partial service")
-
-    with pytest.raises(AppError, match="pending integration"):
-        asyncio.run(enter())
-
-
 def test_injected_context_wraps_normal_transport() -> None:
     events: list[str] = []
 
