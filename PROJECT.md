@@ -56,7 +56,8 @@ Nada se ha ejecutado en el servidor del owner más allá de reconocimiento de so
 | [docs/API-CONTRACT.md](docs/API-CONTRACT.md) | Cada endpoint de ITFlow y cómo se verificó: en vivo, en código o solo documentado |
 | [docs/SECURITY.md](docs/SECURITY.md) | Modelo de amenazas y qué queda fuera de él |
 | [docs/ADR-001.md](docs/ADR-001.md) | Por qué se escribió un adaptador propio en lugar de partir de un fork |
-| docs/UAT.md | Casos A01–A18 que el owner ejecuta antes de autorizar producción. _Llega a `main` con el instalador_ |
+| docs/UAT.md | Casos A01–A18 con sus criterios completos. _Llega a `main` con el instalador_ |
+| [docs/UAT-CHECKLIST.md](docs/UAT-CHECKLIST.md) | El mismo plan ordenado para ejecutar y marcar, con las casillas de los gates G5 y G6 |
 | docs/RUNBOOK.md | Instalar, actualizar, volver atrás y reconocer estados interrumpidos. _Llega a `main` con el instalador_ |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | Qué cambió en cada entrega |
 | [docs/ERROR_LOG.md](docs/ERROR_LOG.md) | Defectos encontrados, cómo se detectaron y en qué commit se cerraron |

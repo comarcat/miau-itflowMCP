@@ -46,3 +46,4 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - El certificado del MCP pasa a ser un certificado de origen de Cloudflare de 730 días, colocado por el owner: se retiran certbot, el token de Cloudflare, el gancho de renovación y el subcomando `renew`; `status` y `check` informan la caducidad (D-23).
 - `PROJECT.md`: entregable de la sección 10 de la definición. Índice del proyecto, qué hace y qué no hace v0.1, estado y mapa de documentos.
 - Hermes no se declara cliente soportado en v0.1: A16 se valida con Claude Code y Codex (D-24).
+- `docs/UAT-CHECKLIST.md`: el plan de UAT ordenado para que el owner lo ejecute y lo marque, con las casillas de G5 y G6 y un registro de fallos.
