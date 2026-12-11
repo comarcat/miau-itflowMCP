@@ -90,7 +90,7 @@ def _client(url: str, token: str, *, origin: str | None = None) -> Client:
 
 
 @pytest.mark.anyio
-async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> None:
+async def test_http_auth_healthz_host_origin_and_interleaved_identities(caplog) -> None:
     assert transport_security(_settings()).allowed_origins == ["http://trusted.test"]
     app_context = _app_context()
     mcp = create_server(app_context)
@@ -108,6 +108,7 @@ async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> Non
     app = create_http_app(mcp, _settings())
     async with _http_server(app) as url:
         async with httpx2.AsyncClient() as raw:
+            caplog.clear()
             no_token = await raw.post(f"{url}/mcp", json={})
             assert no_token.status_code == 401
             assert no_token.headers["www-authenticate"] == "Bearer"
@@ -115,6 +116,13 @@ async def test_http_auth_healthz_host_origin_and_interleaved_identities() -> Non
                 f"{url}/mcp", json={}, headers={"Authorization": "Bearer invalid-token"}
             )
             assert invalid_token.status_code == 401
+            refused_records = [
+                record
+                for record in caplog.records
+                if record.message == "Refused HTTP Bearer authentication."
+            ]
+            assert len(refused_records) == 2
+            assert "invalid-token" not in caplog.text and "alpha-token" not in caplog.text
             get_response = await raw.get(
                 f"{url}/mcp", headers={"Authorization": "Bearer alpha-token"}
             )

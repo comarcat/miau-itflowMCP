@@ -39,13 +39,13 @@ Cada llamada registra: hora UTC, identidad, herramienta, `operation_id`, hash de
 
 En la capa de herramientas MCP también se registra una sola vez cada rechazo por autenticación, rol, solo lectura o argumentos inválidos. La auditoría no contiene los argumentos ni el valor que causó el rechazo. Los intentos de escritura quedan auditados en la misma transacción que la reserva, antes del POST; una escritura no comienza si no se pudo guardar ese registro.
 
-Los registros de llamadas y rechazos usan una clave idempotente estable y hasta tres intentos de persistencia. Si un rechazo no se puede guardar, la llamada responde como rechazada e indica que faltó la auditoría. Los rechazos anteriores a la capa MCP, como un Bearer inválido en HTTP, se cuentan en el log propio del servidor y no en esta tabla.
+Los registros de llamadas y rechazos usan una clave idempotente estable y hasta tres intentos de persistencia. Si un rechazo no se puede guardar, la llamada responde como rechazada e indica que faltó la auditoría. Los rechazos anteriores a la capa MCP, como un Bearer inválido en HTTP, generan un registro fijo sin credenciales en el log del servidor, limitado por proceso, y no se guardan en esta tabla.
 
 ## Retención
 
 Treinta días después de terminar una operación, se borran sus resultados de entidad de `operations` y `operation_steps`, pero se conservan el identificador, hash, estado, verificación y avisos. Una repetición posterior devuelve el identificador con un aviso fijo de que los detalles expiraron y nunca hace otro POST. Las operaciones `unknown` o en curso no se limpian. Los registros de auditoría se borran después de 400 días. La limpieza se ejecuta al iniciar y diariamente, en transacciones de hasta 100 filas que se repiten hasta vaciar la cola vencida. SQLite usa `secure_delete`; luego intenta un checkpoint `TRUNCATE` no bloqueante, con hasta tres intentos y pausas fuera del bloqueo de aplicación. Si lectores externos mantienen el WAL ocupado, lo registra y vuelve a intentarlo en la siguiente ejecución diaria.
 
-La base SQLite debe ser una que esta versión pueda migrar a su propio esquema: aplica de forma atómica todas las migraciones disponibles y rechaza al arrancar cualquier esquema de una versión más nueva.
+La base SQLite debe ser una que esta versión pueda migrar a su propio esquema: aplica de forma atómica todos los pasos disponibles y rechaza al arrancar una base escrita por una versión más nueva.
 
 ## Riesgo aceptado
 

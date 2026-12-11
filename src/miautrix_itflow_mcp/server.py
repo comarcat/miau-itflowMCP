@@ -157,6 +157,26 @@ class _BearerIdentityMiddleware:
     def __init__(self, app: ASGIApp, verifier: TokenVerifier) -> None:
         self.app = app
         self.verifier = verifier
+        self._log_window_started = time.monotonic()
+        self._logged_in_window = 0
+        self._suppressed_in_window = 0
+
+    def _log_refusal(self) -> None:
+        now = time.monotonic()
+        if now - self._log_window_started >= _SOURCE_LOG_INTERVAL_SECONDS:
+            if self._suppressed_in_window:
+                logger.warning(
+                    "Suppressed %d refused HTTP Bearer authentication log lines",
+                    self._suppressed_in_window,
+                )
+            self._log_window_started = now
+            self._logged_in_window = 0
+            self._suppressed_in_window = 0
+        if self._logged_in_window >= _SOURCE_GLOBAL_LOG_LIMIT:
+            self._suppressed_in_window += 1
+            return
+        self._logged_in_window += 1
+        logger.warning("Refused HTTP Bearer authentication.")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope.get("path") != "/mcp":
@@ -167,6 +187,7 @@ class _BearerIdentityMiddleware:
         token = raw[7:] if raw.lower().startswith("bearer ") else ""
         access = await self.verifier.verify_token(token) if token else None
         if access is None:
+            self._log_refusal()
             response = JSONResponse(
                 {"error": "unauthorized"},
                 status_code=401,
