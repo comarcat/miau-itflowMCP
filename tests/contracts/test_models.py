@@ -78,3 +78,13 @@ def test_uncertain_errors_are_never_retryable() -> None:
     error = UpstreamUncertain()
     assert error.code is ErrorCode.OUTCOME_UNKNOWN
     assert error.retryable is False
+
+
+def test_tool_result_warnings_default_empty_and_allowed_on_success_and_failure() -> None:
+    assert ToolResult(ok=True).warnings == ()
+    assert ToolResult(ok=True, warnings=("a", "b")).warnings == ("a", "b")
+    failed = ToolResult.failure(AppError(ErrorCode.FORBIDDEN, "nope"), "op-12345678", ("w",))
+    assert failed.warnings == ("w",) and not failed.ok
+    assert ToolResult.failure(AppError(ErrorCode.FORBIDDEN, "nope")).warnings == ()
+    assert ToolResult.model_json_schema()["properties"]["warnings"]["type"] == "array"
+    assert ToolResult(ok=True, warnings=("a",)).model_dump(mode="json")["warnings"] == ["a"]

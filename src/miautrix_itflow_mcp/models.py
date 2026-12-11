@@ -176,8 +176,22 @@ OperationId = Annotated[
 """Idempotency key chosen by the agent: 8 to 128 characters."""
 
 
+MAX_WARNINGS = 10
+"""Most warnings the runner keeps in one result."""
+MAX_WARNING_LENGTH = 200
+"""Longest warning the runner keeps; longer ones are truncated by length only."""
+
+
 class ToolResult(BaseModel):
-    """Response of every tool. ``ok`` and ``error`` are mutually exclusive."""
+    """Response of every tool. ``ok`` and ``error`` are mutually exclusive.
+
+    ``warnings`` are fixed notices written by our code (never an ITFlow text, an argument
+    value or a secret): for example a field ITFlow stored differently from what was sent.
+    They are allowed in successful and failed results. The runner keeps at most
+    ``MAX_WARNINGS`` of at most ``MAX_WARNING_LENGTH`` characters, without repeats and in
+    order. It truncates by length only: that a warning carries no content is the
+    responsibility of the tool that produces it.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -188,6 +202,7 @@ class ToolResult(BaseModel):
     data: dict[str, Any] | None = None
     verification: Verification = Verification.NOT_APPLICABLE
     error: ErrorInfo | None = None
+    warnings: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _ok_xor_error(self) -> ToolResult:
@@ -198,6 +213,16 @@ class ToolResult(BaseModel):
         return self
 
     @classmethod
-    def failure(cls, error: AppError, operation_id: str | None = None) -> ToolResult:
+    def failure(
+        cls,
+        error: AppError,
+        operation_id: str | None = None,
+        warnings: tuple[str, ...] = (),
+    ) -> ToolResult:
         """Build a failed result from an ``AppError``."""
-        return cls(ok=False, operation_id=operation_id, error=ErrorInfo.from_error(error))
+        return cls(
+            ok=False,
+            operation_id=operation_id,
+            error=ErrorInfo.from_error(error),
+            warnings=warnings,
+        )

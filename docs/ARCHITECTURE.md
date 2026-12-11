@@ -56,7 +56,7 @@ Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.loc
 - `Scope(client_id: int, project_id: int | None, ticket_id: int | None)`: alcance **leído de ITFlow**, nunca tomado del agente.
 - `Verification`: `verified`, `pending`, `not_applicable`.
 - `ErrorInfo(code, message, retryable)`.
-- `ToolResult(ok, operation_id, entity_type, entity_id, data, verification, error)`: respuesta de todas las herramientas. `ok` y `error` son excluyentes.
+- `ToolResult(ok, operation_id, entity_type, entity_id, data, verification, error, warnings)`: respuesta de todas las herramientas. `ok` y `error` son excluyentes. `warnings` (`tuple[str, ...]`, vacío por defecto, último campo) se admite en resultados correctos y fallidos: son avisos fijos nuestros, nunca textos de ITFlow, valores de argumentos ni secretos. El runner conserva como máximo 10, de 200 caracteres como máximo, sin repetidos y en orden. Solo recorta la longitud; que un aviso no lleve contenido es responsabilidad de la herramienta que lo crea.
 - `OperationId`: string de 8 a 128 caracteres, `^[A-Za-z0-9][A-Za-z0-9._:-]*$`.
 
 ### `entities.py`
@@ -95,8 +95,10 @@ class Runner(Protocol):
   - `ReadOutcome.unscoped(entity_type, data)`: el runner solo lo acepta de `itflow_health`.
 - `Plan(entity_type, scope, steps, already_satisfied=None, precheck=None)`. `precheck() -> None` contiene las condiciones que dejan de cumplirse por efecto de la propia escritura, como "no existe una tarea con ese nombre". El runner lo ejecuta solo si ningún paso se ha intentado todavía; así una operación dudosa se puede conciliar. `prepare` no debe lanzar esas condiciones. Si el cambio ya está aplicado, `already_satisfied` lleva la entidad y no se hace ningún POST.
 - `Step(name, endpoint, body, verify, reconcile)`:
-  - `verify(WriteResult) -> VerifiedEntity`: relee y comprueba.
-  - `reconcile() -> VerifiedEntity | None`: busca, solo leyendo, si la escritura ya ocurrió.
+  - `verify(WriteResult) -> VerifiedEntity`: relee y comprueba. Si todo lo enviado está como se pidió devuelve `verified=True`. Si algún campo difiere (un responsable desconocido que ITFlow guarda como 0, un texto recortado) devuelve los datos REALES actuales con `verified=False` y un aviso fijo por campo, por ejemplo `assigned_to: ITFlow stored a different value.`, sin el contenido del valor. Solo lanza si no puede leer o encontrar la entidad.
+  - `reconcile() -> VerifiedEntity | None`: busca, solo leyendo, si la escritura ya ocurrió. Una entidad con `verified=False` es una escritura confirmada con verificación pendiente.
+  - `VerifiedEntity(entity_id, data, verified=True, warnings=())`. `verify`, `reconcile` y `already_satisfied` pueden llevar avisos informativos con `verified=True`. En `already_satisfied` no se escribe nada y `verified` se ignora. `data` admite claves de envoltorio que crea nuestro código (`notes`, `blockers`, `ready`); todo campo que venga de ITFlow sale de `entities.py`.
+  - `ReadOutcome` admite `warnings` opcionales con avisos fijos, que el runner copia al resultado.
 - El segundo argumento de `prepare` es `ref`, la referencia que hay que escribir en ITFlow.
 - `AppContext(settings, api, policy, runner, identities)`: lo que recibe cada módulo de herramientas.
 
@@ -130,7 +132,10 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 - Desde la reserva, la operación termina aunque el cliente se desconecte.
 - Al arrancar, todo `pending` pasa a `unknown`, y todo paso `attempting` también.
 - El permiso de herramienta y alcance se comprueba también al devolver un resultado guardado.
-- POST correcto con relectura fallida: `succeeded` con `verification: pending`. Nunca se repite el POST.
+- POST correcto con relectura fallida: `succeeded` con `verification: pending` y el aviso fijo «The write was accepted but could not be re-read; check it in ITFlow.». Nunca se repite el POST.
+- `verify` o `reconcile` con `verified=False`: escritura confirmada, `verification: pending`, con sus avisos. Nunca se repite el POST ni se vuelve a concilar un paso ya confirmado.
+- Varios pasos: los avisos de todos se conservan en orden y sin repetidos; un paso sin verificar hace `pending` todo el resultado (nunca se «mejora» a `verified`). Si el runner no puede guardar el resultado de una escritura confirmada, añade el aviso fijo «The write was accepted but its outcome could not be fully recorded; check it in ITFlow.».
+- Los avisos y la marca de verificación se guardan con cada paso y con la operación (`operation_steps.verified`, `warnings_json`; `operations.warnings_json`). Una repetición devuelve exactamente el mismo resultado, avisos incluidos, también tras reiniciar. Un fallo definitivo repetido devuelve también los avisos de los pasos anteriores.
 - Cada paso guarda su estado. `complete_task` usa dos: nota de evidencia y completar.
 
 | Respuesta a un POST | Clasificación |
