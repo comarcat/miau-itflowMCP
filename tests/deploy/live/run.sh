@@ -262,6 +262,7 @@ python3 -I "$SCRIPT_DIR/make-variant.py" "$BUNDLE" "$WORK/start-health-fail" hea
 python3 -I "$DEPLOYER" install --bundle "$WORK/start-health-fail"
 good_current="$(readlink "$BASE/current")"
 bad_digest="$(sha256sum "$WORK/start-health-fail/SHA256SUMS" | cut -d ' ' -f 1)"
+systemctl stop miautrix-itflow-mcp.service
 ln -sfn "$BASE/releases/release-${bad_digest:0:16}" "$BASE/current"
 if python3 -I "$DEPLOYER" start; then
   echo "A service that returned HTTP 503 unexpectedly passed start." >&2
