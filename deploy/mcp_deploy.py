@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
 import hashlib
 import importlib
@@ -15,7 +14,6 @@ import platform
 import re
 import shutil
 import signal
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -40,6 +38,7 @@ _DROPIN_PATH = PurePosixPath(
 )
 _WRAPPER_PATH = PurePosixPath("/usr/local/sbin/miautrix-itflow-mcp-check")
 _ISOLATION_PATH = PurePosixPath("/usr/local/lib/miautrix-itflow-mcp/check-isolation.py")
+_DATABASE_HELPER_PATH = PurePosixPath("/usr/local/lib/miautrix-itflow-mcp/database-helper.py")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -55,6 +54,7 @@ class Paths:
     dropin: Path = _DROPIN_PATH  # type: ignore[assignment]
     wrapper: Path = _WRAPPER_PATH  # type: ignore[assignment]
     isolation: Path = _ISOLATION_PATH  # type: ignore[assignment]
+    database_helper: Path = _DATABASE_HELPER_PATH  # type: ignore[assignment]
 
     def resolve(self, path: Path) -> Path:
         """Map an absolute production path below the injected test root."""
@@ -112,41 +112,63 @@ class System:
     def release_timestamp(self) -> str:
         return time.strftime("%Y%m%d%H%M%S", time.gmtime(self.now()))
 
-    def schema_version(self, database: Path) -> int:
-        with contextlib.closing(
-            sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-        ) as connection:
-            row = connection.execute("PRAGMA user_version").fetchone()
-        if row is None:
-            raise DeployError("Could not read database schema version.")
-        return int(row[0])
+    def run_database_helper(
+        self,
+        release: Path,
+        operation: str,
+        *,
+        database: Path | None = None,
+        name: str | None = None,
+        digest: str | None = None,
+    ) -> dict[str, object]:
+        argv = [
+            "runuser",
+            "-u",
+            "miautrix-itflow-mcp",
+            "--",
+            str(self.paths.resolve(release / "venv/bin/python")),
+            "-I",
+            str(self.paths.resolve(self.paths.database_helper)),
+            operation,
+            "--state-dir",
+            str(self.paths.resolve(self.paths.state)),
+        ]
+        if database is not None:
+            argv.extend(["--database", str(self.paths.resolve(database))])
+        if name is not None:
+            argv.extend(["--name", name])
+        if digest is not None:
+            argv.extend(["--sha256", digest])
+        result = self.run(argv)
+        if result.returncode:
+            raise DeployError(f"Database helper {operation} failed.")
+        try:
+            value = json.loads(result.stdout)
+        except ValueError as exc:
+            raise DeployError("Database helper returned invalid metadata.") from exc
+        if not isinstance(value, dict):
+            raise DeployError("Database helper returned invalid metadata.")
+        return value
 
-    def backup_database(self, source: Path, destination: Path) -> None:
-        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with (
-            contextlib.closing(sqlite3.connect(source)) as src,
-            contextlib.closing(sqlite3.connect(destination)) as dst,
-        ):
-            src.backup(dst)
-        if self.database_integrity(destination) != "ok":
-            raise DeployError("SQLite backup integrity check failed.")
+    def schema_version(self, release: Path, database: Path) -> int | None:
+        result = self.run_database_helper(release, "schema", database=database)
+        schema = result.get("schema")
+        return None if schema is None else int(schema)
 
-    def restore_database(self, backup: Path, database: Path) -> None:
-        database.parent.mkdir(parents=True, exist_ok=True)
-        with (
-            contextlib.closing(sqlite3.connect(backup)) as src,
-            contextlib.closing(sqlite3.connect(database)) as dst,
-        ):
-            src.backup(dst)
-        for suffix in ("-wal", "-shm"):
-            Path(f"{database}{suffix}").unlink(missing_ok=True)
+    def backup_database(self, release: Path, database: Path, name: str) -> dict[str, object]:
+        return self.run_database_helper(release, "backup", database=database, name=name)
 
-    def database_integrity(self, database: Path) -> str:
-        with contextlib.closing(
-            sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-        ) as connection:
-            row = connection.execute("PRAGMA integrity_check").fetchone()
-        return "" if row is None else str(row[0])
+    def restore_database(self, release: Path, database: Path, name: str, digest: str) -> None:
+        self.run_database_helper(release, "restore", database=database, name=name, digest=digest)
+
+    def delete_backup(self, release: Path, name: str, digest: str | None = None) -> None:
+        self.run_database_helper(release, "delete", name=name, digest=digest)
+
+    def initialize_backup_directory(self, release: Path) -> None:
+        self.run_database_helper(release, "init")
+
+    def remove_empty_backup_directory(self, release: Path) -> None:
+        self.run_database_helper(release, "remove-empty")
 
     def read(self, path: Path) -> bytes | None:
         target = self.paths.resolve(path)
@@ -499,6 +521,20 @@ def _check_release_name(name: str) -> None:
         raise DeployError("Unsafe release name.")
 
 
+def _database_path(system: System, path: Path) -> Path:
+    """Accept only a database located below the dedicated service state directory."""
+    lexical = PurePosixPath(str(path))
+    state = PurePosixPath(str(system.paths.state))
+    if (
+        not lexical.is_absolute()
+        or ".." in lexical.parts
+        or lexical == state
+        or state not in lexical.parents
+    ):
+        raise DeployError("MCP_DB_PATH must be inside the service state directory.")
+    return Path(str(lexical))
+
+
 def _resolved_release(paths: Paths, system: System, name: str) -> Path:
     _check_release_name(name)
     releases = paths.resolve(paths.base / "releases")
@@ -577,7 +613,13 @@ def _load_bundle(bundle: Path) -> tuple[list[Path], Path]:
             raise DeployError(f"Bundle checksum failed for {name}.")
     wheels = list(bundle.glob("*.whl"))
     requirements = bundle / "requirements.txt"
-    if len(wheels) != 1 or not requirements.is_file() or not (bundle / "wheelhouse").is_dir():
+    helper = bundle / "database_helper.py"
+    if (
+        len(wheels) != 1
+        or not requirements.is_file()
+        or not helper.is_file()
+        or not (bundle / "wheelhouse").is_dir()
+    ):
         raise DeployError(
             "Bundle requires one application wheel, requirements.txt and wheelhouse/."
         )
@@ -785,6 +827,16 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
         actions.append(_file_action(system, paths.etc / "deploy.env", deploy_env, 0o640))
     actions.append(_file_action(system, paths.wrapper, _check_wrapper().encode(), 0o755))
     actions.append(_file_action(system, paths.isolation, _isolation_program().encode(), 0o755))
+    helper_file = bundle / "database_helper.py"
+    actions.append(_file_action(system, paths.database_helper, helper_file.read_bytes(), 0o755))
+    actions.append(
+        Action(
+            "initialize service-owned database backup directory",
+            lambda: system.initialize_backup_directory(release_path),
+            lambda: system.remove_empty_backup_directory(release_path),
+            {"type": "database-backup-directory"},
+        )
+    )
     bundle_digest = hashlib.sha256((bundle / "SHA256SUMS").read_bytes()).hexdigest().encode()
     actions.append(_file_action(system, release_path / ".bundle-sha256", bundle_digest, 0o444))
     candidate_unit = paths.resolve(paths.unit)
@@ -1142,12 +1194,9 @@ def _upgrade(system: System, args: argparse.Namespace) -> None:
     env.update(_strict_env(system.paths.resolve(system.paths.etc / "deploy.env")))
     was_active = _service_active(system)
     db_path = Path(env.get("MCP_DB_PATH", str(system.paths.state / "state.sqlite3")))
-    schema = (
-        system.schema_version(system.paths.resolve(db_path))
-        if system.paths.resolve(db_path).exists()
-        else 0
-    )
-    backup = system.paths.metadata / "backups" / f"{release_name}.sqlite3"
+    db_path = _database_path(system, db_path)
+    schema = system.schema_version(current, db_path)
+    backup = f"{release_name}.sqlite3"
     actions = _upgrade_actions(
         system,
         bundle,
@@ -1177,8 +1226,8 @@ def _upgrade_actions(
     previous: Path,
     release: Path,
     database: Path,
-    backup: Path,
-    old_schema: int,
+    backup: str,
+    old_schema: int | None,
     was_active: bool,
     env: Mapping[str, str],
 ) -> list[Action]:
@@ -1188,27 +1237,35 @@ def _upgrade_actions(
         paths.base / "current",
         paths.unit,
         paths.dropin,
-        backup,
         paths.metadata / "releases" / f"{release_name}.json",
     ]
     actions = [_snapshot_action(system, state)]
     if was_active:
         actions.append(_service_action(system, True, "stop"))
 
+    backup_record: dict[str, object] = {"missing": True}
+
     def make_backup() -> None:
-        system.backup_database(paths.resolve(database), paths.resolve(backup))
+        backup_record.update(system.backup_database(previous, database, backup))
 
     def undo_backup() -> None:
-        target = paths.resolve(backup)
-        for sidecar in (target, Path(f"{target}-wal"), Path(f"{target}-shm")):
-            sidecar.unlink(missing_ok=True)
+        if not backup_record.get("missing"):
+            system.delete_backup(previous, backup)
 
+    actions.append(
+        Action(
+            "initialize database backup directory",
+            lambda: system.initialize_backup_directory(previous),
+            lambda: system.remove_empty_backup_directory(previous),
+            {"type": "database-backup-directory"},
+        )
+    )
     actions.append(
         Action(
             "backup SQLite database",
             make_backup,
             undo_backup,
-            {"type": "delete", "path": str(backup)},
+            {"type": "database-backup", "release": str(previous), "name": backup},
         )
     )
     release_dir = paths.resolve(release)
@@ -1243,6 +1300,14 @@ def _upgrade_actions(
             {"type": "remove", "path": str(release)},
         )
     )
+    actions.append(
+        _file_action(
+            system,
+            paths.database_helper,
+            (bundle / "database_helper.py").read_bytes(),
+            0o755,
+        )
+    )
     unit = _systemd_unit(release)
     actions.append(_file_action(system, paths.unit, unit, 0o644))
     actions.append(
@@ -1265,15 +1330,31 @@ def _upgrade_actions(
     metadata = {
         "previous": str(previous),
         "schema": old_schema,
-        "backup": str(backup),
+        "backup": backup,
         "release": release_name,
     }
-    actions.append(
-        _file_action(
-            system,
+
+    def write_release_metadata() -> None:
+        value = dict(metadata)
+        if backup_record.get("missing"):
+            value.update({"backup": None, "sha256": None, "schema": None})
+        else:
+            value["sha256"] = backup_record.get("sha256")
+            value["schema"] = backup_record.get("schema")
+        system.write_atomic(
             paths.metadata / "releases" / f"{release_name}.json",
-            json.dumps(metadata).encode(),
+            json.dumps(value).encode(),
             0o600,
+        )
+
+    actions.append(
+        Action(
+            "record release metadata",
+            write_release_metadata,
+            lambda: system.restore_snapshot(
+                {str(paths.metadata / "releases" / f"{release_name}.json"): {"type": "missing"}}
+            ),
+            {"type": "noop"},
         )
     )
     actions.append(
@@ -1323,10 +1404,12 @@ def _prune(system: System, keep: int) -> None:
 
 def _rollback_actions(
     system: System,
+    current_release: Path,
     target: Path,
     database: Path,
-    backup: Path,
-    old_db: Path,
+    backup: str,
+    backup_sha256: str,
+    old_db: str,
     restore_db: bool,
     was_active: bool,
 ) -> list[Action]:
@@ -1336,20 +1419,29 @@ def _rollback_actions(
     if was_active:
         actions.append(_service_action(system, True, "stop"))
     if restore_db:
+        preserved: dict[str, object] = {}
         actions.append(
             Action(
                 "preserve current database",
-                lambda: system.backup_database(database, paths.resolve(old_db)),
-                lambda: paths.resolve(old_db).unlink(missing_ok=True),
-                {"type": "delete", "path": str(old_db)},
+                lambda: preserved.update(system.backup_database(current_release, database, old_db)),
+                lambda: system.delete_backup(current_release, old_db),
+                {"type": "database-backup", "release": str(current_release), "name": old_db},
             )
         )
+
+        def restore_previous() -> None:
+            system.restore_database(current_release, database, backup, backup_sha256)
+
+        def restore_current() -> None:
+            digest = str(preserved.get("sha256", ""))
+            system.restore_database(current_release, database, old_db, digest)
+
         actions.append(
             Action(
                 "restore matching database backup",
-                lambda: system.restore_database(backup, database),
-                lambda: system.restore_database(paths.resolve(old_db), database),
-                {"type": "database", "backup": str(old_db), "database": str(database)},
+                restore_previous,
+                restore_current,
+                {"type": "database", "backup": old_db, "sha256": "", "database": str(database)},
             )
         )
     actions.append(
@@ -1405,18 +1497,35 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
             )
         )
     )
-    backup = paths.resolve(Path(metadata["backup"]))
-    old_schema = int(metadata["schema"])
-    current_schema = system.schema_version(database)
-    restore_db = current_schema != old_schema
+    backup = metadata.get("backup")
+    backup_sha256 = metadata.get("sha256")
+    old_schema = metadata.get("schema")
+    current_schema = system.schema_version(current, database)
+    if old_schema is None or backup is None or backup_sha256 is None:
+        sys.stdout.write("Database is missing; rolling back without a database backup.\n")
+        restore_db = False
+    else:
+        if not isinstance(backup, str) or Path(backup).name != backup:
+            raise DeployError("Release metadata contains an unsafe backup name.")
+        restore_db = current_schema != int(old_schema)
     if restore_db and not args.yes:
         raise DeployError(
             "Schema differs: rollback loses operations recorded since the matching backup "
             "and forgets their duplicate-protection keys; repeat with --yes after reviewing."
         )
     was_active = _service_active(system)
-    old_db = paths.metadata / "backups" / f"before-rollback-{int(system.now())}.sqlite3"
-    actions = _rollback_actions(system, target, database, backup, old_db, restore_db, was_active)
+    old_db = f"before-rollback-{int(system.now())}.sqlite3"
+    actions = _rollback_actions(
+        system,
+        current,
+        target,
+        database,
+        backup,
+        str(backup_sha256),
+        old_db,
+        restore_db,
+        was_active,
+    )
     if args.dry_run:
         Runner(system, paths.metadata / "journal.json").execute("rollback", actions, dry_run=True)
         return

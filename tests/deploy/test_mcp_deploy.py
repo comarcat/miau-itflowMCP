@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -53,6 +54,7 @@ class FakeSystem(System):
         self.fail_after_action_at: int | None = None
         self.power_cut_after_action_at: int | None = None
         self.owners: dict[str, tuple[str, str]] = {}
+        self.database_users: list[str] = []
 
     def before_action(self, index: int) -> None:
         if self.fail_action_at == index:
@@ -92,6 +94,64 @@ class FakeSystem(System):
         del input_text, env
         self.calls.append(tuple(argv))
         command = Path(argv[0]).name
+        if command == "runuser":
+            self.database_users.append(str(argv[2]))
+            # run_database_helper places the operation after the helper path and before --state-dir.
+            marker = argv.index("--state-dir")
+            operation = argv[marker - 1]
+            state = Path(argv[marker + 1])
+            backups = state / "backups"
+            database = Path(argv[argv.index("--database") + 1]) if "--database" in argv else None
+            name = argv[argv.index("--name") + 1] if "--name" in argv else None
+            digest = argv[argv.index("--sha256") + 1] if "--sha256" in argv else None
+            if operation == "init":
+                backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+            elif operation == "remove-empty":
+                if backups.exists():
+                    backups.rmdir()
+            elif operation == "schema":
+                if database is None or not database.exists():
+                    return Result(0, stdout='{"schema": null}')
+                with sqlite3.connect(database) as connection:
+                    schema = connection.execute("PRAGMA user_version").fetchone()[0]
+                return Result(0, stdout=json.dumps({"schema": schema}))
+            elif operation == "backup":
+                assert database is not None and name is not None
+                if not database.exists():
+                    return Result(0, stdout='{"missing": true}')
+                backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+                target = backups / name
+                with (
+                    contextlib.closing(sqlite3.connect(database)) as source,
+                    contextlib.closing(sqlite3.connect(target)) as dest,
+                ):
+                    source.backup(dest)
+                content_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+                with sqlite3.connect(database) as connection:
+                    schema = connection.execute("PRAGMA user_version").fetchone()[0]
+                return Result(
+                    0,
+                    stdout=json.dumps(
+                        {"missing": False, "name": name, "schema": schema, "sha256": content_hash}
+                    ),
+                )
+            elif operation == "restore":
+                assert database is not None and name is not None and digest is not None
+                target = backups / name
+                if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+                    return Result(1, stderr="checksum mismatch")
+                database.parent.mkdir(parents=True, exist_ok=True)
+                with (
+                    contextlib.closing(sqlite3.connect(target)) as source,
+                    contextlib.closing(sqlite3.connect(database)) as dest,
+                ):
+                    source.backup(dest)
+            elif operation == "delete":
+                assert name is not None
+                (backups / name).unlink(missing_ok=True)
+            else:
+                return Result(1, stderr="unknown database helper operation")
+            return Result(0, stdout="{}")
         if command == self.fail_command:
             if self.fail_after_mutation and command == "systemctl" and "start" in argv:
                 self.active = True
@@ -148,6 +208,7 @@ def _bundle(root: Path) -> Path:
         "TARGET": b"python=3.13\narchitecture=x86_64\n",
         "requirements.txt": b"",
         "server.env.example": b"ITFLOW_BASE_URL=https://itflow.example\nITFLOW_API_KEY_FILE=/etc/miautrix-itflow-mcp/itflow-api-key\nMCP_IDENTITIES_FILE=/etc/miautrix-itflow-mcp/identities.toml\nMCP_ALLOWED_CLIENT_IDS=0\nMCP_DB_PATH=/var/lib/miautrix-itflow-mcp/state.sqlite3\nMCP_TRANSPORT=http\nMCP_READ_ONLY=true\n",
+        "database_helper.py": (ROOT / "deploy/database_helper.py").read_bytes(),
     }
     hashes: list[str] = []
     for name, data in files.items():
@@ -296,6 +357,7 @@ def test_every_fresh_install_action_rolls_back(failure_kind: str, tmp_path: Path
         assert not fake.user_present
         assert not fake.active
         assert not fake.units_loaded
+        assert all(user == "miautrix-itflow-mcp" for user in fake.database_users)
 
 
 @pytest.mark.parametrize("was_active", [False, True])
@@ -331,7 +393,7 @@ def test_every_upgrade_action_rolls_back(
         paths.base / "releases/previous",
         paths.base / "releases/next-release",
         paths.state / "state.sqlite3",
-        paths.metadata / "backups/next-release.sqlite3",
+        "next-release.sqlite3",
         1,
         was_active,
         {},
@@ -349,7 +411,7 @@ def test_every_upgrade_action_rolls_back(
             fake.paths.base / "releases/previous",
             fake.paths.base / "releases/next-release",
             fake.paths.state / "state.sqlite3",
-            fake.paths.metadata / "backups/next-release.sqlite3",
+            "next-release.sqlite3",
             1,
             was_active,
             {},
@@ -370,6 +432,7 @@ def test_every_upgrade_action_rolls_back(
             str(failure.value),
         )
         assert fake.active is was_active and fake.units_loaded
+        assert all(user == "miautrix-itflow-mcp" for user in fake.database_users)
 
 
 @pytest.mark.parametrize("failure_kind", ["before", "middle", "after"])
@@ -506,7 +569,7 @@ def test_every_rollback_action_restores_full_state(
     current = paths.base / "releases/current"
     for relative in (
         "etc/systemd/system/miautrix-itflow-mcp.service.d",
-        "var/lib/miautrix-itflow-mcp",
+        "var/lib/miautrix-itflow-mcp/backups",
         "var/lib/miautrix-itflow-mcp-deploy/backups",
     ):
         (initial_root / relative).mkdir(parents=True)
@@ -517,7 +580,7 @@ def test_every_rollback_action_restores_full_state(
         b"FAKE-SYMLINK:/opt/miautrix-itflow-mcp/releases/current"
     )
     database = paths.resolve(paths.state / "state.sqlite3")
-    backup = paths.resolve(paths.metadata / "backups/previous.sqlite3")
+    backup = paths.resolve(paths.state / "backups/previous.sqlite3")
     for database_path, schema_version, row_value in (
         (database, 2 if schema_changed else 1, "after"),
         (backup, 1, "before"),
@@ -530,15 +593,18 @@ def test_every_rollback_action_restores_full_state(
     unit.parent.mkdir(parents=True, exist_ok=True)
     unit.write_text("unit", encoding="utf-8")
     initial = _tree(initial_root)
+    backup_hash = hashlib.sha256(backup.read_bytes()).hexdigest()
     planner = FakeSystem(paths)
     planner.units_loaded = True
     planner.active = was_active
     actions = _rollback_actions(
         planner,
+        current,
         previous,
         database,
-        backup,
-        paths.metadata / "backups/before-rollback.sqlite3",
+        "previous.sqlite3",
+        backup_hash,
+        "before-rollback.sqlite3",
         schema_changed,
         was_active,
     )
@@ -552,10 +618,12 @@ def test_every_rollback_action_restores_full_state(
         fake.active = was_active
         case_actions = _rollback_actions(
             fake,
+            fake_paths.base / "releases/current",
             fake_paths.base / "releases/previous",
             fake_paths.resolve(fake_paths.state / "state.sqlite3"),
-            fake_paths.resolve(fake_paths.metadata / "backups/previous.sqlite3"),
-            fake_paths.metadata / "backups/before-rollback.sqlite3",
+            "previous.sqlite3",
+            backup_hash,
+            "before-rollback.sqlite3",
             schema_changed,
             was_active,
         )

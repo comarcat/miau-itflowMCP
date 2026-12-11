@@ -316,22 +316,20 @@ Para rotar un token, genere uno nuevo y copie el hash que imprime, actualice la 
 
 ## Backup y restauración
 
+La base y sus copias pertenecen a `miautrix-itflow-mcp`. Las copias de upgrade y rollback están en `/var/lib/miautrix-itflow-mcp/backups`, con directorio `0700` y archivos `0600`; el usuario root guarda solo el nombre, la versión de esquema y el SHA256 en `/var/lib/miautrix-itflow-mcp-deploy`. El helper root-owned usa SQLite backup API como el usuario del servicio, revisa integridad y nunca acepta una ruta de copia.
+
 Programe un respaldo nocturno de SQLite. Cree `/usr/local/sbin/backup-miautrix-itflow-mcp-state` con `sudoedit`:
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-install -d -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0700 /var/lib/miautrix-itflow-mcp/backups
 install -d -o root -g root -m 0700 /var/backups/miautrix-itflow-mcp
 stopped=0
 restart() { status=$?; trap - EXIT; if (( stopped )); then systemctl start miautrix-itflow-mcp.service || status=$?; fi; exit "$status"; }
 trap restart EXIT
 systemctl stop miautrix-itflow-mcp.service
 stopped=1
-backup="/var/lib/miautrix-itflow-mcp/backups/state-$(date -u +%Y%m%d).sqlite3"
-runuser -u miautrix-itflow-mcp -- sqlite3 /var/lib/miautrix-itflow-mcp/state.sqlite3 ".backup '$backup'"
-test "$(runuser -u miautrix-itflow-mcp -- sqlite3 "$backup" 'PRAGMA integrity_check;')" = ok
-install -o root -g root -m 0600 "$backup" "/var/backups/miautrix-itflow-mcp/$(basename "$backup")"
+runuser -u miautrix-itflow-mcp -- /opt/miautrix-itflow-mcp/current/venv/bin/python -I /usr/local/lib/miautrix-itflow-mcp/database-helper.py backup --state-dir /var/lib/miautrix-itflow-mcp --database /var/lib/miautrix-itflow-mcp/state.sqlite3 --name "scheduled-$(date -u +%Y%m%d).sqlite3"
 ```
 
 Instale y programe el script:
@@ -348,7 +346,7 @@ Contenido del cron:
 15 2 * * * root /usr/local/sbin/backup-miautrix-itflow-mcp-state
 ```
 
-Copie el archivo SQLite a almacenamiento protegido fuera del LXC. Este comando no cifra el archivo; aplique el cifrado del almacenamiento según el procedimiento del owner. Pruebe integridad:
+Copie las copias a almacenamiento protegido fuera del LXC usando el mecanismo de respaldo del owner. Este comando no cifra el archivo; aplique el cifrado del almacenamiento según el procedimiento del owner. El helper emite el SHA256 y comprueba integridad al crear/restaurar una copia.
 
 ```bash
 sudo install -o miautrix-itflow-mcp -g miautrix-itflow-mcp -m 0600 /var/backups/miautrix-itflow-mcp/state-AAAA-MM-DD.sqlite3 /var/lib/miautrix-itflow-mcp/backups/check.sqlite3
