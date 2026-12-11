@@ -326,9 +326,7 @@ async def test_document_listing_charges_transient_response_bytes(monkeypatch) ->
     async def handler(_: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(
-            503, headers={"content-type": "text/plain"}, stream=TransientStream()
-        )
+        return httpx.Response(503, headers={"content-type": "text/plain"}, stream=TransientStream())
 
     async with HttpxITFlowApi(
         settings(), transport=transport_for(handler), jitter=lambda _low, _high: 0

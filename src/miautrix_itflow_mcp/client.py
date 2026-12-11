@@ -450,9 +450,7 @@ class HttpxITFlowApi:
             _MAX_RESPONSE_BYTES if max_bytes is None else min(_MAX_RESPONSE_BYTES, max_bytes)
         )
         try:
-            async for chunk in response.aiter_bytes(
-                chunk_size=min(64 * 1024, response_limit)
-            ):
+            async for chunk in response.aiter_bytes(chunk_size=min(64 * 1024, response_limit)):
                 size += len(chunk)
                 if byte_counter is not None:
                     byte_counter[0] += len(chunk)
