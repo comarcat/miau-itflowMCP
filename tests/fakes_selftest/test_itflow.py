@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
-from tests.fakes.itflow import ENDPOINTS, FakeITFlow
+from tests.fakes.itflow import CREATE_FAILURE, ENDPOINTS, UPDATE_FAILURE, FakeITFlow
 
 from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
 
@@ -273,7 +273,7 @@ async def test_create_and_update_validation_messages_and_silent_ticket_normaliza
                 json={"ticket_id": 1, "client_id": 5, "ticket_subject": "before"},
             )
         ).json()
-        assert nochange["message"] == "No rows changed"
+        assert nochange["message"] == UPDATE_FAILURE
         await c.post(
             "/api/v1/tickets/update.php",
             json={"ticket_id": 1, "client_id": 5, "ticket_details": "b"},
@@ -933,3 +933,92 @@ async def test_round_three_known_unmodelled_fields_raise_with_their_names():
                 "/api/v1/documents/create.php",
                 json={"document_name": "Folder", "document_content": "x", "document_folder_id": 2},
             )
+        with pytest.raises(RuntimeError, match="ticket_invoice_id"):
+            await c.post(
+                "/api/v1/tickets/create.php",
+                json={"ticket_subject": "Invoice", "ticket_invoice_id": 4},
+            )
+
+
+@pytest.mark.anyio
+async def test_round_four_create_without_document_content_uses_php_failure_text():
+    f = FakeITFlow()
+    async with api(f) as c:
+        response = await c.post("/api/v1/documents/create.php", json={"document_name": "Empty"})
+        assert response.status_code == 200
+        assert response.json() == {"success": "False", "message": CREATE_FAILURE}
+
+
+@pytest.mark.anyio
+async def test_round_four_write_clock_ticks_by_second_and_seed_helpers_are_convenient():
+    f = FakeITFlow()
+    client = f.seed_client(name="Imaginary Client")
+    contact = f.seed_contact(client["client_id"], name="Imaginary Contact")
+    agent = f.seed_agent(name="Imaginary Agent")
+    ticket = f.seed_ticket(ticket_client_id=client["client_id"])
+    task = f.seed_task(task_ticket_id=ticket["ticket_id"])
+    approval = f.seed_approval(task["task_id"])
+    reply = f.seed_reply(ticket["ticket_id"], ticket_reply_type="Internal")
+    document = f.seed_document(document_name="Fixture", document_client_id=client["client_id"])
+    template_ticket = {
+        "subject": "Seeded template",
+        "details": "Work",
+        "priority": "High",
+        "agent": agent["user_id"],
+        "tasks": [{"name": "Seeded task", "order": 1}],
+    }
+    f.seed_project_template(42, [template_ticket])
+    assert contact["contact_client_id"] == client["client_id"]
+    assert agent["user_id"] in f.active_users
+    assert approval["approval_status"] == "pending"
+    assert reply["ticket_reply_ticket_id"] == ticket["ticket_id"]
+    assert document["document_id"] > 0
+    assert f.project_templates[42] == [template_ticket]
+    before = ticket["ticket_updated_at"]
+    async with api(f) as c:
+        await c.post(
+            "/api/v1/tickets/update.php",
+            json={
+                "ticket_id": ticket["ticket_id"],
+                "client_id": client["client_id"],
+                "ticket_subject": "Changed",
+            },
+        )
+    assert ticket["ticket_updated_at"] != before
+    assert ticket["ticket_updated_at"] == "2026-12-10 00:00:01"
+
+
+@pytest.mark.anyio
+async def test_round_four_request_log_records_status_and_fault_and_retry_after_is_configurable():
+    f = FakeITFlow()
+    async with api(f) as c:
+        ordinary = await c.get("/api/v1/clients/read.php")
+        assert ordinary.status_code == 200
+        f.inject_fault(ReadEndpoint.CLIENTS, "429", retry_after=7)
+        response = await c.get("/api/v1/clients/read.php")
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "7"
+    assert f.requests[-1]["response_status"] == 429
+    assert f.requests[-1]["fault"] == "429"
+    assert f.requests[-2]["response_status"] == 200
+    assert f.requests[-2]["fault"] is None
+
+
+@pytest.mark.anyio
+async def test_round_four_no_customer_helper_catches_contactless_public_reply():
+    f = FakeITFlow()
+    ticket = f.seed_ticket(ticket_id=1, ticket_client_id=7, ticket_contact_id=0)
+    f.assert_no_customer_contact()
+    async with api(f) as c:
+        await c.post(
+            "/api/v1/ticket_replies/create.php",
+            json={
+                "ticket_id": ticket["ticket_id"],
+                "client_id": 7,
+                "ticket_reply": "Visible",
+                "ticket_reply_type": "Public",
+            },
+        )
+    assert not f.customer_events
+    with pytest.raises(AssertionError, match="public_replies"):
+        f.assert_no_customer_contact()

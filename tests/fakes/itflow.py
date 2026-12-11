@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
 from collections import defaultdict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -33,6 +37,7 @@ TABLES = {
 KEYS = {
     "clients": "client_id",
     "contacts": "contact_id",
+    "users": "user_id",
     "projects": "project_id",
     "tickets": "ticket_id",
     "tasks": "task_id",
@@ -99,7 +104,9 @@ class FakeITFlow:
         self.client_notifications_enabled = client_notifications_enabled
         self.first_response_status_mode = first_response_status_mode
         self.loopback_mode = loopback_mode
-        self.clock = clock or (lambda: datetime(2026, 12, 10, tzinfo=UTC))
+        self._default_clock = clock is None
+        self._clock_value = datetime(2026, 12, 10, tzinfo=UTC)
+        self.clock = clock or (lambda: self._clock_value)
         self.today = self.clock().date().isoformat()
         self.ids: dict[str, int] = defaultdict(int)
         self.calls: dict[str, int] = defaultdict(int)
@@ -182,17 +189,122 @@ class FakeITFlow:
     def seed_task(self, **v: Any) -> dict[str, Any]:
         return self.seed("tasks", **{"task_name": "Fixture task", **v})
 
-    def seed_project_template(self, template_id: int, *, ticket_count: int = 1) -> None:
-        self.project_templates[template_id] = [
-            {
-                "subject": f"Template ticket {i + 1}",
-                "details": "Template details",
-                "priority": "Medium",
-                "agent": 1,
-                "tasks": [],
-            }
-            for i in range(ticket_count)
+    def seed_project_template(
+        self,
+        template_id: int,
+        tickets: list[dict[str, Any]] | None = None,
+        *,
+        ticket_count: int | None = None,
+    ) -> None:
+        if tickets is None:
+            tickets = [
+                {
+                    "subject": f"Template ticket {i + 1}",
+                    "details": "Template details",
+                    "priority": "Medium",
+                    "agent": 1,
+                    "tasks": [],
+                }
+                for i in range(ticket_count if ticket_count is not None else 1)
+            ]
+        self.project_templates[template_id] = deepcopy(tickets)
+
+    def seed_client(
+        self, client_id: int = 0, *, name: str = "Fictional Client", **values: Any
+    ) -> dict[str, Any]:
+        return self.seed("clients", client_id=client_id, client_name=name, **values)
+
+    def seed_contact(
+        self, client_id: int, contact_id: int = 0, *, name: str = "Fictional Contact", **values: Any
+    ) -> dict[str, Any]:
+        return self.seed(
+            "contacts",
+            contact_id=contact_id,
+            contact_client_id=client_id,
+            contact_name=name,
+            **values,
+        )
+
+    def seed_agent(
+        self, user_id: int = 0, *, name: str = "Fictional Agent", active: bool = True, **values: Any
+    ) -> dict[str, Any]:
+        row = self.seed(
+            "users",
+            user_id=user_id,
+            user_name=name,
+            user_type=1,
+            user_status=1 if active else 0,
+            **values,
+        )
+        if active:
+            self.active_users.add(row["user_id"])
+        else:
+            self.active_users.discard(row["user_id"])
+        return row
+
+    def seed_reply(self, ticket_id: int, **values: Any) -> dict[str, Any]:
+        return self.seed("ticket_replies", ticket_reply_ticket_id=ticket_id, **values)
+
+    def seed_approval(self, task_id: int, **values: Any) -> dict[str, Any]:
+        return self.seed(
+            "task_approvals", approval_task_id=task_id, approval_status="pending", **values
+        )
+
+    def seed_document(self, **values: Any) -> dict[str, Any]:
+        return self.seed("documents", **values)
+
+    @asynccontextmanager
+    async def loopback(self) -> AsyncIterator[str]:
+        """Run the ASGI app on localhost and always stop the temporary server."""
+
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.setblocking(False)
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(self.app, log_level="critical", access_log=False))
+        was_loopback = self.loopback_mode
+        self.loopback_mode = True
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            for _ in range(500):
+                if server.started:
+                    break
+                if task.done():
+                    await task
+                await asyncio.sleep(0.01)
+            if not server.started:
+                raise RuntimeError("Fake ITFlow loopback server did not start")
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            if not task.done():
+                await task
+            listener.close()
+            self.loopback_mode = was_loopback
+
+    def assert_no_customer_contact(self) -> None:
+        """Fail if any email, SMS, client document, or public reply can reach a customer."""
+        reached = [
+            event
+            for event in self.customer_events
+            if event.get("kind") in {"email", "sms", "client_visible_document"}
         ]
+        public_replies = [
+            row for row in self.rows["ticket_replies"] if row.get("ticket_reply_type") == "Public"
+        ]
+        visible_documents = [
+            row
+            for row in self.rows["documents"]
+            if row.get("document_client_visible") and _intval(row.get("document_client_id", 0))
+        ]
+        if reached or public_replies or visible_documents:
+            raise AssertionError(
+                "Customer contact occurred: "
+                f"events={reached!r}, public_replies={public_replies!r}, "
+                f"client_documents={visible_documents!r}"
+            )
 
     def inject_fault(
         self,
@@ -203,6 +315,7 @@ class FakeITFlow:
         after: bool = False,
         times: int | None = 1,
         persistent: bool = False,
+        retry_after: int = 30,
     ) -> None:
         path = str(endpoint)
         if path not in ENDPOINTS:
@@ -211,6 +324,8 @@ class FakeITFlow:
             raise ValueError(f"Unknown fault: {fault}")
         if nth < 1:
             raise ValueError("nth must be positive")
+        if retry_after < 0:
+            raise ValueError("retry_after must not be negative")
         if times is not None and times < 1:
             raise ValueError("times must be positive or None")
         if persistent:
@@ -222,6 +337,7 @@ class FakeITFlow:
                 "fault": fault,
                 "after": after,
                 "remaining": times,
+                "retry_after": retry_after,
             }
         )
 
@@ -275,10 +391,12 @@ class FakeITFlow:
     def _now(self) -> str:
         return self.clock().strftime("%Y-%m-%d %H:%M:%S")
 
+    def _advance_write_clock(self) -> None:
+        if self._default_clock:
+            self._clock_value += timedelta(seconds=1)
+
     async def handle(self, request: Request) -> Response:
         path = request.path_params["path"]
-        known = path in ENDPOINTS
-        method = "GET" if path in {e.value for e in ReadEndpoint} else "POST"
         headers = dict(request.headers)
         if "x-api-key" in headers:
             headers["x-api-key"] = "[REDACTED]"
@@ -294,15 +412,34 @@ class FakeITFlow:
         logged_params = dict(params)
         if "api_key" in logged_params:
             logged_params["api_key"] = "[REDACTED]"
-        self.requests.append(
-            {
-                "method": request.method,
-                "path": path,
-                "params": logged_params,
-                "body": deepcopy(body) if isinstance(body, dict) else {},
-                "headers": headers,
-            }
-        )
+        entry = {
+            "method": request.method,
+            "path": path,
+            "params": logged_params,
+            "body": deepcopy(body) if isinstance(body, dict) else {},
+            "headers": headers,
+            "response_status": None,
+            "fault": None,
+        }
+        self.requests.append(entry)
+        try:
+            response = await self._dispatch(request, path, body, params, entry)
+        except Exception:
+            entry["response_status"] = None
+            raise
+        entry["response_status"] = response.status_code
+        return response
+
+    async def _dispatch(
+        self,
+        request: Request,
+        path: str,
+        body: Any,
+        params: dict[str, str],
+        entry: dict[str, Any],
+    ) -> Response:
+        known = path in ENDPOINTS
+        method = "GET" if path in {e.value for e in ReadEndpoint} else "POST"
         if not known:
             return JSONResponse({"success": "False", "message": "Not found"}, status_code=404)
         if request.method != method:
@@ -314,17 +451,20 @@ class FakeITFlow:
         if self.permission_mode:
             return JSONResponse({"success": "False", "message": "Forbidden"}, status_code=403)
         self.calls[path] += 1
+        if method == "POST":
+            self._advance_write_clock()
         rule = next(
             (f for f in self.faults if f["path"] == path and f["at"] <= self.calls[path]), None
         )
         fault = rule["fault"] if rule else None
+        entry["fault"] = fault
         if rule and not rule["after"]:
             self._consume_fault(rule)
             if self.loopback_mode and fault in {"read_timeout", "drop"}:
                 return self._fault_stream(fault)
             if fault == "read_timeout":
                 raise httpx.ReadTimeout("fake read timeout", request=request)
-            response = self._fault(fault, request)
+            response = self._fault(fault, request, rule)
             if response:
                 return response
         if method == "GET":
@@ -341,7 +481,7 @@ class FakeITFlow:
                 )
             if self.loopback_mode and fault in {"read_timeout", "drop"}:
                 return self._fault_stream(fault)
-            response = self._fault(fault, request)
+            response = self._fault(fault, request, rule)
             if response:
                 return response
         if fault == "read_timeout":
@@ -364,7 +504,9 @@ class FakeITFlow:
             if rule["remaining"] <= 0:
                 self.faults.remove(rule)
 
-    def _fault(self, fault: str, request: Request) -> Response | None:
+    def _fault(
+        self, fault: str, request: Request, rule: dict[str, Any] | None = None
+    ) -> Response | None:
         if fault == "connect_timeout":
             raise httpx.ConnectTimeout("fake connect timeout", request=request)
         if fault == "drop":
@@ -375,7 +517,7 @@ class FakeITFlow:
             return JSONResponse(
                 {"success": "False", "message": "Rate limited"},
                 status_code=429,
-                headers={"Retry-After": "30"},
+                headers={"Retry-After": str((rule or {}).get("retry_after", 30))},
             )
         if fault in {"401", "403", "404"}:
             return JSONResponse({"success": "False", "message": "Rejected"}, status_code=int(fault))
@@ -668,6 +810,7 @@ class FakeITFlow:
                 "ticket_category",
                 "ticket_ccs",
                 "ticket_template_fill_ins",
+                "ticket_invoice_id",
             },
             WriteEndpoint.TICKETS_UPDATE: {
                 "ticket_asset_id",
@@ -676,6 +819,7 @@ class FakeITFlow:
                 "ticket_vendor_ticket_id",
                 "ticket_project_phase_id",
                 "ticket_category",
+                "ticket_invoice_id",
             },
             WriteEndpoint.DOCUMENTS_CREATE: {"document_folder_id"},
             WriteEndpoint.DOCUMENTS_UPDATE: {"document_folder_id"},
@@ -1068,7 +1212,7 @@ class FakeITFlow:
             fields["ticket_project_id"] = project_id
         fields = {k: v for k, v in fields.items() if row.get(k) != v}
         if not fields:
-            return self._fail("No rows changed")
+            return self._fail(UPDATE_FAILURE)
         row.update(fields)
         row["ticket_updated_at"] = self._now()
         return self._updated(), 200
@@ -1348,7 +1492,7 @@ class FakeITFlow:
         name = str(b.get("document_name", ""))
         content = str(b.get("document_markdown", b.get("document_content", "")))
         if not name.strip() or not content.strip():
-            return self._fail("Document name and content are required.")
+            return self._fail(CREATE_FAILURE)
         cid = _intval(b.get("client_id", 0))
         row = self._insert(
             "documents",

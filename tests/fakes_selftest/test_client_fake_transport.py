@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import socket
 from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 from tests.fakes.itflow import FakeITFlow
 
 from miautrix_itflow_mcp.client import HttpxITFlowApi
@@ -66,20 +64,10 @@ async def test_httpx_client_connection_refused_is_retryable() -> None:
 
 @pytest.mark.anyio
 async def test_httpx_client_over_loopback_and_real_post_commit_read_timeout() -> None:
-    fake = FakeITFlow(loopback_mode=True)
-    fake.seed("clients", client_id=17, client_name="Imaginary")
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    port = listener.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(fake.app, log_level="critical", access_log=False))
-    server_task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            await asyncio.sleep(0.01)
-        async with HttpxITFlowApi(config(f"http://127.0.0.1:{port}")) as api:
+    fake = FakeITFlow()
+    fake.seed_client(client_id=17, name="Imaginary")
+    async with fake.loopback() as url:
+        async with HttpxITFlowApi(config(url)) as api:
             assert await api.read(ReadEndpoint.CLIENTS) == [
                 {"client_id": 17, "client_name": "Imaginary"}
             ]
@@ -98,6 +86,4 @@ async def test_httpx_client_over_loopback_and_real_post_commit_read_timeout() ->
         assert len(fake.requests) == 4
         assert any(row.get("ticket_subject") == "Committed" for row in fake.rows["tickets"])
         assert any(row.get("ticket_subject") == "Dropped" for row in fake.rows["tickets"])
-    finally:
-        server.should_exit = True
-        await server_task
+    assert fake.loopback_mode is False
