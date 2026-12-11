@@ -18,8 +18,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_FILE_IO_FUNCTIONS = {
-    "_actions_for_install",
-    "_owner_action",
     "_install",
     "_configure",
     "_upgrade",
@@ -964,7 +962,9 @@ def test_filesystem_calls_are_routed_through_system() -> None:
         def visit_Call(self, node: ast.Call) -> None:
             if not self.system_class and isinstance(node.func, ast.Attribute):
                 name = node.func.attr
-                via_system = isinstance(node.func.value, ast.Name) and node.func.value.id == "system"
+                via_system = (
+                    isinstance(node.func.value, ast.Name) and node.func.value.id == "system"
+                )
                 is_string_replace = (
                     name == "replace"
                     and self.function == "resolve"

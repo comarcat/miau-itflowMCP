@@ -202,6 +202,16 @@ class System:
     def external_files(self, directory: Path, pattern: str) -> list[Path]:
         return list(directory.glob(pattern))
 
+    def make_directory(
+        self,
+        path: Path,
+        *,
+        parents: bool = True,
+        exist_ok: bool = True,
+        mode: int = 0o755,
+    ) -> None:
+        self.paths.resolve(path).mkdir(parents=parents, exist_ok=exist_ok, mode=mode)
+
     def path_exists(self, path: Path) -> bool:
         return path.exists()
 
@@ -812,9 +822,7 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
             old = system.snapshot([path])
             return Action(
                 f"create {path}",
-                lambda: system.paths.resolve(path).mkdir(
-                    parents=True, exist_ok=True, mode=permissions
-                ),
+                lambda: system.make_directory(path, parents=True, exist_ok=True, mode=permissions),
                 lambda: system.restore_snapshot(old),
                 {"type": "snapshot", "state": old},
             )
@@ -833,13 +841,13 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
     server_env = paths.etc / "server.env"
     if system.read(server_env) is None:
         example = bundle / "server.env.example"
-        if not example.is_file():
+        if not system.external_file_exists(example):
             raise DeployError("Bundle server.env.example is missing.")
-        actions.append(_file_action(system, server_env, example.read_bytes(), 0o640))
+        actions.append(_file_action(system, server_env, system.read_external(example), 0o640))
 
     def build_release() -> None:
         target = paths.resolve(release_path)
-        target.mkdir(parents=True, exist_ok=False)
+        system.make_directory(release_path, parents=True, exist_ok=False)
         result = system.run(["python3", "-m", "venv", str(target / "venv")])
         if result.returncode:
             raise DeployError("Could not create release virtual environment.")
@@ -882,7 +890,9 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
     actions.append(_file_action(system, paths.wrapper, _check_wrapper().encode(), 0o755))
     actions.append(_file_action(system, paths.isolation, _isolation_program().encode(), 0o755))
     helper_file = bundle / "database_helper.py"
-    actions.append(_file_action(system, paths.database_helper, helper_file.read_bytes(), 0o755))
+    actions.append(
+        _file_action(system, paths.database_helper, system.read_external(helper_file), 0o755)
+    )
     actions.append(
         Action(
             "initialize service-owned database backup directory",
@@ -891,7 +901,7 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
             {"type": "database-backup-directory"},
         )
     )
-    bundle_digest = hashlib.sha256((bundle / "SHA256SUMS").read_bytes()).hexdigest().encode()
+    bundle_digest = hashlib.sha256(system.read_external(bundle / "SHA256SUMS")).hexdigest().encode()
     actions.append(_file_action(system, release_path / ".bundle-sha256", bundle_digest, 0o444))
     candidate_unit = paths.resolve(paths.unit)
     actions.append(
