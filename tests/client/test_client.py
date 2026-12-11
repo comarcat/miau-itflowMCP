@@ -837,3 +837,19 @@ async def test_read_all_has_one_overall_timeout_budget() -> None:
     assert caught.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
     assert caught.value.retryable
     assert elapsed < 0.9
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("field", ["count", "insert_id"])
+async def test_write_rejects_signed_64_bit_overflow(field: str) -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        payload: dict[str, Any] = {"success": True, "count": 1}
+        if field == "count":
+            payload["count"] = 2**63
+        else:
+            payload["data"] = [{"insert_id": 2**63}]
+        return httpx.Response(200, json=payload)
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(UpstreamUncertain):
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "safe"})
