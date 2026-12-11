@@ -1,0 +1,1598 @@
+#!/usr/bin/env python3
+"""Transactional deployment for miautrix-itflow-mcp (Python 3.12+, stdlib only)."""
+# ruff: noqa: E501, S603, T201
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import hashlib
+import importlib
+import ipaddress
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import typing
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path, PurePosixPath
+
+
+class DeployError(RuntimeError):
+    """A deployment operation failed safely."""
+
+
+_BASE_PATH = PurePosixPath("/opt/miautrix-itflow-mcp")
+_ETC_PATH = PurePosixPath("/etc/miautrix-itflow-mcp")
+_STATE_PATH = PurePosixPath("/var/lib/miautrix-itflow-mcp")
+_METADATA_PATH = PurePosixPath("/var/lib/miautrix-itflow-mcp-deploy")
+_UNIT_PATH = PurePosixPath("/etc/systemd/system/miautrix-itflow-mcp.service")
+_DROPIN_PATH = PurePosixPath(
+    "/etc/systemd/system/miautrix-itflow-mcp.service.d/10-miautrix-deploy.conf"
+)
+_WRAPPER_PATH = PurePosixPath("/usr/local/sbin/miautrix-itflow-mcp-check")
+_ISOLATION_PATH = PurePosixPath("/usr/local/lib/miautrix-itflow-mcp/check-isolation.py")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Paths:
+    """Filesystem layout; tests inject an isolated root directory."""
+
+    root: Path = Path("/")
+    base: Path = _BASE_PATH  # type: ignore[assignment]
+    etc: Path = _ETC_PATH  # type: ignore[assignment]
+    state: Path = _STATE_PATH  # type: ignore[assignment]
+    metadata: Path = _METADATA_PATH  # type: ignore[assignment]
+    unit: Path = _UNIT_PATH  # type: ignore[assignment]
+    dropin: Path = _DROPIN_PATH  # type: ignore[assignment]
+    wrapper: Path = _WRAPPER_PATH  # type: ignore[assignment]
+    isolation: Path = _ISOLATION_PATH  # type: ignore[assignment]
+
+    def resolve(self, path: Path) -> Path:
+        """Map an absolute production path below the injected test root."""
+        posix_path = PurePosixPath(str(path).replace("\\", "/"))
+        if not posix_path.is_absolute():
+            raise DeployError(f"Deployment path must be absolute: {path}")
+        return self.root.joinpath(*posix_path.relative_to("/").parts)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Result:
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+class System:
+    """Only boundary for process and filesystem access."""
+
+    def __init__(self, paths: Paths) -> None:
+        self.paths = paths
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        input_text: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Result:
+        if not argv or any(not isinstance(arg, str) for arg in argv):
+            raise DeployError("Commands must be non-empty argument lists.")
+        try:
+            proc = subprocess.run(
+                list(argv),
+                input=input_text,
+                env=None if env is None else os.environ | dict(env),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise DeployError(f"Could not run {argv[0]}.") from exc
+        return Result(proc.returncode, proc.stdout, proc.stderr)
+
+    def read(self, path: Path) -> bytes | None:
+        target = self.paths.resolve(path)
+        try:
+            return target.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def read_external(self, path: Path) -> bytes:
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            raise DeployError("A supplied deployment input file cannot be read.") from exc
+
+    def path_exists(self, path: Path) -> bool:
+        return path.exists()
+
+    def is_file(self, path: Path) -> bool:
+        return path.is_file()
+
+    def is_dir(self, path: Path) -> bool:
+        return path.is_dir()
+
+    def write_atomic(self, path: Path, data: bytes, mode: int = 0o644) -> None:
+        target = self.paths.resolve(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.parent == self.paths.resolve(self.paths.metadata):
+            os.chmod(target.parent, 0o700)
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temp, mode)
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def chown(self, path: Path, user: str, group: str) -> None:
+        chown = getattr(os, "chown", None)
+        if chown is None:
+            raise DeployError("Changing ownership is not supported on this platform.")
+        target = self.paths.resolve(path)
+        pwd_module = importlib.import_module("pwd")
+        grp_module = importlib.import_module("grp")
+        chown(
+            target,
+            pwd_module.getpwnam(user).pw_uid,
+            grp_module.getgrnam(group).gr_gid,
+            follow_symlinks=False,
+        )
+
+    def chmod(self, path: Path, mode: int) -> None:
+        os.chmod(self.paths.resolve(path), mode, follow_symlinks=False)
+
+    def symlink_swap(self, link: Path, target: Path) -> None:
+        link_path = self.paths.resolve(link)
+        target_path = self.paths.resolve(target)
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        temp = link_path.with_name(f".{link_path.name}.{os.getpid()}.next")
+        temp.unlink(missing_ok=True)
+        temp.symlink_to(os.path.relpath(target_path, link_path.parent))
+        os.replace(temp, link_path)
+
+    def remove_tree(self, path: Path) -> None:
+        target = self.paths.resolve(path)
+
+        def writable(function: Callable[..., object], name: str, error: object) -> None:
+            del error
+            os.chmod(name, 0o700)
+            function(name)
+
+        if target.exists():
+            shutil.rmtree(target, onerror=writable)
+
+    def user_exists(self, username: str) -> bool:
+        return self.run(["getent", "passwd", username]).returncode == 0
+
+    def now(self) -> float:
+        return time.time()
+
+    def snapshot(self, paths: Sequence[Path]) -> dict[str, object]:
+        values: dict[str, object] = {}
+        for path in paths:
+            target = self.paths.resolve(path)
+            if target.is_symlink():
+                values[str(path)] = {"type": "symlink", "target": os.readlink(target)}
+            elif target.is_file():
+                info = target.stat(follow_symlinks=False)
+                values[str(path)] = {
+                    "type": "file",
+                    "data": target.read_bytes().hex(),
+                    "mode": stat.S_IMODE(info.st_mode),
+                    "uid": info.st_uid,
+                    "gid": info.st_gid,
+                    "owner": getattr(self, "owners", {}).get(str(path)),
+                }
+            elif target.exists():
+                info = target.stat(follow_symlinks=False)
+                values[str(path)] = {
+                    "type": "directory",
+                    "mode": stat.S_IMODE(info.st_mode),
+                    "uid": info.st_uid,
+                    "gid": info.st_gid,
+                    "owner": getattr(self, "owners", {}).get(str(path)),
+                }
+            else:
+                values[str(path)] = {"type": "missing"}
+        return values
+
+    def restore_snapshot(self, snapshot: Mapping[str, object]) -> None:
+        for raw_path, raw_state in snapshot.items():
+            path = Path(raw_path)
+            target = self.paths.resolve(path)
+            state = typing.cast(dict[str, object], raw_state)
+            kind = state["type"]
+            owners = getattr(self, "owners", None)
+            if owners is not None:
+                owner = state.get("owner")
+                if owner is None:
+                    owners.pop(raw_path, None)
+                else:
+                    owners[raw_path] = tuple(typing.cast(list[str] | tuple[str, str], owner))
+            if kind == "missing":
+                if target.is_dir() and not target.is_symlink():
+                    self.remove_tree(path)
+                else:
+                    if target.exists() and not target.is_symlink():
+                        target.chmod(target.stat().st_mode | stat.S_IWUSR)
+                    target.unlink(missing_ok=True)
+            elif kind == "file":
+                self.write_atomic(
+                    path,
+                    bytes.fromhex(typing.cast(str, state["data"])),
+                    int(typing.cast(int, state["mode"])),
+                )
+                if hasattr(os, "chown"):
+                    os.chown(
+                        target,
+                        typing.cast(int, state.get("uid", -1)),
+                        typing.cast(int, state.get("gid", -1)),
+                        follow_symlinks=False,
+                    )
+            elif kind == "symlink":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temp = target.with_name(f".{target.name}.restore")
+                temp.unlink(missing_ok=True)
+                temp.symlink_to(typing.cast(str, state["target"]))
+                os.replace(temp, target)
+            elif kind == "directory":
+                target.mkdir(parents=True, exist_ok=True)
+                os.chmod(target, int(typing.cast(int, state.get("mode", 0o755))))
+                if hasattr(os, "chown"):
+                    os.chown(
+                        target,
+                        typing.cast(int, state.get("uid", -1)),
+                        typing.cast(int, state.get("gid", -1)),
+                        follow_symlinks=False,
+                    )
+
+
+class FakeSystem(System):
+    """Filesystem-backed system double with deterministic systemd and failure injection."""
+
+    def __init__(self, paths: Paths) -> None:
+        super().__init__(paths)
+        self.calls: list[tuple[str, ...]] = []
+        self.units_loaded = False
+        self.active = False
+        self.fail_command: str | None = None
+        self.fail_after_mutation = False
+        self.undo_fail = False
+        self.user_present = False
+        self.fail_action_at: int | None = None
+        self.fail_mid_action_at: int | None = None
+        self.action_count = 0
+        self.owners: dict[str, tuple[str, str]] = {}
+
+    def before_action(self, index: int) -> None:
+        self.action_count = index
+        if self.fail_action_at == index:
+            raise DeployError("Injected before-action failure.")
+
+    def after_action(self, index: int) -> None:
+        if self.fail_mid_action_at == index:
+            raise DeployError("Injected mid-action failure.")
+
+    def chown(self, path: Path, user: str, group: str) -> None:
+        self.owners[str(path)] = (user, group)
+
+    def chmod(self, path: Path, mode: int) -> None:
+        target = self.paths.resolve(path)
+        if target.exists():
+            os.chmod(target, mode)
+
+    def user_exists(self, username: str) -> bool:
+        return username == "root" or (username == "miautrix-itflow-mcp" and self.user_present)
+
+    def symlink_swap(self, link: Path, target: Path) -> None:
+        marker = b"FAKE-SYMLINK:" + str(target).encode("utf-8")
+        self.write_atomic(link, marker, 0o600)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        input_text: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Result:
+        del input_text, env
+        call = tuple(argv)
+        self.calls.append(call)
+        command = Path(argv[0]).name
+        if command == self.fail_command:
+            if self.fail_after_mutation and command == "systemctl" and "start" in argv:
+                self.active = True
+            return Result(1, stderr="injected command failure")
+        if command == "systemctl":
+            if "daemon-reload" in argv:
+                self.units_loaded = self.paths.resolve(self.paths.unit).is_file()
+            elif "stop" in argv:
+                self.active = False
+            elif "start" in argv or "restart" in argv:
+                if not self.units_loaded or self.fail_after_mutation:
+                    return Result(1, stderr="unit failed to start")
+                self.active = True
+            elif "is-active" in argv:
+                return Result(0 if self.active else 3)
+        elif command == "getent":
+            return Result(0 if self.user_present or argv[-1] == "root" else 2)
+        elif command == "useradd":
+            self.user_present = True
+            return Result(0)
+        elif command == "userdel":
+            self.user_present = False
+            return Result(0)
+        elif command == "python3" and len(argv) >= 4 and argv[1:3] == ["-m", "venv"]:
+            venv = Path(argv[3])
+            (venv / "bin").mkdir(parents=True, exist_ok=True)
+            (venv / "bin/pip").write_text("#!/bin/sh\n", encoding="utf-8")
+        elif command == "pip" and "install" in argv:
+            executable = Path(argv[0]).parent / "miautrix-itflow-mcp"
+            executable.write_text("#!/bin/sh\n", encoding="utf-8")
+            executable.chmod(0o755)
+        return Result(0)
+
+    def write_atomic(self, path: Path, data: bytes, mode: int = 0o644) -> None:
+        super().write_atomic(path, data, mode)
+        if self.fail_after_mutation:
+            self.fail_after_mutation = False
+            raise DeployError("Injected after-write failure.")
+
+
+@dataclasses.dataclass(slots=True)
+class Action:
+    name: str
+    apply: Callable[[], None]
+    undo: Callable[[], None]
+    recovery: dict[str, object]
+
+
+class Runner:
+    """Write-ahead action journal and reverse-order, best-effort undo."""
+
+    def __init__(self, system: System, journal: Path) -> None:
+        self.system = system
+        self.journal = journal
+        self.applied: list[Action] = []
+        self.undo_errors: list[str] = []
+        self.initial_active: bool | None = None
+
+    def _journal(self, operation: str, actions: Sequence[Action], active: int | None) -> None:
+        if self.initial_active is None:
+            self.initial_active = (
+                self.system.run(
+                    ["systemctl", "is-active", "--quiet", "miautrix-itflow-mcp.service"]
+                ).returncode
+                == 0
+            )
+        payload = {
+            "operation": operation,
+            "time": self.system.now(),
+            "active_action": active,
+            "service_was_active": self.initial_active,
+            "actions": [{"name": a.name, "recovery": a.recovery} for a in actions],
+        }
+        self.system.write_atomic(self.journal, json.dumps(payload, sort_keys=True).encode(), 0o600)
+
+    def execute(self, operation: str, actions: Sequence[Action], *, dry_run: bool = False) -> None:
+        if dry_run:
+            for action in actions:
+                print(f"Would {action.name}")
+            return
+        old_term = signal.getsignal(signal.SIGTERM)
+
+        def interrupt(_signum: int, _frame: object) -> None:
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, interrupt)
+        try:
+            self._journal(operation, actions, None)
+            for index, action in enumerate(actions):
+                self._journal(operation, actions, index)
+                # Add before apply so the half-completed action is always undone.
+                self.applied.append(action)
+                before = getattr(self.system, "before_action", None)
+                if before is not None:
+                    before(index)
+                action.apply()
+                after = getattr(self.system, "after_action", None)
+                if after is not None:
+                    after(index)
+                self._journal(operation, actions, index + 1)
+            self.system.paths.resolve(self.journal).unlink(missing_ok=True)
+        except (Exception, KeyboardInterrupt) as exc:
+            action_name = self.applied[-1].name if self.applied else "journal"
+            errors = self.undo() if self.applied else []
+            detail = f"{operation} failed at {action_name}: {exc}"
+            if errors:
+                detail += "; undo failures: " + "; ".join(errors)
+            else:
+                self.system.paths.resolve(self.journal).unlink(missing_ok=True)
+            raise DeployError(detail) from exc
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+
+    def undo(self) -> list[str]:
+        errors: list[str] = []
+        for action in reversed(self.applied):
+            try:
+                action.undo()
+            except Exception as exc:  # keep restoring other state
+                errors.append(f"{action.name}: {exc}")
+        self.applied.clear()
+        return errors
+
+
+def _strict_env(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not path.exists():
+        return result
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if (
+            not sep
+            or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key)
+            or any(c in value for c in "'\"`$\\")
+        ):
+            raise DeployError(f"Invalid environment syntax in {path}.")
+        result[key] = value
+    return result
+
+
+def _host(bind: str) -> str:
+    return f"[{bind}]" if ":" in bind and not bind.startswith("[") else bind
+
+
+def _validate_lan_values(bind: str, sources: str) -> None:
+    try:
+        address = ipaddress.ip_address(bind)
+    except ValueError as exc:
+        raise DeployError("LAN bind must be one specific private IP address.") from exc
+    private_networks = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("fc00::/7"),
+    )
+    if (
+        address.is_loopback
+        or address.is_link_local
+        or address.is_unspecified
+        or not any(
+            network.version == address.version and address in network
+            for network in private_networks
+        )
+    ):
+        raise DeployError("LAN bind must be a private unicast IP address.")
+    for value in sources.split(","):
+        try:
+            network = ipaddress.ip_network(value.strip(), strict=True)
+        except ValueError as exc:
+            raise DeployError(
+                "MCP_ALLOWED_SOURCES must contain strict private CIDR values."
+            ) from exc
+        is_loopback = network.is_loopback
+        if network.version != address.version or not (
+            is_loopback
+            or any(
+                allowed.version == network.version and network.subnet_of(allowed)
+                for allowed in private_networks
+            )
+        ):
+            raise DeployError("MCP_ALLOWED_SOURCES contains a public or mismatched network.")
+        if not is_loopback and network.prefixlen < (16 if network.version == 4 else 48):
+            raise DeployError("MCP_ALLOWED_SOURCES network is wider than the supported prefix.")
+
+
+def _check_openssl(system: System, argv: Sequence[str]) -> None:
+    result = system.run(argv)
+    if result.returncode:
+        raise DeployError(f"TLS validation failed: {Path(argv[1]).name}.")
+
+
+def _health_url(env: Mapping[str, str]) -> tuple[str, Path | None]:
+    bind = env.get("MCP_BIND", "127.0.0.1")
+    port = env.get("MCP_PORT", "8765")
+    tls = bool(env.get("MCP_TLS_CERT_FILE") and env.get("MCP_TLS_KEY_FILE"))
+    cert = Path(env["MCP_TLS_CERT_FILE"]) if tls else None
+    ca = cert.parent / "client-ca.pem" if cert is not None else None
+    return f"{'https' if tls else 'http'}://{_host(bind)}:{port}/healthz", ca
+
+
+def _health(system: System, env: Mapping[str, str]) -> None:
+    url, ca = _health_url(env)
+    args = ["curl", "--fail", "--silent", "--max-time", "2"]
+    if ca is not None:
+        args += ["--cacert", str(ca)]
+    args.append(url)
+    for _ in range(30):
+        if (
+            system.run(
+                ["systemctl", "is-active", "--quiet", "miautrix-itflow-mcp.service"]
+            ).returncode
+            == 0
+        ) and system.run(args).returncode == 0:
+            return
+        time.sleep(1)
+    raise DeployError("Service failed its bounded health and stability check.")
+
+
+def _check_release_name(name: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+        raise DeployError("Unsafe release name.")
+
+
+def _resolved_release(paths: Paths, system: System, name: str) -> Path:
+    _check_release_name(name)
+    releases = paths.resolve(paths.base / "releases")
+    release = (releases / name).resolve(strict=True)
+    if release.parent != releases or not release.is_dir():
+        raise DeployError("Release path escapes releases directory.")
+    return paths.base / "releases" / name
+
+
+def _file_action(system: System, path: Path, content: bytes, mode: int) -> Action:
+    old = system.snapshot([path])
+
+    def apply() -> None:
+        system.write_atomic(path, content, mode)
+
+    def undo() -> None:
+        system.restore_snapshot(old)
+
+    return Action(f"write {path}", apply, undo, {"type": "snapshot", "state": old})
+
+
+def _owner_action(system: System, path: Path, user: str, group: str, mode: int) -> Action:
+    old = system.snapshot([path])
+
+    def apply() -> None:
+        system.chown(path, user, group)
+        system.chmod(path, mode)
+
+    def undo() -> None:
+        system.restore_snapshot(old)
+
+    return Action(
+        f"set owner and mode for {path}",
+        apply,
+        undo,
+        {"type": "snapshot", "state": old},
+    )
+
+
+def _snapshot_action(
+    system: System, paths: Sequence[Path], after_restore: Callable[[], None] | None = None
+) -> Action:
+    old = system.snapshot(paths)
+
+    def noop() -> None:
+        return
+
+    def undo() -> None:
+        system.restore_snapshot(old)
+        if after_restore is not None:
+            after_restore()
+
+    return Action(
+        "save pre-operation state",
+        noop,
+        undo,
+        {"type": "snapshot", "state": old},
+    )
+
+
+def _load_bundle(bundle: Path) -> tuple[list[Path], Path]:
+    sums = bundle / "SHA256SUMS"
+    if not sums.is_file():
+        raise DeployError("Bundle SHA256SUMS is missing.")
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        digest, _, name = line.partition("  ")
+        candidate = (bundle / name).resolve()
+        if candidate.parent != bundle.resolve() and bundle.resolve() not in candidate.parents:
+            raise DeployError("Bundle checksum path escapes its directory.")
+        if not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
+            raise DeployError(f"Bundle checksum failed for {name}.")
+    wheels = list(bundle.glob("*.whl"))
+    requirements = bundle / "requirements.txt"
+    if len(wheels) != 1 or not requirements.is_file() or not (bundle / "wheelhouse").is_dir():
+        raise DeployError(
+            "Bundle requires one application wheel, requirements.txt and wheelhouse/."
+        )
+    target_file = bundle / "TARGET"
+    if not target_file.is_file():
+        raise DeployError("Bundle TARGET manifest is missing.")
+    target = dict(
+        line.split("=", 1)
+        for line in target_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    machine = platform.machine()
+    arch_map = {
+        "AMD64": "x86_64",
+        "x86_64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+    }
+    expected_arch = arch_map.get(machine, machine)
+    if target.get("python") != "3.13" or target.get("architecture") != expected_arch:
+        raise DeployError("Bundle requires a different Python version or CPU architecture.")
+    return wheels, requirements
+
+
+def _systemd_unit(release: Path) -> bytes:
+    executable = release / "venv/bin/miautrix-itflow-mcp"
+    return f"""[Unit]
+Description=Miautrix ITFlow MCP
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=miautrix-itflow-mcp
+Group=miautrix-itflow-mcp
+WorkingDirectory=/var/lib/miautrix-itflow-mcp
+EnvironmentFile=/etc/miautrix-itflow-mcp/server.env
+EnvironmentFile=-/etc/miautrix-itflow-mcp/deploy.env
+ExecStart={executable} run
+ExecStartPre=/usr/local/lib/miautrix-itflow-mcp/check-isolation.py
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=45
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+InaccessiblePaths=/run/mysqld
+ReadWritePaths=/var/lib/miautrix-itflow-mcp
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+""".encode()
+
+
+def _actions_for_install(system: System, bundle: Path, release: str) -> list[Action]:
+    paths = system.paths
+    wheels, requirements = _load_bundle(bundle)
+    release_path = paths.base / "releases" / release
+    state_paths = [
+        paths.base / "current",
+        paths.unit,
+        paths.dropin,
+        paths.etc / "deploy.env",
+        paths.metadata,
+    ]
+    actions = [
+        _snapshot_action(
+            system,
+            state_paths,
+            lambda: system.run(["systemctl", "daemon-reload"]),
+        )
+    ]
+    if not system.user_exists("miautrix-itflow-mcp"):
+
+        def create_user() -> None:
+            _checked(
+                system,
+                [
+                    "useradd",
+                    "--system",
+                    "--user-group",
+                    "--home",
+                    str(paths.state),
+                    "--no-create-home",
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    "miautrix-itflow-mcp",
+                ],
+            )
+
+        def remove_user() -> None:
+            if system.user_exists("miautrix-itflow-mcp"):
+                _checked(system, ["userdel", "miautrix-itflow-mcp"])
+
+        actions.append(
+            Action(
+                "create service user",
+                create_user,
+                remove_user,
+                {"type": "user", "name": "miautrix-itflow-mcp"},
+            )
+        )
+    for directory, mode in (
+        (paths.base, 0o755),
+        (paths.base / "releases", 0o755),
+        (paths.unit.parent, 0o755),
+        (paths.dropin.parent, 0o755),
+        (paths.wrapper.parent, 0o755),
+        (paths.isolation.parent, 0o755),
+        (paths.etc, 0o710),
+        (paths.state, 0o700),
+        (paths.metadata, 0o700),
+    ):
+
+        def make_dir(path: Path = directory, permissions: int = mode) -> Action:
+            old = system.snapshot([path])
+            return Action(
+                f"create {path}",
+                lambda: system.paths.resolve(path).mkdir(
+                    parents=True, exist_ok=True, mode=permissions
+                ),
+                lambda: system.restore_snapshot(old),
+                {"type": "snapshot", "state": old},
+            )
+
+        actions.append(make_dir())
+    actions.append(_owner_action(system, paths.etc, "root", "miautrix-itflow-mcp", 0o710))
+    actions.append(
+        _owner_action(system, paths.state, "miautrix-itflow-mcp", "miautrix-itflow-mcp", 0o700)
+    )
+    for secret_path in (paths.etc / "itflow-api-key", paths.etc / "identities.toml"):
+        if system.read(secret_path) is None:
+            actions.append(_file_action(system, secret_path, b"", 0o600))
+        actions.append(
+            _owner_action(system, secret_path, "miautrix-itflow-mcp", "miautrix-itflow-mcp", 0o600)
+        )
+    server_env = paths.etc / "server.env"
+    if system.read(server_env) is None:
+        example = bundle / "server.env.example"
+        if not example.is_file():
+            raise DeployError("Bundle server.env.example is missing.")
+        actions.append(_file_action(system, server_env, example.read_bytes(), 0o640))
+
+    def build_release() -> None:
+        target = paths.resolve(release_path)
+        target.mkdir(parents=True, exist_ok=False)
+        result = system.run(["python3", "-m", "venv", str(target / "venv")])
+        if result.returncode:
+            raise DeployError("Could not create release virtual environment.")
+        pip = str(target / "venv/bin/pip")
+        result = system.run(
+            [
+                pip,
+                "install",
+                "--no-index",
+                "--find-links",
+                str(bundle / "wheelhouse"),
+                "--require-hashes",
+                "--only-binary=:all:",
+                "-r",
+                str(requirements),
+            ]
+        )
+        if result.returncode:
+            raise DeployError("Offline dependency installation failed.")
+        result = system.run([pip, "install", "--no-index", "--no-deps", str(wheels[0])])
+        if result.returncode:
+            raise DeployError("Application wheel installation failed.")
+
+    def remove_release() -> None:
+        system.remove_tree(release_path)
+
+    actions.append(
+        Action(
+            f"build release {release}",
+            build_release,
+            remove_release,
+            {"type": "remove", "path": str(release_path)},
+        )
+    )
+    unit = _systemd_unit(release_path)
+    actions.append(_file_action(system, paths.unit, unit, 0o644))
+    deploy_env = b"MCP_BIND=127.0.0.1\nMCP_ALLOWED_SOURCES=\n"
+    if system.read(paths.etc / "deploy.env") is None:
+        actions.append(_file_action(system, paths.etc / "deploy.env", deploy_env, 0o640))
+    actions.append(_file_action(system, paths.wrapper, _check_wrapper().encode(), 0o755))
+    actions.append(_file_action(system, paths.isolation, _isolation_program().encode(), 0o755))
+    bundle_digest = hashlib.sha256((bundle / "SHA256SUMS").read_bytes()).hexdigest().encode()
+    actions.append(_file_action(system, release_path / ".bundle-sha256", bundle_digest, 0o444))
+    candidate_unit = paths.resolve(paths.unit)
+    actions.append(
+        Action(
+            "verify candidate unit",
+            lambda: _checked(system, ["systemd-analyze", "verify", str(candidate_unit)]),
+            lambda: None,
+            {"type": "noop"},
+        )
+    )
+    old_link = system.snapshot([paths.base / "current"])
+    actions.append(
+        Action(
+            "activate release",
+            lambda: system.symlink_swap(paths.base / "current", release_path),
+            lambda: system.restore_snapshot(old_link),
+            {"type": "snapshot", "state": old_link},
+        )
+    )
+    actions.append(
+        Action(
+            "reload systemd manager",
+            lambda: _checked(system, ["systemctl", "daemon-reload"]),
+            lambda: None,
+            {"type": "noop"},
+        )
+    )
+    return actions
+
+
+def _check_wrapper() -> str:
+    return """#!/usr/bin/python3
+import subprocess
+raise SystemExit(subprocess.run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--property=User=miautrix-itflow-mcp", "--property=Group=miautrix-itflow-mcp", "--property=EnvironmentFile=/etc/miautrix-itflow-mcp/server.env", "--property=EnvironmentFile=-/etc/miautrix-itflow-mcp/deploy.env", "/opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp", "check"], check=False).returncode)
+"""
+
+
+def _isolation_program() -> str:
+    return """#!/usr/bin/python3
+import os, socket, sys
+config, uploads, socket_dir = sys.argv[1:4]
+try:
+    open(config, "rb").close()
+    raise SystemExit("ITFlow config is accessible")
+except PermissionError:
+    pass
+try:
+    os.listdir(uploads)
+    raise SystemExit("ITFlow uploads are accessible")
+except (PermissionError, FileNotFoundError):
+    pass
+try:
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(os.path.join(socket_dir, "mysqld.sock"))
+    raise SystemExit("MariaDB socket is accessible")
+except (PermissionError, FileNotFoundError):
+    pass
+except ConnectionRefusedError:
+    raise SystemExit("MariaDB socket path is accessible")
+"""
+
+
+def _service_active(system: System) -> bool:
+    return (
+        system.run(["systemctl", "is-active", "--quiet", "miautrix-itflow-mcp.service"]).returncode
+        == 0
+    )
+
+
+def _service_action(system: System, was_active: bool, command: str) -> Action:
+    def run(desired: str) -> None:
+        result = system.run(["systemctl", desired, "miautrix-itflow-mcp.service"])
+        if result.returncode:
+            raise DeployError(f"systemctl {desired} failed.")
+
+    return Action(
+        f"systemd {command}",
+        lambda: run(command),
+        lambda: run("start" if was_active else "stop"),
+        {"type": "service", "active": was_active},
+    )
+
+
+def _install(system: System, args: argparse.Namespace) -> None:
+    _preflight(system, args, require_root=True)
+    bundle = Path(args.bundle).resolve()
+    _load_bundle(bundle)
+    release = args.release or time.strftime("%Y%m%d%H%M%S", time.gmtime(system.now()))
+    _check_release_name(release)
+    current = system.paths.resolve(system.paths.base / "current")
+    if current.is_symlink():
+        installed_digest = current.resolve() / ".bundle-sha256"
+        desired_digest = hashlib.sha256((bundle / "SHA256SUMS").read_bytes()).hexdigest()
+        if (
+            installed_digest.is_file()
+            and installed_digest.read_text(encoding="ascii") == desired_digest
+        ):
+            print("Already installed from this identical bundle; no changes made.")
+            return
+        raise DeployError("An installation exists; use configure or upgrade.")
+    actions = _actions_for_install(system, bundle, release)
+    if args.dry_run:
+        Runner(system, system.paths.metadata / "journal.json").execute(
+            "install", actions, dry_run=True
+        )
+        return
+    runner = Runner(system, system.paths.metadata / "journal.json")
+    runner.execute("install", actions)
+    print("Installed. The service remains stopped until configuration is completed.")
+
+
+def _checked(system: System, argv: Sequence[str]) -> None:
+    result = system.run(argv)
+    if result.returncode:
+        raise DeployError(f"Command failed: {Path(argv[0]).name}.")
+
+
+def _preflight(system: System, args: argparse.Namespace, *, require_root: bool) -> None:
+    effective_uid = getattr(os, "geteuid", lambda: 0)()
+    if (
+        require_root
+        and os.name == "posix"
+        and effective_uid != 0
+        and not args.dry_run
+        and system.paths.root == Path("/")
+    ):
+        raise DeployError("Run this operation as root.")
+    # Validate prerequisites before changing anything; dry-run is useful without root.
+    if system.paths.root == Path("/"):
+        for command in ("python3", "sqlite3", "curl", "systemctl", "systemd-analyze"):
+            if shutil.which(command) is None and not args.dry_run:
+                raise DeployError(
+                    f"Missing {command}; install with: apt-get update && apt-get install -y python3 python3-venv sqlite3 curl"
+                )
+        if not args.dry_run:
+            check = system.run(
+                [
+                    "python3",
+                    "-c",
+                    "import sys, sqlite3, venv, ensurepip; raise SystemExit(sys.version_info < (3, 12))",
+                ]
+            )
+            if check.returncode:
+                raise DeployError(
+                    "Python 3.12+ with venv/ensurepip is required; install python3 python3-venv."
+                )
+
+
+def _configure(system: System, args: argparse.Namespace) -> None:
+    _preflight(system, args, require_root=True)
+    bind = args.bind or "127.0.0.1"
+    exposed = bind not in {"127.0.0.1", "::1", "localhost"}
+    values: dict[str, str] = {
+        "MCP_BIND": bind,
+        "MCP_ALLOWED_SOURCES": args.allowed_sources or "",
+        "MCP_TLS_CERT_FILE": "",
+        "MCP_TLS_KEY_FILE": "",
+        "MCP_ALLOWED_HOSTS": "",
+    }
+    if exposed:
+        if not args.cert or not args.key or not args.ca or not args.allowed_sources:
+            raise DeployError("LAN mode requires allowed sources, certificate, key and CA.")
+        _validate_lan_values(bind, args.allowed_sources)
+        ip_result = system.run(["ip", "-o", "address", "show"])
+        if ip_result.returncode or not re.search(rf"\b{re.escape(bind)}/", ip_result.stdout):
+            raise DeployError("LAN bind address is not assigned to a local interface.")
+        if system.run(["ss", "-H", "-ltn", "sport = :8765"]).stdout.strip():
+            raise DeployError("Port 8765 is already in use.")
+        cert, key, ca = Path(args.cert), Path(args.key), Path(args.ca)
+        for supplied in (cert, key, ca):
+            if not system.path_exists(supplied):
+                raise DeployError("A supplied TLS file does not exist.")
+        _check_openssl(system, ["openssl", "x509", "-in", str(cert), "-noout", "-checkip", bind])
+        _check_openssl(system, ["openssl", "verify", "-CAfile", str(ca), str(cert)])
+        ca_constraints = system.run(
+            ["openssl", "x509", "-in", str(ca), "-noout", "-ext", "basicConstraints"]
+        )
+        if ca_constraints.returncode or "CA:TRUE" not in ca_constraints.stdout:
+            raise DeployError("The supplied client CA must have basicConstraints CA:TRUE.")
+        cert_key = system.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"])
+        private_key = system.run(["openssl", "pkey", "-in", str(key), "-pubout"])
+        if cert_key.returncode or private_key.returncode or cert_key.stdout != private_key.stdout:
+            raise DeployError("TLS certificate and private key do not match.")
+        tls_dir = system.paths.etc / "tls"
+        values.update(
+            {
+                "MCP_TLS_CERT_FILE": str(tls_dir / "server.crt"),
+                "MCP_TLS_KEY_FILE": str(tls_dir / "server.key"),
+                "MCP_ALLOWED_HOSTS": f"{_host(bind)}:8765",
+            }
+        )
+    if not args.config or not args.uploads or not args.mariadb_dir:
+        raise DeployError("ITFlow config, uploads and MariaDB directory paths are required.")
+    for path in (args.config, args.uploads, args.mariadb_dir):
+        if not system.path_exists(Path(path)):
+            raise DeployError("An ITFlow isolation path does not exist (positive control failed).")
+    if (
+        not system.is_file(Path(args.config))
+        or not system.is_dir(Path(args.uploads))
+        or not system.is_dir(Path(args.mariadb_dir))
+    ):
+        raise DeployError("Isolation positive control expected config.php and two directories.")
+    env_data = (
+        "\n".join(f"{key}={value}" for key, value in sorted(values.items())) + "\n"
+    ).encode()
+    was_active = _service_active(system)
+    dropin = f"""[Service]
+ExecStartPre=
+ExecStartPre=/usr/bin/python3 -I /usr/local/lib/miautrix-itflow-mcp/check-isolation.py {args.config} {args.uploads} {args.mariadb_dir}
+InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
+""".encode()
+    old_files = [system.paths.etc / "deploy.env", system.paths.dropin]
+    if exposed:
+        old_files.extend(
+            [
+                system.paths.etc / "tls",
+                system.paths.etc / "tls/server.crt",
+                system.paths.etc / "tls/server.key",
+                system.paths.etc / "tls/client-ca.pem",
+            ]
+        )
+    old_state = system.snapshot(old_files)
+    was_active = _service_active(system)
+
+    def restore_configuration() -> None:
+        system.restore_snapshot(old_state)
+        system.run(["systemctl", "daemon-reload"])
+        system.run(["systemctl", "start" if was_active else "stop", "miautrix-itflow-mcp.service"])
+
+    actions = [
+        Action(
+            "save previous configuration and service state",
+            lambda: None,
+            restore_configuration,
+            {"type": "snapshot", "state": old_state},
+        ),
+        _file_action(system, system.paths.etc / "deploy.env", env_data, 0o640),
+        _file_action(system, system.paths.dropin, dropin, 0o644),
+        Action(
+            "verify unit and drop-in",
+            lambda: _checked(
+                system, ["systemd-analyze", "verify", str(system.paths.resolve(system.paths.unit))]
+            ),
+            lambda: None,
+            {"type": "noop"},
+        ),
+        Action(
+            "validate MCP configuration", lambda: _check_cli(system), lambda: None, {"type": "noop"}
+        ),
+        Action(
+            "reload systemd",
+            lambda: _checked(system, ["systemctl", "daemon-reload"]),
+            lambda: None,
+            {"type": "noop"},
+        ),
+    ]
+    if exposed:
+        tls_dir = system.paths.etc / "tls"
+        tls_path = system.paths.resolve(tls_dir)
+        tls_old = system.snapshot([tls_dir])
+        tls_actions = [
+            Action(
+                "create TLS directory",
+                lambda: tls_path.mkdir(parents=True, exist_ok=True, mode=0o755),
+                lambda: system.restore_snapshot(tls_old),
+                {"type": "snapshot", "state": tls_old},
+            ),
+            _file_action(
+                system, tls_dir / "server.crt", system.read_external(Path(args.cert)), 0o644
+            ),
+            _file_action(
+                system, tls_dir / "client-ca.pem", system.read_external(Path(args.ca)), 0o644
+            ),
+            _file_action(
+                system, tls_dir / "server.key", system.read_external(Path(args.key)), 0o600
+            ),
+            _owner_action(
+                system, tls_dir / "server.key", "miautrix-itflow-mcp", "miautrix-itflow-mcp", 0o600
+            ),
+        ]
+        actions[3:3] = tls_actions
+    if was_active:
+        actions.append(_service_action(system, True, "restart"))
+        health_env = _strict_env(system.paths.resolve(system.paths.etc / "server.env")) | values
+        actions.append(
+            Action(
+                "health check", lambda: _health(system, health_env), lambda: None, {"type": "noop"}
+            )
+        )
+    else:
+        actions.append(
+            Action("leave service stopped", lambda: None, lambda: None, {"type": "noop"})
+        )
+    if args.dry_run:
+        Runner(system, system.paths.metadata / "journal.json").execute(
+            "configure", actions, dry_run=True
+        )
+        return
+    Runner(system, system.paths.metadata / "journal.json").execute("configure", actions)
+    print("Configuration applied.")
+
+
+def _check_cli(system: System) -> None:
+    release = system.paths.resolve(system.paths.base / "current")
+    executable = release / "venv/bin/miautrix-itflow-mcp"
+    result = system.run(
+        [
+            "systemd-run",
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--property=User=miautrix-itflow-mcp",
+            "--property=Group=miautrix-itflow-mcp",
+            "--property=EnvironmentFile=/etc/miautrix-itflow-mcp/server.env",
+            "--property=EnvironmentFile=-/etc/miautrix-itflow-mcp/deploy.env",
+            str(executable),
+            "check",
+        ]
+    )
+    if result.returncode:
+        raise DeployError("MCP configuration check failed.")
+
+
+def _upgrade(system: System, args: argparse.Namespace) -> None:
+    _preflight(system, args, require_root=True)
+    bundle = Path(args.bundle).resolve()
+    _load_bundle(bundle)
+    current_target = system.paths.resolve(system.paths.base / "current")
+    if not current_target.is_symlink():
+        raise DeployError("No current release to upgrade.")
+    current = current_target.resolve(strict=True)
+    releases_dir = system.paths.resolve(system.paths.base / "releases").resolve()
+    if current.parent != releases_dir:
+        raise DeployError("Current release resolves outside releases directory.")
+    release_name = args.release or time.strftime("%Y%m%d%H%M%S", time.gmtime(system.now()))
+    _check_release_name(release_name)
+    release_path = system.paths.base / "releases" / release_name
+    env = _strict_env(system.paths.resolve(system.paths.etc / "server.env"))
+    env.update(_strict_env(system.paths.resolve(system.paths.etc / "deploy.env")))
+    was_active = _service_active(system)
+    db_path = Path(env.get("MCP_DB_PATH", str(system.paths.state / "state.sqlite3")))
+    schema = (
+        _schema_version(system.paths.resolve(db_path))
+        if system.paths.resolve(db_path).exists()
+        else 0
+    )
+    backup = system.paths.metadata / "backups" / f"{release_name}.sqlite3"
+    actions = _upgrade_actions(
+        system,
+        bundle,
+        release_name,
+        current,
+        release_path,
+        db_path,
+        backup,
+        schema,
+        was_active,
+        env,
+    )
+    if args.dry_run:
+        Runner(system, system.paths.metadata / "journal.json").execute(
+            "upgrade", actions, dry_run=True
+        )
+        return
+    Runner(system, system.paths.metadata / "journal.json").execute("upgrade", actions)
+    _prune(system, keep=3)
+    print(f"Upgrade to {release_name} succeeded.")
+
+
+def _schema_version(database: Path) -> int:
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        row = connection.execute("PRAGMA user_version").fetchone()
+        if row is None:
+            raise DeployError("Could not read database schema version.")
+        return int(row[0])
+
+
+def _backup_db(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (
+        contextlib.closing(sqlite3.connect(source)) as src,
+        contextlib.closing(sqlite3.connect(destination)) as dst,
+    ):
+        src.backup(dst)
+    with contextlib.closing(sqlite3.connect(f"file:{destination}?mode=ro", uri=True)) as check:
+        if check.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise DeployError("SQLite backup integrity check failed.")
+
+
+def _upgrade_actions(
+    system: System,
+    bundle: Path,
+    release_name: str,
+    previous: Path,
+    release: Path,
+    database: Path,
+    backup: Path,
+    old_schema: int,
+    was_active: bool,
+    env: Mapping[str, str],
+) -> list[Action]:
+    paths = system.paths
+    wheels, requirements = _load_bundle(bundle)
+    state = [
+        paths.base / "current",
+        paths.unit,
+        paths.dropin,
+        backup,
+        paths.metadata / "releases" / f"{release_name}.json",
+    ]
+    actions = [_snapshot_action(system, state)]
+    if was_active:
+        actions.append(_service_action(system, True, "stop"))
+
+    def make_backup() -> None:
+        _backup_db(paths.resolve(database), paths.resolve(backup))
+
+    def undo_backup() -> None:
+        target = paths.resolve(backup)
+        for sidecar in (target, Path(f"{target}-wal"), Path(f"{target}-shm")):
+            sidecar.unlink(missing_ok=True)
+
+    actions.append(
+        Action(
+            "backup SQLite database",
+            make_backup,
+            undo_backup,
+            {"type": "delete", "path": str(backup)},
+        )
+    )
+    release_dir = paths.resolve(release)
+
+    def build() -> None:
+        release_dir.mkdir(parents=True, exist_ok=False)
+        if system.run(["python3", "-m", "venv", str(release_dir / "venv")]).returncode:
+            raise DeployError("Could not create the release virtual environment.")
+        pip = str(release_dir / "venv/bin/pip")
+        if system.run(
+            [
+                pip,
+                "install",
+                "--no-index",
+                "--find-links",
+                str(bundle / "wheelhouse"),
+                "--require-hashes",
+                "--only-binary=:all:",
+                "-r",
+                str(requirements),
+            ]
+        ).returncode:
+            raise DeployError("Offline requirements installation failed.")
+        if system.run([pip, "install", "--no-index", "--no-deps", str(wheels[0])]).returncode:
+            raise DeployError("Application wheel installation failed.")
+
+    actions.append(
+        Action(
+            f"build release {release_name}",
+            build,
+            lambda: shutil.rmtree(release_dir, ignore_errors=True),
+            {"type": "remove", "path": str(release)},
+        )
+    )
+    unit = _systemd_unit(release)
+    actions.append(_file_action(system, paths.unit, unit, 0o644))
+    actions.append(
+        Action(
+            "verify candidate unit",
+            lambda: _checked(system, ["systemd-analyze", "verify", str(paths.resolve(paths.unit))]),
+            lambda: None,
+            {"type": "noop"},
+        )
+    )
+    old_link = system.snapshot([paths.base / "current"])
+    actions.append(
+        Action(
+            "activate release",
+            lambda: system.symlink_swap(paths.base / "current", release),
+            lambda: system.restore_snapshot(old_link),
+            {"type": "snapshot", "state": old_link},
+        )
+    )
+    metadata = {
+        "previous": str(previous),
+        "schema": old_schema,
+        "backup": str(backup),
+        "release": release_name,
+    }
+    actions.append(
+        _file_action(
+            system,
+            paths.metadata / "releases" / f"{release_name}.json",
+            json.dumps(metadata).encode(),
+            0o600,
+        )
+    )
+    actions.append(
+        Action(
+            "reload systemd",
+            lambda: _checked(system, ["systemctl", "daemon-reload"]),
+            lambda: None,
+            {"type": "noop"},
+        )
+    )
+    if was_active:
+        actions.append(_service_action(system, True, "start"))
+        actions.append(
+            Action("health check", lambda: _health(system, env), lambda: None, {"type": "noop"})
+        )
+    else:
+        actions.append(
+            Action(
+                "validate configuration while stopped",
+                lambda: _check_cli(system),
+                lambda: None,
+                {"type": "noop"},
+            )
+        )
+    return actions
+
+
+def _prune(system: System, keep: int) -> None:
+    releases = system.paths.resolve(system.paths.base / "releases")
+    if not releases.exists():
+        return
+    current = system.paths.resolve(system.paths.base / "current").resolve()
+    directories = sorted(
+        (p for p in releases.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True
+    )
+    retain = {current, *directories[:keep]}
+    for release in directories:
+        if release not in retain:
+            shutil.rmtree(release)
+            meta = system.paths.resolve(system.paths.metadata / "releases" / f"{release.name}.json")
+            meta.unlink(missing_ok=True)
+            backup = system.paths.resolve(
+                system.paths.metadata / "backups" / f"{release.name}.sqlite3"
+            )
+            backup.unlink(missing_ok=True)
+
+
+def _rollback(system: System, args: argparse.Namespace) -> None:
+    _preflight(system, args, require_root=True)
+    paths = system.paths
+    current = paths.resolve(paths.base / "current").resolve(strict=True)
+    if current.parent != paths.resolve(paths.base / "releases").resolve():
+        raise DeployError("Current release resolves outside releases directory.")
+    metadata_file = paths.resolve(paths.metadata / "releases" / f"{current.name}.json")
+    if not metadata_file.is_file():
+        raise DeployError("No previous-release metadata exists.")
+    metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+    target = _resolved_release(paths, system, Path(metadata["previous"]).name)
+    database = paths.resolve(
+        Path(
+            _strict_env(paths.resolve(paths.etc / "server.env")).get(
+                "MCP_DB_PATH", str(paths.state / "state.sqlite3")
+            )
+        )
+    )
+    backup = paths.resolve(Path(metadata["backup"]))
+    old_schema = int(metadata["schema"])
+    current_schema = _schema_version(database)
+    restore_db = current_schema != old_schema
+    if restore_db and not args.yes:
+        raise DeployError(
+            "Schema differs: rollback loses operations recorded since the matching backup and forgets their duplicate-protection keys; repeat with --yes after reviewing."
+        )
+    was_active = _service_active(system)
+    old_link = system.snapshot([paths.base / "current"])
+    old_db = paths.metadata / "backups" / f"before-rollback-{int(system.now())}.sqlite3"
+    actions: list[Action] = [_snapshot_action(system, [paths.base / "current"])]
+    if was_active:
+        actions.append(_service_action(system, True, "stop"))
+    if restore_db:
+        actions.append(
+            Action(
+                "preserve current database",
+                lambda: _backup_db(database, paths.resolve(old_db)),
+                lambda: paths.resolve(old_db).unlink(missing_ok=True),
+                {"type": "delete", "path": str(old_db)},
+            )
+        )
+        actions.append(
+            Action(
+                "restore matching database backup",
+                lambda: _restore_db(backup, database),
+                lambda: _restore_db(paths.resolve(old_db), database),
+                {"type": "database", "backup": str(old_db), "database": str(database)},
+            )
+        )
+    actions.append(
+        Action(
+            "activate previous release",
+            lambda: system.symlink_swap(paths.base / "current", target),
+            lambda: system.restore_snapshot(old_link),
+            {"type": "snapshot", "state": old_link},
+        )
+    )
+    actions.append(
+        Action(
+            "reload systemd",
+            lambda: _checked(system, ["systemctl", "daemon-reload"]),
+            lambda: None,
+            {"type": "noop"},
+        )
+    )
+    if was_active:
+        actions.append(_service_action(system, True, "start"))
+        env = _strict_env(paths.resolve(paths.etc / "server.env"))
+        env.update(_strict_env(paths.resolve(paths.etc / "deploy.env")))
+        actions.append(
+            Action("health check", lambda: _health(system, env), lambda: None, {"type": "noop"})
+        )
+    else:
+        actions.append(
+            Action(
+                "validate configuration while stopped",
+                lambda: _check_cli(system),
+                lambda: None,
+                {"type": "noop"},
+            )
+        )
+    if args.dry_run:
+        Runner(system, paths.metadata / "journal.json").execute("rollback", actions, dry_run=True)
+        return
+    Runner(system, paths.metadata / "journal.json").execute("rollback", actions)
+
+
+def _restore_db(backup: Path, database: Path) -> None:
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(backup) as src, sqlite3.connect(database) as dst:
+        src.backup(dst)
+    for suffix in ("-wal", "-shm"):
+        Path(f"{database}{suffix}").unlink(missing_ok=True)
+    if _schema_version(database) < 0:
+        raise DeployError("Restored database validation failed.")
+
+
+def _status(system: System) -> None:
+    paths = system.paths
+    current = paths.resolve(paths.base / "current")
+    version = current.resolve().name if current.is_symlink() else "not installed"
+    env = _strict_env(paths.resolve(paths.etc / "deploy.env"))
+    journal = paths.resolve(paths.metadata / "journal.json")
+    unfinished = "none"
+    if journal.is_file():
+        try:
+            unfinished = str(
+                json.loads(journal.read_text(encoding="utf-8")).get("operation", "unknown")
+            )
+        except (ValueError, OSError):
+            unfinished = "invalid journal"
+    backup_dir = paths.resolve(paths.metadata / "backups")
+    backups = (
+        sorted(backup_dir.glob("*.sqlite3"), key=lambda path: path.stat().st_mtime, reverse=True)
+        if backup_dir.exists()
+        else []
+    )
+    isolation = "configured" if paths.resolve(paths.dropin).is_file() else "not configured"
+    print(f"version: {version}")
+    print(f"service: {'active' if _service_active(system) else 'stopped'}")
+    print(f"mode: {'TLS/LAN' if env.get('MCP_TLS_CERT_FILE') else 'loopback'}")
+    print(f"address: {env.get('MCP_BIND', '127.0.0.1')}")
+    print(f"isolation: {isolation}")
+    print(f"last backup: {backups[0].name if backups else 'none'}")
+    print(f"unfinished operation: {unfinished}")
+
+
+def _unfinished_rollback(system: System) -> None:
+    journal = system.paths.resolve(system.paths.metadata / "journal.json")
+    if not journal.is_file():
+        raise DeployError("No unfinished deployment journal exists.")
+    data = json.loads(journal.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    for entry in reversed(data.get("actions", [])):
+        recovery = entry.get("recovery", {})
+        try:
+            if recovery.get("type") == "snapshot":
+                system.restore_snapshot(recovery["state"])
+            elif recovery.get("type") in {"remove", "delete"}:
+                target = system.paths.resolve(Path(recovery["path"]))
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink(missing_ok=True)
+            elif recovery.get("type") == "service":
+                command = "start" if recovery.get("active") else "stop"
+                _checked(system, ["systemctl", command, "miautrix-itflow-mcp.service"])
+            elif recovery.get("type") == "user":
+                username = str(recovery["name"])
+                if system.user_exists(username):
+                    _checked(system, ["userdel", username])
+            elif recovery.get("type") == "database":
+                _restore_db(
+                    system.paths.resolve(Path(str(recovery["backup"]))),
+                    system.paths.resolve(Path(str(recovery["database"]))),
+                )
+        except Exception as exc:
+            errors.append(f"{entry.get('name', 'unknown action')}: {exc}")
+    if errors:
+        raise DeployError("Unfinished rollback errors: " + "; ".join(errors))
+    _checked(system, ["systemctl", "daemon-reload"])
+    _checked(
+        system,
+        [
+            "systemctl",
+            "start" if data.get("service_was_active") else "stop",
+            "miautrix-itflow-mcp.service",
+        ],
+    )
+    journal.unlink(missing_ok=True)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mcp_deploy.py")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print planned actions without changing anything"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    install = sub.add_parser("install")
+    install.add_argument("--bundle", type=Path, default=Path("deploy"))
+    install.add_argument("--release")
+    configure = sub.add_parser("configure")
+    configure.add_argument("--bind")
+    configure.add_argument("--allowed-sources")
+    configure.add_argument("--cert")
+    configure.add_argument("--key")
+    configure.add_argument("--ca")
+    configure.add_argument("--config", required=True)
+    configure.add_argument("--uploads", required=True)
+    configure.add_argument("--mariadb-dir", default="/run/mysqld")
+    upgrade = sub.add_parser("upgrade")
+    upgrade.add_argument("--bundle", type=Path, default=Path("deploy"))
+    upgrade.add_argument("--release")
+    rollback = sub.add_parser("rollback")
+    rollback.add_argument("--yes", action="store_true")
+    rollback.add_argument("--unfinished", action="store_true")
+    sub.add_parser("status")
+    sub.add_parser("check")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, *, system: System | None = None) -> int:
+    args = _parser().parse_args(argv)
+    active_system = system or System(Paths())
+    try:
+        if args.command == "install":
+            _install(active_system, args)
+        elif args.command == "configure":
+            _configure(active_system, args)
+        elif args.command == "upgrade":
+            _upgrade(active_system, args)
+        elif args.command == "rollback":
+            if args.unfinished:
+                _unfinished_rollback(active_system)
+            else:
+                _rollback(active_system, args)
+        elif args.command == "status":
+            _status(active_system)
+        elif args.command == "check":
+            _check_cli(active_system)
+            print("Configuration is valid; this does not test ITFlow connectivity.")
+        else:
+            raise DeployError("Unsupported deployment command.")
+    except KeyboardInterrupt as exc:
+        raise DeployError("Deployment interrupted; rollback attempted.") from exc
+    except (OSError, ValueError, sqlite3.Error, DeployError) as exc:
+        print(f"mcp_deploy: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

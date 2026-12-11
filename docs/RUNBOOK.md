@@ -25,8 +25,8 @@ Como root en el LXC, especifique las rutas reales detectadas para evitar ambigü
 
 ```bash
 cd /ruta/miautrix-itflow-mcp-1.4
-bash deploy/install.sh --dry-run --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --itflow-uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld
-bash deploy/install.sh --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --itflow-uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld
+sudo python3 -I deploy/mcp_deploy.py --dry-run install --bundle deploy
+sudo python3 -I deploy/mcp_deploy.py install --bundle deploy
 ```
 
 Si falta un requisito, instálelo manualmente; el instalador solo imprime este comando:
@@ -35,7 +35,7 @@ Si falta un requisito, instálelo manualmente; el instalador solo imprime este c
 apt-get update && apt-get install -y python3 python3-venv sqlite3 curl
 ```
 
-No use `install.sh` para desplegar una nueva versión en una instalación existente. Use `upgrade.sh`. El instalador conserva configuración y unidades existentes y deja el servicio detenido al terminar.
+Para instalaciones nuevas, `install` nunca inicia el servicio. Repetirlo con el mismo bundle no cambia nada. Configure el aislamiento y el modo de red con `configure`; despliegue versiones nuevas con `upgrade`.
 
 ## Instalar con acceso LAN y TLS
 
@@ -79,7 +79,7 @@ Instale dando todos los valores explícitamente. El instalador confirma que la I
 ```bash
 LXC_IP='IP_PRIVADA_ASIGNADA'
 ALLOWED_SOURCE_CIDR='CIDR_PRIVADO_APROBADO'
-bash deploy/install.sh --itflow-root /var/www/itflow --itflow-config /var/www/itflow/config.php --itflow-uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld --lan-address "$LXC_IP" --allowed-sources "$ALLOWED_SOURCE_CIDR" --tls-cert /etc/miautrix-itflow-mcp/tls/server.crt --tls-key /etc/miautrix-itflow-mcp/tls/server.key --client-ca /etc/miautrix-itflow-mcp/tls/client-ca.pem
+sudo python3 -I deploy/mcp_deploy.py configure --bind "$LXC_IP" --allowed-sources "$ALLOWED_SOURCE_CIDR" --cert /etc/miautrix-itflow-mcp/tls/server.crt --key /etc/miautrix-itflow-mcp/tls/server.key --ca /etc/miautrix-itflow-mcp/tls/client-ca.pem --config /var/www/itflow/config.php --uploads /var/www/itflow/uploads --mariadb-dir /run/mysqld
 ```
 
 Use los valores aprobados por el administrador. El propio MCP admite solo las direcciones de `MCP_ALLOWED_SOURCES` y rechaza otros pares antes de autenticar. No se instala firewall ni se cambia ninguna regla; la salida hacia DNS e ITFlow permanece disponible. Verifique desde una estación permitida y otra fuera de la lista. systemd puede rechazar espacios de nombres de montaje en un LXC sin nesting; si ocurre, el instalador se detiene en vez de relajar el aislamiento.
@@ -358,8 +358,8 @@ Transfiera y revise una nueva release bundle. El script deja servicio parado ant
 
 ```bash
 cd /ruta/miautrix-itflow-mcp-nueva
-bash deploy/upgrade.sh --dry-run
-bash deploy/upgrade.sh
+sudo python3 -I deploy/mcp_deploy.py --dry-run upgrade --bundle deploy
+sudo python3 -I deploy/mcp_deploy.py upgrade --bundle deploy
 ```
 
 La actualización instala wheel/requirements con hashes, refresca el unit principal, conserva los drop-ins del owner, cambia release, y espera `/healthz` y estabilidad del unit antes de declarar éxito. En fallo vuelve automáticamente a release y base previas. Conserva tres releases y tres backups más recientes.
@@ -368,8 +368,8 @@ Para rollback manual, identifique la release anterior y ejecute el nombre exacto
 
 ```bash
 ls -1 /opt/miautrix-itflow-mcp/releases
-sudo bash /ruta/release/deploy/rollback.sh ID_RELEASE --dry-run
-sudo bash /ruta/release/deploy/rollback.sh ID_RELEASE
+sudo python3 -I /ruta/release/deploy/mcp_deploy.py --dry-run rollback
+sudo python3 -I /ruta/release/deploy/mcp_deploy.py rollback
 ```
 
 Si `PRAGMA user_version` avanzó, el rollback copia primero la DB actual, comprueba integridad, y restaura el backup coincidente con la release previa. Las operaciones de auditoría agregadas desde ese backup no estarán en la base restaurada; conserve la copia previa para conciliación.
