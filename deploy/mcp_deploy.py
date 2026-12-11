@@ -584,6 +584,7 @@ def set_network(system: System, args: argparse.Namespace) -> None:
                     f"{system.p.deploy / 'mcp_deploy.py'} start` y revise `status`. "
                     f"Errores: {'; '.join(recovery_errors)}"
                 ) from original_error
+        system.clear_marker()
         raise
 
 
@@ -794,6 +795,7 @@ def upgrade(system: System, bundle: Path) -> None:
             errors.append(f"release: {activate_error}")
         if errors:
             raise recovery_failure(system, f"Falló la actualización ({exc})", errors) from exc
+        system.clear_marker()
         raise
 
 
@@ -860,6 +862,7 @@ def rollback(system: System, yes: bool) -> None:
             errors.append(f"release: {activation_error}")
         if errors:
             raise recovery_failure(system, f"Falló rollback ({exc})", errors) from exc
+        system.clear_marker()
         raise
 
 
@@ -931,10 +934,14 @@ def start_service(system: System) -> None:
         system.health(system.p.etc / "network.env")
         system.run(["systemctl", "enable", SERVICE])
     except BaseException as exc:
+        stopped = False
         try:
             system.stop_and_drain(database_path(system))
+            stopped = True
         except BaseException as stop_error:
             sys.stderr.write(f"No se pudo detener el proceso tras fallar start: {stop_error}\n")
+        if stopped:
+            system.clear_marker()
         journal = system.run(
             ["journalctl", "-u", SERVICE, "-n", "20", "--no-pager"], check=False
         ).stdout.decode(errors="replace")
