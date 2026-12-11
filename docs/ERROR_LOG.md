@@ -37,6 +37,8 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-023 | 2026-12-11 | 1.3 | Alta | En modo stdio, el servidor no se detenía al pedírselo mientras el cliente seguía conectado | En corrección |
 | ERR-024 | 2026-12-11 | 3.1 | Media | Un agente podía imitar la referencia de otro y hacer que adoptara un registro equivocado tras perder una respuesta | En corrección |
 | ERR-025 | 2026-12-11 | 1.4b | Alta | Tras una actualización fallida o una vuelta atrás, el servicio podía seguir con la versión equivocada | En corrección, con diseño nuevo (D-19) |
+| ERR-026 | 2026-12-11 | 1.3 | Media | Un error al leer una respuesta corrupta conservaba la clave de ITFlow en la cadena de la excepción | En corrección |
+| ERR-027 | 2026-12-11 | 1.3 | Baja | Al agotarse el límite de tiempo, la comprobación de estado daba por caídos puntos que no había llegado a consultar | En corrección |
 
 Todos se detectaron en revisión antes de integrar en `main`: las excepciones son ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, ERR-014, ERR-017 y ERR-018, que se detectaron y corrigieron después de integrarlos. Ninguno llegó a producción.
 
