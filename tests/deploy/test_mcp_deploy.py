@@ -211,6 +211,8 @@ def test_cli_subcommands_and_arguments_parse() -> None:
         ["check"],
         ["preflight"],
         ["uninstall", "--yes"],
+        ["configure-public-tls", "--bind", "10.11.1.30", "--allowed-sources", "10.11.1.0/24"],
+        ["renew"],
     ):
         assert cli.parse_args(argv).command
     with pytest.raises(SystemExit):
@@ -230,7 +232,7 @@ def test_runbook_deployment_commands_parse_with_real_parsers() -> None:
         for line in block.splitlines():
             deploy_match = re.search(r"python3\s+-I\s+([^\s'\"]*mcp_deploy\.py)([^\n;&|]*)", line)
             if deploy_match:
-                arguments = shlex.split(deploy_match.group(2).strip().rstrip("'\""))
+                arguments = shlex.split(deploy_match.group(2).strip())
                 parser().parse_args(arguments)
                 deployment_commands += 1
 
@@ -253,6 +255,35 @@ def test_runbook_deployment_commands_parse_with_real_parsers() -> None:
     assert deployment_commands >= 10
     assert server_commands >= 1
     assert helper_commands == 3
+
+
+def test_health_uses_public_host_for_tls_sni(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = Paths(etc=tmp_path / "etc")
+    paths.etc.mkdir()
+    network = paths.etc / "network.env"
+    network.write_text(
+        "MCP_BIND=10.11.1.30\n"
+        "MCP_PORT=8765\n"
+        "MCP_ALLOWED_HOSTS=mcp-flow.miautrix.tech\n"
+        "MCP_TLS_CERT_FILE=/etc/mcp/fullchain.pem\n"
+    )
+    system = System(paths)
+    monkeypatch.setattr(system, "active", lambda: True)
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b"ok", b"")
+
+    monkeypatch.setattr(system, "run", fake_run)
+    system.health(network)
+
+    assert len(calls) == 1
+    assert "--resolve" in calls[0]
+    assert "mcp-flow.miautrix.tech:8765:10.11.1.30" in calls[0]
+    assert calls[0][-1] == "https://mcp-flow.miautrix.tech:8765/healthz"
 
 
 def test_service_check_uses_the_unit_environment(tmp_path: Path) -> None:

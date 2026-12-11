@@ -44,7 +44,7 @@ sudo install -o root -g root -m 0600 /home/admin/miautrix-itflow-mcp-release/dep
 sudoedit /etc/miautrix-itflow-mcp/server.env
 ```
 
-Confirme `WEB_CONFIG_FILE`, `WEB_UPLOADS_DIR` y `MARIADB_SOCKET_DIR` con el administrador de ITFlow; por defecto son `/var/www/itflow/config.php`, `/var/www/itflow/uploads` y `/run/mysqld`. El instalador requiere que existan y prueba el aislamiento en el unit. No cambia ni lee el contenido de ITFlow, Apache/nginx, PHP o MariaDB. También confirme que `ITFLOW_BASE_URL` usa un nombre incluido en el certificado presentado por ITFlow.
+Confirme `WEB_CONFIG_FILE`, `WEB_UPLOADS_DIR` y `MARIADB_SOCKET_DIR` con el administrador de ITFlow; por defecto son `/var/www/itflow/config.php`, `/var/www/itflow/uploads` y `/run/mysqld`. El instalador requiere que existan y prueba el aislamiento en el unit. No cambia ni lee el contenido de ITFlow, Apache/nginx, PHP o MariaDB. Para D-20, `ITFLOW_BASE_URL` queda en `http://127.0.0.1` y `ITFLOW_HOST_HEADER` en `flow.miautrix.tech`: el tráfico al servidor web de ITFlow permanece dentro del LXC por loopback.
 
 ```bash
 cd /home/admin/miautrix-itflow-mcp-release
@@ -123,67 +123,42 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py che
 
 ### Opción B: LAN privada con TLS
 
-El owner proporciona la IP privada local, CIDR o direcciones autorizadas y sus nombres de host. No adivine valores. El servicio valida origen con `MCP_ALLOWED_SOURCES`; no se instala firewall. El certificado servidor debe tener esa IP como SAN. La clave privada de CA nunca llega al LXC.
+La dirección pública del MCP es `mcp-flow.miautrix.tech`. En Cloudflare, cree o conserve el registro A de esa zona apuntando a la IP privada LAN del LXC (10.11.1.30 según D-21, verifíquela antes de aplicar) y deje la nube gris (**DNS only**). No active el proxy naranja: el DNS público puede mostrar la IP privada, pero esa dirección no es alcanzable desde Internet. La IP de escucha y las direcciones de origen se pasan explícitamente al deployer; verifique los valores aprobados con el owner antes de ejecutar.
 
-**Dónde:** estación administrativa protegida. Sustituya los valores de ejemplo antes de pegar. Guarde estos archivos en un directorio privado con modo `0700`.
+**Dónde:** panel de Cloudflare. Cree un API Token con permiso `Zone:DNS:Edit`, limitado solo a la zona `miautrix.tech`. El token pertenece al owner; ningún agente lo lee ni necesita conocerlo.
+
+**Dónde:** LXC. Abra el editor para que el token no aparezca en el historial. Pegue `dns_cloudflare_api_token = TOKEN_REAL` dentro del editor, guarde y cierre. No use `cat`, argumentos de shell ni variables para ingresar el secreto. La segunda orden confirma solo metadatos, no contenido.
 
 ```bash
-umask 077
-mkdir -p "$HOME/mcp-pki"
-cd "$HOME/mcp-pki"
-LXC_IP='IP_PRIVADA_APROBADA'
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out mcp-ca.key
-printf '%s\n' 'basicConstraints=critical,CA:TRUE,pathlen:0' 'keyUsage=critical,keyCertSign,cRLSign' 'extendedKeyUsage=serverAuth' 'subjectAltName=URI:urn:miautrix:private-ca' > ca.ext
-openssl req -x509 -new -key mcp-ca.key -sha256 -days 3650 -subj '/CN=Miautrix MCP private CA' -extfile ca.ext -out mcp-ca.crt
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out server.key
-openssl req -new -key server.key -subj "/CN=$LXC_IP" -out server.csr
-printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:%s\n' "$LXC_IP" > server.ext
-openssl x509 -req -in server.csr -CA mcp-ca.crt -CAkey mcp-ca.key -CAcreateserial -days 397 -sha256 -extfile server.ext -out server.crt
-openssl x509 -in server.crt -noout -checkip "$LXC_IP"
-openssl verify -CAfile mcp-ca.crt server.crt
+sudo install -d -o root -g root -m 0700 /root/.secrets
+sudoedit /root/.secrets/cloudflare.ini
+sudo chmod 0600 /root/.secrets/cloudflare.ini
+sudo stat -c '%a %U:%G %n' /root/.secrets/cloudflare.ini
 ```
 
-**Debe aparecer:** `IP ... does match certificate` y `server.crt: OK`. Si no, no transfiera los archivos. Transfiera el certificado y clave servidor al LXC; instale la CA pública aparte. El staging temporal es root-owned y no escribible por el servicio; el usuario de servicio copia la clave privada a su estado `0600`.
+Debe mostrar `600 root:root`. Si certbot no tiene el plugin DNS instalado, ejecute `sudo apt install python3-certbot-dns-cloudflare`; el deployer no instala paquetes. Use la IP privada que pertenece a una interfaz del LXC y la lista explícita de clientes aprobados, como IPs o CIDR separados por coma:
 
 ```bash
-scp server.crt server.key mcp-ca.crt admin@LXC_HOST:/home/admin/
-ssh -t admin@LXC_HOST 'sudo install -d -o root -g root -m 0755 /usr/local/share/miautrix-itflow-mcp /var/lib/mcp-key-staging'
-ssh -t admin@LXC_HOST 'sudo install -o root -g root -m 0644 /home/admin/mcp-ca.crt /usr/local/share/miautrix-itflow-mcp/mcp-ca.crt && sudo install -o root -g root -m 0644 /home/admin/mcp-ca.crt /usr/local/share/ca-certificates/miautrix-mcp-private-ca.crt && sudo update-ca-certificates && sudo install -o root -g root -m 0644 /home/admin/server.crt /usr/local/share/miautrix-itflow-mcp/server.crt && sudo install -o root -g miautrix-itflow-mcp -m 0640 /home/admin/server.key /var/lib/mcp-key-staging/server.key && sudo -u miautrix-itflow-mcp install -m 0600 /var/lib/mcp-key-staging/server.key /var/lib/miautrix-itflow-mcp/server.key && sudo rm -f /var/lib/mcp-key-staging/server.key /home/admin/server.key /home/admin/server.csr'
-```
-
-**Dónde:** LXC. Reemplace `ALLOWED_CIDRS` por los CIDR o IP aprobados, separados por coma. La operación prueba que la configuración es válida antes de reiniciar y restaura los valores anteriores si falla.
-
-```bash
-sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py set-network --bind IP_PRIVADA_APROBADA --allowed-sources ALLOWED_CIDRS --cert /usr/local/share/miautrix-itflow-mcp/server.crt --key /var/lib/miautrix-itflow-mcp/server.key
+MCP_BIND='IP_PRIVADA_DEL_LXC'
+MCP_ALLOWED_SOURCES='CIDR_O_IPS_APROBADAS'
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py configure-public-tls --bind "$MCP_BIND" --allowed-sources "$MCP_ALLOWED_SOURCES"
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 ```
 
-**Debe aparecer:** `service=active`, health healthy e aislamiento verificado. Si no, `status` indica el estado real y el servicio recupera la red anterior cuando fue posible. No quite el marcador sin revisar el servicio. Desde un equipo permitido confirme `/healthz`; desde uno fuera de la lista, `/mcp` debe responder `403`. Una solicitud sin token desde un origen permitido debe responder `401`. No debe haber escucha en `0.0.0.0` ni `::`.
+El comando comprueba la IP local, valida el certificado de `mcp-flow.miautrix.tech`, configura `MCP_ALLOWED_HOSTS`, instala el hook de renovación y solo reinicia si el servicio ya estaba activo. `MCP_ALLOWED_SOURCES` deniega a cualquier otro origen incluso si tiene token válido. El deployer no usa un firewall ni cambia reglas de red de ITFlow. La clave TLS se guarda `0600` en el estado del servicio; el certificado público queda legible por el usuario del servicio. No se genera certificado autofirmado.
 
-La clave de CA permanece en la estación protegida. No reemplace la CA en una renovación corriente. **Dónde:** estación administrativa protegida. Repita con la misma IP SAN:
-
-```bash
-cd "$HOME/mcp-pki"
-LXC_IP='IP_PRIVADA_APROBADA'
-umask 077
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out server-renewed.key
-openssl req -new -key server-renewed.key -subj "/CN=$LXC_IP" -out server-renewed.csr
-printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:%s\n' "$LXC_IP" > server-renewed.ext
-openssl x509 -req -in server-renewed.csr -CA mcp-ca.crt -CAkey mcp-ca.key -CAcreateserial -days 397 -sha256 -extfile server-renewed.ext -out server-renewed.crt
-openssl x509 -in server-renewed.crt -noout -checkip "$LXC_IP"
-openssl verify -CAfile mcp-ca.crt server-renewed.crt
-scp server-renewed.crt server-renewed.key admin@LXC_HOST:/home/admin/
-```
-
-**Dónde:** LXC. El primer comando copia el certificado a lectura pública; el usuario de servicio copia la clave desde un staging root-owned a su propio estado `0600`. La CA pública instalada y su confianza de sistema permanecen iguales.
+**Renovación:** certbot ejecuta automáticamente el hook tras una renovación satisfactoria. El hook espera 10 segundos para que terminen las operaciones HTTP en curso y luego instala el nuevo certificado, reinicia el MCP de forma ordenada y comprueba su salud con SNI. Durante esa espera el proceso activo conserva el certificado anterior en memoria; programe renovaciones antes de su vencimiento. No reemplace ni elimine el token de Cloudflare mientras certbot lo necesite. Para ver la fecha de vencimiento y probar la configuración de renovación:
 
 ```bash
-ssh -t admin@LXC_HOST 'sudo install -o root -g root -m 0644 /home/admin/server-renewed.crt /usr/local/share/miautrix-itflow-mcp/server-renewed.crt && sudo install -o root -g miautrix-itflow-mcp -m 0640 /home/admin/server-renewed.key /var/lib/mcp-key-staging/server-renewed.key && sudo -u miautrix-itflow-mcp install -m 0600 /var/lib/mcp-key-staging/server-renewed.key /var/lib/miautrix-itflow-mcp/server-renewed.key && sudo rm -f /var/lib/mcp-key-staging/server-renewed.key /home/admin/server-renewed.key /home/admin/server-renewed.csr'
-sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py set-network --bind IP_PRIVADA_APROBADA --allowed-sources ALLOWED_CIDRS --cert /usr/local/share/miautrix-itflow-mcp/server-renewed.crt --key /var/lib/miautrix-itflow-mcp/server-renewed.key
-sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
+sudo certbot certificates
+sudo certbot renew --dry-run
+sudo journalctl -u certbot.service --since today --no-pager
+sudo journalctl -u miautrix-itflow-mcp.service --since today --no-pager
 ```
 
-Sustituya `IP_PRIVADA_APROBADA` y `ALLOWED_CIDRS` por los valores exactos. Verifique `/healthz` desde un cliente autorizado y conserve la fecha de vencimiento. Para cambiar la CA, distribuya primero la nueva CA pública a todos los clientes y planifique una rotación coordinada.
+Si la renovación falla, corrija la causa que muestra certbot y revise ambos journals antes de reintentar. Si un certificado expira sin renovación, los clientes rechazan TLS y el MCP deja de ser alcanzable hasta renovar; esto es deliberado, no se sirve HTTP ni se reduce la verificación TLS como alternativa.
+
+Desde un cliente autorizado, `https://mcp-flow.miautrix.tech:8765/healthz` debe presentar un certificado público válido. Confirme también que el MCP solo escucha en la IP configurada y no en `0.0.0.0` ni `::`; una solicitud sin token desde un origen permitido debe dar `401`, y desde una dirección no permitida debe dar `403` aunque el token sea válido.
 
 ### TLS de ITFlow en el propio LXC
 
@@ -220,7 +195,8 @@ Lista de variables de `ARCHITECTURE.md`, sección 7:
 
 | Variable | Uso |
 |---|---|
-| `ITFLOW_BASE_URL` | URL base HTTPS de ITFlow con nombre TLS válido. |
+| `ITFLOW_BASE_URL` | URL base de ITFlow; D-20 usa `http://127.0.0.1` dentro del LXC. |
+| `ITFLOW_HOST_HEADER` | Nombre virtual de ITFlow; en D-20 es `flow.miautrix.tech` mientras la URL permanece en loopback. |
 | `ITFLOW_API_KEY_FILE` o `ITFLOW_API_KEY` | Archivo de clave recomendado, o valor directo; no defina ambos. |
 | `ITFLOW_CA_FILE` | CA adicional de ITFlow, por ejemplo Cloudflare Origin CA. |
 | `ITFLOW_TIMEOUT_SECONDS` | Tiempo límite por fase. |
@@ -244,28 +220,25 @@ Lista de variables de `ARCHITECTURE.md`, sección 7:
 
 ### Windows: Claude Code y Codex en modo LAN
 
-Instale solo el certificado público `mcp-ca.crt` en el almacén raíz del usuario Windows. `certutil` muestra un diálogo de confirmación; acepte solo si la huella fue verificada con el administrador. La clave privada de CA nunca se instala en Windows. Claude Code usa `NODE_EXTRA_CA_CERTS`; Codex tiene la variable `CODEX_CA_CERTIFICATE`. El uso del almacén de Windows por Codex queda **por comprobar** en su documentación oficial; use su variable específica. No desactive la validación de certificados.
+El certificado de D-21 es de Let's Encrypt, por lo que se valida con la cadena pública de confianza de cada cliente; no importe un certificado privado ni desactive la verificación. `certutil.exe -user -addstore Root` muestra un diálogo de confirmación y no se necesita para esta cadena pública. Si se adopta otra CA privada en el futuro, Claude Code puede usar `NODE_EXTRA_CA_CERTS`; el soporte del almacén de certificados de Windows y de una variable `CODEX_CA_CERTIFICATE` no queda confirmado por la documentación oficial de Codex y está **por comprobar**. Mantenga separados los tokens por cliente y no incluya tokens en argumentos de proceso.
 
 ```powershell
-$env:LXC_IP = Read-Host 'IP privada del LXC'
-certutil.exe -user -addstore Root C:\certs\mcp-ca.crt
-$env:NODE_EXTRA_CA_CERTS = 'C:\certs\mcp-ca.crt'
-$env:CODEX_CA_CERTIFICATE = 'C:\certs\mcp-ca.crt'
-curl.exe --cacert C:\certs\mcp-ca.crt "https://${env:LXC_IP}:8765/healthz"
+$env:MCP_HOST = 'mcp-flow.miautrix.tech'
+curl.exe "https://${env:MCP_HOST}:8765/healthz"
 $secure = Read-Host 'Token MCP de este cliente' -AsSecureString
 $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 try { $env:MCP_TOKEN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
 finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 ```
 
-La salida de `curl` debe ser `ok`. En Claude Code agregue a `.mcp.json` local del proyecto; no lo suba a Git:
+La salida de `curl` debe ser `ok`. Genere un token propio para cada cliente con `miautrix-itflow-mcp new-token` en el LXC; la herramienta imprime el bearer y su hash una sola vez. En Claude Code agregue a `.mcp.json` local del proyecto; no lo suba a Git:
 
 ```json
 {
   "mcpServers": {
     "miautrix-itflow": {
       "type": "http",
-      "url": "https://<LXC-IP>:8765/mcp",
+      "url": "https://mcp-flow.miautrix.tech:8765/mcp",
       "headers": { "Authorization": "Bearer ${MCP_TOKEN}" }
     }
   }
@@ -278,20 +251,19 @@ En `%USERPROFILE%\.codex\config.toml`, agregue sin borrar otras tablas:
 
 ```toml
 [mcp_servers.miautrix_itflow]
-url = "https://<LXC-IP>:8765/mcp"
+url = "https://mcp-flow.miautrix.tech:8765/mcp"
 bearer_token_env_var = "MCP_TOKEN"
 ```
 
-Inicie `codex` desde esa ventana y revise el MCP. La documentación oficial de Codex confirma `bearer_token_env_var`; `CODEX_CA_CERTIFICATE` no está confirmado por ella, por eso queda **por comprobar**. Documentación: [Codex MCP](https://developers.openai.com/codex/mcp) y [configuración](https://developers.openai.com/codex/config).
+Inicie `codex` desde esa ventana y revise el MCP. La documentación oficial de Codex confirma `bearer_token_env_var`; no confirma que Codex use el almacén de certificados de Windows ni `CODEX_CA_CERTIFICATE`, así que ambas opciones quedan **por comprobar**. La cadena pública de Let's Encrypt debe validarse sin configuración adicional. Documentación: [Codex MCP](https://developers.openai.com/codex/mcp) y [configuración](https://developers.openai.com/codex/config).
 
 ### Hermes
 
-Hermes Agent usa `~/.hermes/config.yaml`; el ejemplo documentado admite `headers`, sustitución `${VARIABLE}` desde `~/.hermes/.env` y `ssl_verify` con la ruta a un bundle CA. No comparta tokens entre clientes. Copie la CA pública a su carpeta Hermes y cree el archivo de token con el editor para no dejarlo en el historial de PowerShell:
+Hermes Agent usa `~/.hermes/config.yaml`; el ejemplo documentado admite `headers` y sustitución `${VARIABLE}` desde `~/.hermes/.env`. La cadena de Let's Encrypt es pública y no requiere copiar una CA. No comparta tokens entre clientes. Cree el archivo del bearer con el editor para no dejarlo en el historial de PowerShell:
 
 ```powershell
 $hermesDir = Join-Path $env:USERPROFILE ".hermes"
 New-Item -ItemType Directory -Force $hermesDir | Out-Null
-scp admin@LXC_HOST:/usr/local/share/miautrix-itflow-mcp/mcp-ca.crt (Join-Path $hermesDir "mcp-ca.crt")
 notepad (Join-Path $hermesDir ".env")
 notepad (Join-Path $hermesDir "config.yaml")
 icacls (Join-Path $hermesDir ".env") /inheritance:r /grant:r "${env:USERNAME}:(F)"
@@ -302,13 +274,12 @@ En `.env`, guarde `MCP_MIAUTRIX_ITFLOW_API_KEY=<token>` usando el token propio d
 ```yaml
 mcp_servers:
   miautrix_itflow:
-    url: "https://<LXC-IP>:8765/mcp"
+    url: "https://mcp-flow.miautrix.tech:8765/mcp"
     headers:
       Authorization: "Bearer ${MCP_MIAUTRIX_ITFLOW_API_KEY}"
-    ssl_verify: "C:/Users/<USUARIO>/.hermes/mcp-ca.crt"
 ```
 
-Reemplace `<LXC-IP>` y `<USUARIO>` por valores reales; no quite `ssl_verify` ni desactive la verificación. La documentación de Hermes describe esa forma de CA bundle; confirme con `hermes mcp test miautrix_itflow` que la versión instalada en Windows acepta la ruta y presenta el certificado válido. Si la prueba falla, no conecte Hermes por LAN; use la alternativa SSH solo en modo loopback. Referencia: [Hermes Agent MCP](https://hermesagent.com/docs/user-guide/features/mcp) y [referencia de configuración](https://hermesagent.com/docs/reference/mcp-config-reference).
+Use el token propio de Hermes creado con `new-token`; mantenga activa la verificación TLS. La documentación de Hermes describe la configuración MCP; confirme el acceso con `hermes mcp test miautrix_itflow`. Si un equipo no pertenece a `MCP_ALLOWED_SOURCES`, el servidor lo rechaza incluso con token válido. Referencia: [Hermes Agent MCP](https://hermesagent.com/docs/user-guide/features/mcp) y [referencia de configuración](https://hermesagent.com/docs/reference/mcp-config-reference).
 
 ### Alternativa SSH solo en modo loopback
 

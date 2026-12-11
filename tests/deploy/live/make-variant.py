@@ -7,6 +7,7 @@ import base64
 import csv
 import hashlib
 import io
+import re
 import shutil
 import sys
 import zipfile
@@ -29,6 +30,7 @@ def update_record(files: dict[str, bytes]) -> None:
 
 def mutate_wheel(path: Path, variant: str) -> None:
     files: dict[str, bytes] = {}
+    migration_name: str | None = None
     with zipfile.ZipFile(path) as archive:
         entries = [(info, archive.read(info.filename)) for info in archive.infolist()]
     for info, content in entries:
@@ -54,18 +56,25 @@ def mutate_wheel(path: Path, variant: str) -> None:
         files[name] = content
 
     if variant in {"migration-fail", "migration-success"}:
-        files["miautrix_itflow_mcp/storage/migrations/002_live_test.sql"] = (
-            b"CREATE TABLE live_test_upgrade (value TEXT NOT NULL);\n"
-        )
+        migration_numbers = [
+            int(match.group(1))
+            for name in files
+            if (
+                match := re.fullmatch(r"miautrix_itflow_mcp/storage/migrations/(\d+)_.*\.sql", name)
+            )
+        ]
+        next_version = max(migration_numbers, default=0) + 1
+        migration_name = f"miautrix_itflow_mcp/storage/migrations/{next_version:03d}_live_test.sql"
+        files[migration_name] = b"CREATE TABLE live_test_upgrade (value TEXT NOT NULL);\n"
 
     update_record(files)
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for info, _ in entries:
             archive.writestr(info, files[info.filename])
-        if variant in {"migration-fail", "migration-success"}:
+        if migration_name is not None:
             archive.writestr(
-                "miautrix_itflow_mcp/storage/migrations/002_live_test.sql",
-                files["miautrix_itflow_mcp/storage/migrations/002_live_test.sql"],
+                migration_name,
+                files[migration_name],
             )
 
 

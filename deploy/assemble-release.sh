@@ -87,7 +87,8 @@ rm -f -- "$OUT/deploy/.gitignore"
 cp "$ROOT/deploy/mcp_deploy.py" "$ROOT/deploy/database_helper.py" \
   "$ROOT/deploy/check-isolation.py" "$OUT/deploy/"
 cat > "$OUT/deploy/server.env.example" <<'ENV'
-ITFLOW_BASE_URL=https://itflow.example.invalid
+ITFLOW_BASE_URL=http://127.0.0.1
+ITFLOW_HOST_HEADER=flow.miautrix.tech
 ITFLOW_API_KEY_FILE=/var/lib/miautrix-itflow-mcp/itflow-api-key
 ITFLOW_CA_FILE=
 ITFLOW_TIMEOUT_SECONDS=20
