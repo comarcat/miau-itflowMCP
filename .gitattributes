@@ -1,3 +1,2 @@
-# Auto detect text files and perform LF normalization
-* text=auto
-deploy/** text eol=lf
+# Normalize text files to LF everywhere: deploy files run on Linux
+* text=auto eol=lf
