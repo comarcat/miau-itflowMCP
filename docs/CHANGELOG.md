@@ -13,5 +13,9 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - Contratos de código, arquitectura, modelo de seguridad y reglas para agentes (0.2).
 - `MCP_BIND` admite una dirección privada concreta (RFC 1918 o ULA) con TLS (`MCP_TLS_CERT_FILE`, `MCP_TLS_KEY_FILE`) y `MCP_ALLOWED_HOSTS` explícito; nuevo S-13 y decisión D-16 (0.2c).
 - Cliente HTTP de ITFlow: una sola petición por escritura, reintentos solo en lecturas, tope de tiempo total y paginación segura (1.1).
+- Avisos (`warnings`) en `ToolResult` y `ReadOutcome`; `VerifiedEntity` con `verified` y `warnings`: una escritura confirmada pero distinta de lo pedido queda `pending` con avisos fijos, que se guardan y se repiten igual tras reiniciar (0.2e).
 - Finales de línea LF en todo el repositorio, para que los scripts funcionen en Linux (0.2c).
 - `MCP_ALLOWED_SOURCES`: filtro de direcciones de origen, obligatorio fuera de loopback; `MCP_BIND` rechaza IPv4 entre corchetes y guarda el IPv6 sin ellos; nuevo S-14 y decisión D-17 (0.2d).
+- Identidad, permisos, registro de operaciones sin duplicados, recuperación tras caídas y auditoría (1.2).
+- ITFlow simulado, fiel al código PHP de 26.12.9, con fallos provocables y comprobación de que nada llega a un cliente (1.4).
+- Servidor MCP por stdio y HTTP con TLS, filtro de equipos permitidos, registro automático de herramientas, apagado ordenado e `itflow_health` (1.3).

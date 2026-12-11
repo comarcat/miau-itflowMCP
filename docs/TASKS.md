@@ -15,14 +15,15 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 0.1 | Auditoría upstream, versión ITFlow, endpoints, ADR | Arquitecto | — | done |
 | 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | done |
 | 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | done |
-| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | in_progress |
-| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress |
-| 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | in_progress |
+| 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | done |
+| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress (falta la composición real) |
+| 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
-| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | planned |
-| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | planned |
-| 2.3 | Tareas, gates, validación de cierre | Codex C | 1.1, 1.2 | planned |
-| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | planned |
+| 2.0 | Banco de pruebas común de las herramientas | Codex D | 1.2, 1.3, 1.4 | in_progress |
+| 2.1 | Proyectos, clientes, progreso, plantillas | Codex A | 1.1, 1.2 ¹ | review |
+| 2.2 | Tickets, notas, horas, bloqueo | Codex B | 1.1, 1.2 | in_progress |
+| 2.3 | Tareas, gates, validación de cierre | Codex A | 1.1, 1.2 | in_progress |
+| 2.4 | Documentos, filtros y privacidad | Codex D | 1.1, 1.2 | in_progress |
 | 3.1 | Integración y revisión de seguridad | Arquitecto + Codex | 1.3, 1.4, 2.1–2.4 | planned |
 | 3.2 | Instalación LXC y smoke tests | Codex | 3.1 | planned |
 | 3.3 | UAT en proyecto piloto y autorización de producción | Owner | 3.2 | planned |
@@ -77,33 +78,36 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 Pendiente menor: tres pruebas (tope total en POST, tope total con fallos rápidos y límite superior de enteros). El comportamiento ya se comprobó a mano; se añaden en 2.1.
 
 ### 1.2 Identidad, policy, auditoría, idempotencia — Codex B
-- [ ] Identidad autenticada; nunca tomada de los argumentos
-- [ ] Allowlist de clientes y proyectos, y permisos por rol
-- [ ] SQLite con migraciones: `pending`, `succeeded`, `failed`, `unknown`
-- [ ] Reserva transaccional antes del POST y rechazo si cambia el hash
-- [ ] Auditoría con redacción de texto sensible
-- [ ] Recuperación de operaciones pendientes tras reinicio
+- [x] Identidad autenticada; nunca tomada de los argumentos
+- [x] Allowlist de clientes y proyectos, y permisos por rol
+- [x] SQLite con migraciones: `pending`, `succeeded`, `failed`, `unknown`
+- [x] Reserva transaccional antes del POST y rechazo si cambia el hash
+- [x] Auditoría con redacción de texto sensible
+- [x] Recuperación de operaciones pendientes tras reinicio
 
-**Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17.
+**Aceptación:** tests negativos y de concurrencia en verde. Cubre A10, A12, A15 y A17. Revisado por Sonnet en tres rondas; commit `b746415`.
+
+El tope del apagado con SQLite ocupado se corrigió en `9dde02b`. Faltan dos pruebas menores (`write_confirmed`), que se añaden en 2.2.
 
 ### 1.3 Estructura MCP — Codex C
-- [ ] Servidor con SDK oficial, stdio y Streamable HTTP
-- [ ] Autenticación y validación de origen en HTTP; bind a localhost por defecto
-- [ ] TLS para el uso en la LAN (D-16)
-- [ ] `itflow_health`
-- [ ] `pyproject.toml`, lockfile, `.env.example` y wheel
+- [x] Servidor con SDK oficial, stdio y Streamable HTTP
+- [x] Autenticación y validación de origen en HTTP; bind a localhost por defecto
+- [x] TLS y filtro de equipos permitidos para el uso en la LAN (D-16, D-17)
+- [x] `itflow_health`
+- [x] `pyproject.toml`, lockfile, `.env.example` y wheel
+- [ ] Composición con los módulos reales y pruebas de extremo a extremo (gate G2)
 
 **Aceptación:** `tools/list` y `tools/call` responden con mock. Cubre A01 en simulación.
 
 ### 1.4 ITFlow simulado — Codex D
-- [ ] Respuestas por endpoint según la matriz 0.1 y el código PHP de ITFlow
-- [ ] Rechaza lo mismo que ITFlow: campos obligatorios, permisos y referencias inexistentes
+- [x] Respuestas por endpoint según la matriz 0.1 y el código PHP de ITFlow
+- [x] Rechaza lo mismo que ITFlow: campos obligatorios, permisos y referencias inexistentes
 
-**Aceptación:** un MCP con errores de contrato falla contra el simulador.
+**Aceptación:** un MCP con errores de contrato falla contra el simulador. Revisado por Sonnet en tres rondas; commit `31401fb`.
 
 ### 1.4b Operación y UAT — Codex E
 - [ ] Instalador idempotente, unit systemd, actualización y rollback
-- [ ] Certificado y filtro de equipos permitidos para la LAN (D-16)
+- [ ] Certificado para la LAN (D-16); el filtro de equipos lo aplica el MCP (D-17)
 - [ ] Runbook para el owner
 - [ ] `docs/UAT.md` con los casos A01–A18, en el orden de D-08
 
@@ -123,7 +127,7 @@ Cubre A02, A04 y A09.
 
 Cubre A03, A05 y A06.
 
-### 2.3 Tareas y gates — Codex C
+### 2.3 Tareas y gates — Codex A
 - [ ] `list_tasks`, `create_task`, `update_task`, `complete_task`
 - [ ] `request_approval`, `get_approval_status`
 - [ ] `prepare_project_closure` (sin mutar)

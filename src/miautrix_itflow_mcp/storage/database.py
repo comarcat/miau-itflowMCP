@@ -1,0 +1,507 @@
+"""SQLite persistence for idempotency, project provenance, and redacted audit."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+import threading
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+
+
+def load_warnings(raw: str | None) -> tuple[str, ...]:
+    """Parse stored warnings; anything unreadable counts as none."""
+    if not raw:
+        return ()
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(value, list):
+        return ()
+    return tuple(item for item in value if isinstance(item, str))
+
+
+class Database:
+    """Thread-serialized SQLite store; all blocking calls run via ``to_thread``."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self._connection: sqlite3.Connection | None = None
+        self._guard = threading.RLock()
+        self._lock_handle: Any = None
+        self._projects: set[int] = set()
+
+    async def start(self) -> None:
+        await asyncio.to_thread(self._start)
+
+    def _start(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        handle = os.fdopen(fd, "r+b", buffering=0)
+        try:
+            if os.name == "posix":
+                os.chmod(lock_path, 0o600)
+            if sys.platform == "win32":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    handle.write(b"0")
+                handle.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, BlockingIOError):
+            handle.close()
+            raise RuntimeError("The database is already in use by another instance.") from None
+        except BaseException:
+            handle.close()
+            raise
+        self._lock_handle = handle
+        connection: sqlite3.Connection | None = None
+        try:
+            db_fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(db_fd)
+            if os.name == "posix":
+                os.chmod(self.path, 0o600)
+            connection = sqlite3.connect(
+                self.path, timeout=5, isolation_level=None, check_same_thread=False
+            )
+            connection.row_factory = sqlite3.Row
+            with self._guard:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA foreign_keys=ON")
+                connection.execute("PRAGMA busy_timeout=5000")
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                migration_files = sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql"))
+                latest = max((int(path.name[:3]) for path in migration_files), default=0)
+                if version > latest:
+                    raise RuntimeError("Database schema is newer than this application supports.")
+                for source in migration_files:
+                    target = int(source.name[:3])
+                    if target <= version:
+                        continue
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        for statement in source.read_text(encoding="utf-8").split(";"):
+                            if statement.strip():
+                                connection.execute(statement)
+                        connection.execute(f"PRAGMA user_version={target}")
+                        connection.execute("COMMIT")
+                    except BaseException:
+                        connection.execute("ROLLBACK")
+                        raise
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    connection.execute(
+                        "UPDATE operations SET status='unknown', updated_at=? "
+                        "WHERE status='pending'",
+                        (_now(),),
+                    )
+                    connection.execute(
+                        "UPDATE operation_steps SET status='unknown' WHERE status='attempting'"
+                    )
+                    connection.execute(
+                        "UPDATE audit SET "
+                        "outcome=(SELECT status FROM operations "
+                        "WHERE operations.identity=audit.identity "
+                        "AND operations.operation_id=audit.operation_id), "
+                        "error_code=(SELECT error_code FROM operations "
+                        "WHERE operations.identity=audit.identity "
+                        "AND operations.operation_id=audit.operation_id), "
+                        "client_id=COALESCE(client_id,(SELECT client_id FROM operations "
+                        "WHERE operations.identity=audit.identity "
+                        "AND operations.operation_id=audit.operation_id)), "
+                        "project_id=COALESCE(project_id,(SELECT COALESCE(project_id, "
+                        "CASE WHEN entity_type='project' THEN entity_id END) FROM operations "
+                        "WHERE operations.identity=audit.identity "
+                        "AND operations.operation_id=audit.operation_id)), "
+                        "ticket_id=COALESCE(ticket_id,(SELECT ticket_id FROM operations "
+                        "WHERE operations.identity=audit.identity "
+                        "AND operations.operation_id=audit.operation_id)), "
+                        "entity_id=COALESCE(entity_id,(SELECT entity_id FROM operations "
+                        "WHERE operations.identity=audit.identity "
+                        "AND operations.operation_id=audit.operation_id)) "
+                        "WHERE outcome='pending' AND EXISTS (SELECT 1 FROM operations "
+                        "WHERE operations.identity=audit.identity "
+                        "AND operations.operation_id=audit.operation_id "
+                        "AND operations.status IN ('failed','succeeded','unknown'))"
+                    )
+                    connection.execute("COMMIT")
+                except BaseException:
+                    connection.execute("ROLLBACK")
+                    raise
+                self._projects = {
+                    int(row[0])
+                    for row in connection.execute("SELECT project_id FROM projects_created")
+                }
+            self._connection = connection
+        except BaseException:
+            if connection is not None:
+                connection.close()
+            self.close_lock()
+            raise
+
+    def close_lock(self) -> None:
+        if self._lock_handle is None:
+            return
+        if sys.platform == "win32":
+            import msvcrt
+
+            self._lock_handle.seek(0)
+            with contextlib.suppress(OSError):
+                msvcrt.locking(self._lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_UN)
+        self._lock_handle.close()
+        self._lock_handle = None
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._close)
+
+    def _close(self) -> None:
+        with self._guard:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+            self.close_lock()
+
+    def _db(self) -> sqlite3.Connection:
+        if self._connection is None:
+            raise RuntimeError("Database is not started.")
+        return self._connection
+
+    async def lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._lookup, identity, op_id)
+
+    def _lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
+        with self._guard:
+            row = (
+                self._db()
+                .execute(
+                    "SELECT * FROM operations WHERE identity=? AND operation_id=?",
+                    (identity, op_id),
+                )
+                .fetchone()
+            )
+            return None if row is None else dict(row)
+
+    async def reserve(
+        self,
+        identity: str,
+        op_id: str,
+        tool: str,
+        payload_hash: str,
+        scope: dict[str, int | None],
+        audit: dict[str, Any],
+    ) -> tuple[str, dict[str, Any] | None, int | None]:
+        return await asyncio.to_thread(
+            self._reserve, identity, op_id, tool, payload_hash, scope, audit
+        )
+
+    def _reserve(
+        self,
+        identity: str,
+        op_id: str,
+        tool: str,
+        payload_hash: str,
+        scope: dict[str, int | None],
+        audit: dict[str, Any],
+    ) -> tuple[str, dict[str, Any] | None, int | None]:
+        with self._guard:
+            db = self._db()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute(
+                    "SELECT * FROM operations WHERE identity=? AND operation_id=?",
+                    (identity, op_id),
+                ).fetchone()
+                if row is None:
+                    now = _now()
+                    db.execute(
+                        "INSERT INTO operations("
+                        "identity,operation_id,tool,payload_hash,status,created_at,updated_at,"
+                        "client_id,project_id,ticket_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            identity,
+                            op_id,
+                            tool,
+                            payload_hash,
+                            "pending",
+                            now,
+                            now,
+                            scope["client_id"],
+                            scope["project_id"],
+                            scope["ticket_id"],
+                        ),
+                    )
+                    audit_id = self._insert_audit(db, audit)
+                    db.execute("COMMIT")
+                    return "acquired", None, audit_id
+                prior = dict(row)
+                if prior["payload_hash"] != payload_hash:
+                    db.execute("COMMIT")
+                    return "mismatch", prior, None
+                state = str(prior["status"])
+                if (state == "failed" and bool(prior["retryable"])) or state == "unknown":
+                    changed = db.execute(
+                        "UPDATE operations SET status='pending',error_code=NULL,"
+                        "error_message=NULL,retryable=0,updated_at=? "
+                        "WHERE identity=? AND operation_id=? AND status=?",
+                        (_now(), identity, op_id, state),
+                    ).rowcount
+                    if changed == 1:
+                        audit_id = self._insert_audit(db, audit)
+                        db.execute("COMMIT")
+                        return "acquired", prior, audit_id
+                    db.execute("COMMIT")
+                    return "busy", prior, None
+                if state == "pending":
+                    db.execute("COMMIT")
+                    return "busy", prior, None
+                db.execute("COMMIT")
+                return "existing", prior, None
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    async def set_status(self, identity: str, op_id: str, status: str, **fields: Any) -> None:
+        await asyncio.to_thread(self._set_status, identity, op_id, status, fields)
+
+    def _set_status(self, identity: str, op_id: str, status: str, fields: dict[str, Any]) -> None:
+        allowed = {
+            "result_json",
+            "error_code",
+            "error_message",
+            "retryable",
+            "entity_type",
+            "entity_id",
+            "verification",
+            "warnings_json",
+        }
+        assignments = {key: value for key, value in fields.items() if key in allowed}
+        if status in {"pending", "succeeded"}:
+            assignments.setdefault("error_code", None)
+            assignments.setdefault("error_message", None)
+            assignments.setdefault("retryable", 0)
+        assignments.update(status=status, updated_at=_now())
+        statement = ",".join(f"{key}=?" for key in assignments)
+        with self._guard:
+            self._db().execute(
+                f"UPDATE operations SET {statement} WHERE identity=? AND operation_id=?",  # noqa: S608
+                (*assignments.values(), identity, op_id),
+            )
+
+    async def set_step(
+        self,
+        identity: str,
+        op_id: str,
+        name: str,
+        status: str,
+        entity_id: int | None = None,
+        result: dict[str, Any] | None = None,
+        project_id: int | None = None,
+        verified: bool = True,
+        warnings: Sequence[str] = (),
+    ) -> None:
+        await asyncio.to_thread(
+            self._set_step,
+            identity,
+            op_id,
+            name,
+            status,
+            entity_id,
+            result,
+            project_id,
+            verified,
+            tuple(warnings),
+        )
+
+    def _set_step(
+        self,
+        identity: str,
+        op_id: str,
+        name: str,
+        status: str,
+        entity_id: int | None,
+        result: dict[str, Any] | None,
+        project_id: int | None,
+        verified: bool,
+        warnings: tuple[str, ...],
+    ) -> None:
+        with self._guard:
+            db = self._db()
+            db.execute("BEGIN IMMEDIATE")
+            recorded_project = (
+                project_id
+                if project_id is not None and status in {"written", "succeeded"}
+                else None
+            )
+            try:
+                db.execute(
+                    "INSERT INTO operation_steps("
+                    "identity,operation_id,step_name,status,entity_id,result_json,"
+                    "verified,warnings_json) "
+                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(identity,operation_id,step_name) "
+                    "DO UPDATE SET status=excluded.status,entity_id=excluded.entity_id,"
+                    "result_json=excluded.result_json,verified=excluded.verified,"
+                    "warnings_json=excluded.warnings_json",
+                    (
+                        identity,
+                        op_id,
+                        name,
+                        status,
+                        entity_id,
+                        json.dumps(result) if result is not None else None,
+                        int(verified),
+                        json.dumps(list(warnings)) if warnings else None,
+                    ),
+                )
+                if recorded_project is not None:
+                    db.execute(
+                        "INSERT OR IGNORE INTO projects_created(project_id,created_at) VALUES(?,?)",
+                        (recorded_project, _now()),
+                    )
+                db.execute("COMMIT")
+                if recorded_project is not None:
+                    self._projects.add(recorded_project)
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    async def step_status(self, identity: str, op_id: str, name: str) -> str | None:
+        return await asyncio.to_thread(self._step_status, identity, op_id, name)
+
+    def _step_status(self, identity: str, op_id: str, name: str) -> str | None:
+        with self._guard:
+            row = (
+                self._db()
+                .execute(
+                    "SELECT status FROM operation_steps "
+                    "WHERE identity=? AND operation_id=? AND step_name=?",
+                    (identity, op_id, name),
+                )
+                .fetchone()
+            )
+            return None if row is None else str(row[0])
+
+    async def step_result(self, identity: str, op_id: str, name: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._step_result, identity, op_id, name)
+
+    def _step_result(self, identity: str, op_id: str, name: str) -> dict[str, Any] | None:
+        with self._guard:
+            row = (
+                self._db()
+                .execute(
+                    "SELECT entity_id,result_json,verified,warnings_json FROM operation_steps "
+                    "WHERE identity=? AND operation_id=? AND step_name=? "
+                    "AND status IN ('written','succeeded')",
+                    (identity, op_id, name),
+                )
+                .fetchone()
+            )
+            return None if row is None else self._step_row(row)
+
+    @staticmethod
+    def _step_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "entity_id": row[0],
+            "data": json.loads(row[1]) if row[1] else None,
+            "verified": bool(row[2]),
+            "warnings": load_warnings(row[3]),
+        }
+
+    async def audit(self, **fields: Any) -> None:
+        await asyncio.to_thread(self._audit, fields)
+
+    @staticmethod
+    def _insert_audit(db: sqlite3.Connection, fields: dict[str, Any]) -> int:
+        keys = (
+            "timestamp",
+            "identity",
+            "tool",
+            "operation_id",
+            "payload_hash",
+            "client_id",
+            "project_id",
+            "ticket_id",
+            "entity_id",
+            "outcome",
+            "error_code",
+            "correlation_id",
+            "duration_ms",
+        )
+        values = [fields.get(key, _now() if key == "timestamp" else None) for key in keys]
+        cursor = db.execute(
+            f"INSERT INTO audit({','.join(keys)}) VALUES({','.join('?' for _ in keys)})",
+            values,
+        )
+        return int(cursor.lastrowid or 0)
+
+    def _audit(self, fields: dict[str, Any]) -> None:
+        with self._guard:
+            self._insert_audit(self._db(), fields)
+
+    def is_created_by_mcp(self, project_id: int) -> bool:
+        return project_id in self._projects
+
+    async def last_step_result(self, identity: str, op_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._last_step_result, identity, op_id)
+
+    def _last_step_result(self, identity: str, op_id: str) -> dict[str, Any] | None:
+        with self._guard:
+            row = (
+                self._db()
+                .execute(
+                    "SELECT entity_id,result_json,verified,warnings_json FROM operation_steps "
+                    "WHERE identity=? AND operation_id=? AND status IN ('written','succeeded') "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (identity, op_id),
+                )
+                .fetchone()
+            )
+            return None if row is None else self._step_row(row)
+
+    async def audit_call(self, **fields: Any) -> None:
+        await self.audit(**fields)
+
+    async def finish_audit(self, audit_id: int, **fields: Any) -> None:
+        await asyncio.to_thread(self._finish_audit, audit_id, fields)
+
+    def _finish_audit(self, audit_id: int, fields: dict[str, Any]) -> None:
+        columns = {
+            "outcome",
+            "error_code",
+            "client_id",
+            "project_id",
+            "ticket_id",
+            "entity_id",
+            "duration_ms",
+        }
+        values = {key: value for key, value in fields.items() if key in columns}
+        assignments = ",".join(f"{key}=?" for key in values)
+        with self._guard:
+            self._db().execute(
+                f"UPDATE audit SET {assignments} WHERE id=?",  # noqa: S608
+                (*values.values(), audit_id),
+            )

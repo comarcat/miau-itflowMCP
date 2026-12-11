@@ -15,13 +15,18 @@ Errores encontrados durante el desarrollo, las pruebas y el despliegue. Los ries
 | ERR-001 | 2026-12-10 | 1.1 | Alta | Una respuesta ambigua a una escritura se daba por rechazada, lo que invitaba a repetirla | Resuelto (`8117f81`) |
 | ERR-002 | 2026-12-10 | 1.1 | Media | El límite de tiempo era por intento: una lectura podía tardar 16 veces lo configurado | Resuelto (`b2b9e36`) |
 | ERR-003 | 2026-12-10 | 1.1 | Baja | Un error interno conservaba en memoria la petición con la API key | Resuelto (`b2b9e36`) |
-| ERR-004 | 2026-12-10 | 1.2 | Alta | Una operación `unknown` podía volver a enviarse y duplicar datos | En corrección |
-| ERR-005 | 2026-12-10 | 1.3 | Alta | Al detener el servicio se cortaba sin cerrar la base de datos ni las operaciones en curso | En corrección |
-| ERR-006 | 2026-12-10 | 1.3 | Media | Un token puesto en la URL quedaba en el registro de accesos | En corrección |
-| ERR-007 | 2026-12-10 | 1.4 | Alta | El simulador aceptaba peticiones que ITFlow rechaza, y ocultaba errores del MCP | En corrección |
+| ERR-004 | 2026-12-10 | 1.2 | Alta | Una operación `unknown` podía volver a enviarse y duplicar datos | Resuelto (`502e9a8`) |
+| ERR-005 | 2026-12-10 | 1.3 | Alta | Al detener el servicio se cortaba sin cerrar la base de datos ni las operaciones en curso | Resuelto (`d148707`) |
+| ERR-006 | 2026-12-10 | 1.3 | Media | Un token puesto en la URL quedaba en el registro de accesos | Resuelto (`d148707`) |
+| ERR-007 | 2026-12-10 | 1.4 | Alta | El simulador aceptaba peticiones que ITFlow rechaza, y ocultaba errores del MCP | Resuelto (`d7fa917`) |
 | ERR-008 | 2026-12-10 | 1.4b | Alta | El servicio instalado no podía leer su clave y el rollback automático no funcionaba | En corrección |
+| ERR-009 | 2026-12-10 | 1.2 | Alta | Tras una caída entre dos pasos, la operación no podía terminar y empujaba a duplicar la nota | Resuelto (`b746415`) |
+| ERR-010 | 2026-12-10 | 1.2 | Media | Con la base de datos ocupada, el apagado tardaba 32 s | Resuelto (`9dde02b`) |
+| ERR-011 | 2026-12-10 | 1.3 | Alta | Con un cliente MCP conectado, el servicio no se detenía nunca | Resuelto (`61610fb`) |
+| ERR-012 | 2026-12-10 | 1.4b | Alta | La instalación nueva no podía terminar y una actualización fallida dejaba el servicio caído | En corrección, con diseño nuevo (D-17) |
+| ERR-013 | 2026-12-10 | 0.2d | Media | Un valor vacío como `,` se aceptaba como lista de equipos permitidos | Resuelto (`e2e133c`) |
 
-Todos se detectaron en revisión, antes de integrar en `main`. Ninguno llegó a producción.
+Todos se detectaron en revisión antes de integrar en `main`, salvo ERR-010, que se integró a sabiendas con la corrección ya encargada, y ERR-013, que se detectó y corrigió minutos después de integrarlo. Ninguno llegó a producción.
 
 ## Plantilla
 

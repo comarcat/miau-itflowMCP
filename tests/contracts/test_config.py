@@ -488,6 +488,15 @@ def test_private_bind_requires_allowed_sources(env: dict[str, str], tmp_path: Pa
     assert "MCP_ALLOWED_SOURCES: required" in text and "10.0.0.5" not in text
 
 
+@pytest.mark.parametrize("raw", [",", " , ,"])
+def test_private_bind_rejects_blank_allowed_sources(
+    env: dict[str, str], tmp_path: Path, raw: str
+) -> None:
+    lan = lan_env(env, tmp_path, "10.0.0.5")
+    lan["MCP_ALLOWED_SOURCES"] = raw
+    assert "MCP_ALLOWED_SOURCES: required" in problems_of(lan)
+
+
 def test_loopback_bind_may_set_allowed_sources(env: dict[str, str]) -> None:
     env["MCP_ALLOWED_SOURCES"] = "192.168.7.0/24"
     assert [str(n) for n in load_settings(env).allowed_sources] == ["192.168.7.0/24"]

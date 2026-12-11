@@ -32,7 +32,11 @@ Error mapping inside the runner: ``prepare`` or ``precheck`` raising ``AppError`
 failed ``ToolResult`` with that code and no reservation. A ``Step`` whose ``api.write`` raises
 ``UpstreamRejected`` or ``UpstreamUncertain`` is classified as in ARCHITECTURE.md
 section 5. If ``verify`` raises any ``AppError`` after a successful POST, the step counts
-as written and the result carries ``verification="pending"``; the POST is never repeated.
+as written and the result carries ``verification="pending"`` and a fixed warning; the POST
+is never repeated. A ``VerifiedEntity`` with ``verified=False`` gives the same
+``pending``, with the warnings of the entity. Warnings of all steps are kept in order
+without repeats (at most 10 of at most 200 characters), stored with the step and the
+operation, and returned identically on replay.
 """
 
 from __future__ import annotations
@@ -70,11 +74,23 @@ class VerifiedEntity:
     Attributes:
         entity_id: ID of the entity (``ToolResult.entity_id``).
         data: JSON-compatible dictionary produced by an entity's ``to_data()``; it holds
-            only fields declared in ``entities.py``.
+            only fields declared in ``entities.py`` for everything that comes from ITFlow.
+            Envelope keys that our own code creates (``notes``, ``blockers``, ``ready``)
+            are allowed too.
+        verified: False when the re-read shows that ITFlow stored something other than
+            what was sent. ``data`` is then the REAL current data. The write is confirmed
+            and never sent again; the runner reports ``verification="pending"``. In
+            ``already_satisfied`` nothing was written, so the flag is ignored there.
+        warnings: Fixed notices of ours, such as ``"assigned_to: ITFlow stored a
+            different value."``: one per differing field, never the content of a value,
+            an ITFlow text or a secret. Informative warnings may accompany
+            ``verified=True``.
     """
 
     entity_id: int
     data: dict[str, Any]
+    verified: bool = True
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +139,7 @@ class ReadOutcome:
         items: Scoped items for ``LISTING``; empty otherwise.
         parent: Optional scope of the container of a ``LISTING`` (for example the project
             whose tickets are listed); None otherwise.
+        warnings: Optional fixed notices of ours, copied by the runner to the result.
     """
 
     kind: ReadKind
@@ -132,6 +149,7 @@ class ReadOutcome:
     scope: Scope | None = None
     items: tuple[ScopedItem, ...] = ()
     parent: Scope | None = None
+    warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.entity_type:
@@ -152,22 +170,42 @@ class ReadOutcome:
 
     @classmethod
     def single(
-        cls, entity_type: str, entity_id: int, data: dict[str, Any], scope: Scope
+        cls,
+        entity_type: str,
+        entity_id: int,
+        data: dict[str, Any],
+        scope: Scope,
+        warnings: tuple[str, ...] = (),
     ) -> ReadOutcome:
         """One entity whose real scope was read from ITFlow."""
-        return cls(ReadKind.SINGLE, entity_type, entity_id=entity_id, data=data, scope=scope)
+        return cls(
+            ReadKind.SINGLE,
+            entity_type,
+            entity_id=entity_id,
+            data=data,
+            scope=scope,
+            warnings=warnings,
+        )
 
     @classmethod
     def listing(
-        cls, entity_type: str, items: Sequence[ScopedItem], parent: Scope | None = None
+        cls,
+        entity_type: str,
+        items: Sequence[ScopedItem],
+        parent: Scope | None = None,
+        warnings: tuple[str, ...] = (),
     ) -> ReadOutcome:
         """A list; the runner filters each item with ``policy.allows``."""
-        return cls(ReadKind.LISTING, entity_type, items=tuple(items), parent=parent)
+        return cls(
+            ReadKind.LISTING, entity_type, items=tuple(items), parent=parent, warnings=warnings
+        )
 
     @classmethod
-    def unscoped(cls, entity_type: str, data: dict[str, Any]) -> ReadOutcome:
+    def unscoped(
+        cls, entity_type: str, data: dict[str, Any], warnings: tuple[str, ...] = ()
+    ) -> ReadOutcome:
         """Data about no entity. Accepted only from ``itflow_health``."""
-        return cls(ReadKind.UNSCOPED, entity_type, data=data)
+        return cls(ReadKind.UNSCOPED, entity_type, data=data, warnings=warnings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,12 +218,18 @@ class Step:
         body: JSON body. It must already contain the real ``client_id`` read from ITFlow
             and the ``MCP-REF`` reference where the endpoint has a field for it.
         verify: Called once after a successful POST. Re-reads ITFlow and returns the
-            entity as it is now. Raises ``AppError`` if it cannot confirm (the runner
-            then reports ``verification="pending"``).
+            entity as it is now. If every field sent is as asked it returns
+            ``verified=True``. If some field differs it returns the REAL current data with
+            ``verified=False`` and one fixed warning per field (never a value). It raises
+            only if it cannot read or find the entity; the runner then reports
+            ``verification="pending"`` with a fixed warning. Either way the POST is never
+            repeated.
         reconcile: Called when a previous attempt ended in ``unknown``; a step in that state
             is never POSTed again, only reconciled. Only reads. Returns
             the entity if the write is found (by ``MCP-REF``, or for tasks by exact name),
-            None if it is not there, in which case the operation stays ``unknown``. Raises
+            None if it is not there, in which case the operation stays ``unknown``. An
+            entity with ``verified=False`` is a confirmed write whose verification is
+            pending. Raises
             ``AppError`` (for example ``conflict`` on several matches) to send the
             operation to human review; it also stays ``unknown``.
     """

@@ -613,7 +613,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
                 )
                 break
             sources.append(network)
-    if exposed and not sources and get("MCP_ALLOWED_SOURCES") is None:
+    if exposed and not _csv(get("MCP_ALLOWED_SOURCES") or ""):
         problems.add("MCP_ALLOWED_SOURCES: required when MCP_BIND is not loopback.")
     origins = tuple(_csv(get("MCP_ALLOWED_ORIGINS") or ""))
     if any(not _ORIGIN_RE.match(o) for o in origins):

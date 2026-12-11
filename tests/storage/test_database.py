@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+import miautrix_itflow_mcp.storage.database as database_module
+from miautrix_itflow_mcp.storage import Database
+
+
+def _audit() -> dict[str, object]:
+    return {
+        "identity": "fake-reader",
+        "tool": "create_project",
+        "operation_id": "op-crash-001",
+        "payload_hash": "a" * 64,
+        "outcome": "pending",
+        "duration_ms": 0,
+    }
+
+
+@pytest.mark.anyio
+async def test_migrations_lock_permissions_and_reopen_unknown(tmp_path) -> None:
+    path = tmp_path / "state.sqlite"
+    db = Database(path)
+    await db.start()
+    pragmas = await asyncio.to_thread(
+        lambda: (
+            db._connection.execute("PRAGMA journal_mode").fetchone()[0],
+            db._connection.execute("PRAGMA foreign_keys").fetchone()[0],
+            db._connection.execute("PRAGMA busy_timeout").fetchone()[0],
+        )
+    )
+    assert str(pragmas[0]).lower() == "wal"
+    assert pragmas[1] == 1
+    assert pragmas[2] == 5000
+    operations_columns = await asyncio.to_thread(
+        lambda: {
+            row[1]: row[3]
+            for row in db._connection.execute("PRAGMA table_info(operations)").fetchall()
+        }
+    )
+    assert operations_columns["client_id"] == 1
+    with pytest.raises(sqlite3.IntegrityError):
+        await asyncio.to_thread(
+            db._connection.execute,
+            "INSERT INTO operations(identity,operation_id,tool,payload_hash,status,"
+            "created_at,updated_at,client_id) VALUES('x','y','z','h','pending','n','n',NULL)",
+        )
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    acquired, _, _ = await db.reserve(
+        "fake-reader", "op-crash-001", "create_project", "a" * 64, scope, _audit()
+    )
+    assert acquired == "acquired"
+    await db.set_step("fake-reader", "op-crash-001", "project", "attempting")
+    second = Database(path)
+    with pytest.raises(RuntimeError, match="already in use"):
+        await second.start()
+    await db.close()
+
+    reopened = Database(path)
+    await reopened.start()
+    assert (await reopened.lookup("fake-reader", "op-crash-001"))["status"] == "unknown"
+    assert await reopened.step_status("fake-reader", "op-crash-001", "project") == "unknown"
+    await reopened.close()
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.with_suffix(".sqlite.lock").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.anyio
+async def test_unknown_reclaim_is_compare_and_set(tmp_path) -> None:
+    db = Database(tmp_path / "cas.sqlite")
+    await db.start()
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    await db.reserve("i", "op-cas-001", "x", "h", scope, _audit())
+    await db.set_status("i", "op-cas-001", "unknown")
+    results = await asyncio.gather(
+        *[db.reserve("i", "op-cas-001", "x", "h", scope, _audit()) for _ in range(12)]
+    )
+    assert sum(result[0] == "acquired" for result in results) == 1
+    assert sum(result[0] == "busy" for result in results) == 11
+    await db.close()
+
+
+@pytest.mark.anyio
+async def test_refuses_newer_schema_and_releases_lock_on_start_failure(tmp_path) -> None:
+    path = tmp_path / "future.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA user_version=99")
+    connection.close()
+    db = Database(path)
+    with pytest.raises(RuntimeError, match="newer"):
+        await db.start()
+    with sqlite3.connect(path) as reopened:
+        reopened.execute("PRAGMA user_version=0")
+    next_db = Database(path)
+    await next_db.start()
+    await next_db.close()
+
+
+@pytest.mark.anyio
+async def test_synthetic_second_migration_is_atomic_and_retryable(tmp_path, monkeypatch) -> None:
+    migration_dir = tmp_path / "migrations"
+    migration_dir.mkdir()
+    source = Path(database_module.__file__).parent / "migrations" / "001_initial.sql"
+    (migration_dir / "001_initial.sql").write_text(
+        source.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    second = migration_dir / "002_synthetic.sql"
+    second.write_text(
+        "CREATE TABLE synthetic_migration (value INTEGER NOT NULL);"
+        "INSERT INTO table_that_does_not_exist VALUES (1);",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", migration_dir)
+    original_connect = sqlite3.connect
+    rollbacks = 0
+
+    class RecordingConnection:
+        def __init__(self, connection):
+            object.__setattr__(self, "_connection", connection)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+        def __setattr__(self, name, value):
+            setattr(self._connection, name, value)
+
+        def execute(self, statement, *args):
+            nonlocal rollbacks
+            if statement.strip().upper() == "ROLLBACK":
+                rollbacks += 1
+            return self._connection.execute(statement, *args)
+
+    def recording_connect(*args, **kwargs):
+        return RecordingConnection(original_connect(*args, **kwargs))
+
+    monkeypatch.setattr(sqlite3, "connect", recording_connect)
+    path = tmp_path / "migration.sqlite"
+    failed = Database(path)
+    with pytest.raises(sqlite3.OperationalError):
+        await failed.start()
+    assert rollbacks == 1
+    monkeypatch.setattr(sqlite3, "connect", original_connect)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='synthetic_migration'"
+            ).fetchone()
+            is None
+        )
+
+    second.write_text(
+        "CREATE TABLE synthetic_migration (value INTEGER NOT NULL);", encoding="utf-8"
+    )
+    recovered = Database(path)
+    await recovered.start()
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='synthetic_migration'"
+            ).fetchone()[0]
+            == "synthetic_migration"
+        )
+    await recovered.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("crash_at", ["reserved", "attempting", "written", "verified", "completed"])
+async def test_A15_crash_points_reopen_to_safe_recoverable_state(tmp_path, crash_at) -> None:
+    path = tmp_path / f"{crash_at}.sqlite"
+    db = Database(path)
+    await db.start()
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    crash_audit = _audit()
+    crash_audit.update(identity="crash", operation_id="crash-op-001")
+    await db.reserve("crash", "crash-op-001", "create_project", "hash", scope, crash_audit)
+    if crash_at != "reserved":
+        await db.set_step("crash", "crash-op-001", "create", "attempting")
+    if crash_at in {"written", "verified", "completed"}:
+        await db.set_step(
+            "crash",
+            "crash-op-001",
+            "create",
+            "written",
+            901,
+            {"project_id": 901},
+            project_id=901,
+        )
+    if crash_at in {"verified", "completed"}:
+        await db.set_step("crash", "crash-op-001", "create", "succeeded", 901, {"project_id": 901})
+    if crash_at == "completed":
+        await db.set_status(
+            "crash",
+            "crash-op-001",
+            "succeeded",
+            result_json='{"project_id":901}',
+            entity_type="project",
+            entity_id=901,
+            verification="verified",
+        )
+    await db.close()
+
+    resumed = Database(path)
+    await resumed.start()
+    expected_operation = "succeeded" if crash_at == "completed" else "unknown"
+    assert (await resumed.lookup("crash", "crash-op-001"))["status"] == expected_operation
+    audit_outcome = await asyncio.to_thread(
+        lambda: resumed._connection.execute(
+            "SELECT outcome FROM audit WHERE operation_id='crash-op-001'"
+        ).fetchone()[0]
+    )
+    assert audit_outcome == ("succeeded" if crash_at == "completed" else "unknown")
+    if crash_at in {"written", "verified", "completed"}:
+        expected_step = "written" if crash_at == "written" else "succeeded"
+        assert await resumed.step_status("crash", "crash-op-001", "create") == expected_step
+        assert resumed.is_created_by_mcp(901)
+        result = await resumed.step_result("crash", "crash-op-001", "create")
+        assert result == {
+            "entity_id": 901,
+            "data": {"project_id": 901},
+            "verified": True,
+            "warnings": (),
+        }
+    elif crash_at in {"reserved", "attempting"}:
+        step = await resumed.step_status("crash", "crash-op-001", "create")
+        assert step == (None if crash_at == "reserved" else "unknown")
+    await resumed.close()
+
+
+@pytest.mark.anyio
+async def test_step_warnings_and_verified_flag_survive_reopen(tmp_path) -> None:
+    path = tmp_path / "warn.sqlite"
+    db = Database(path)
+    await db.start()
+    scope = {"client_id": 0, "project_id": None, "ticket_id": None}
+    await db.reserve("w", "warn-op-0001", "create_project", "hash", scope, _audit())
+    await db.set_step(
+        "w",
+        "warn-op-0001",
+        "one",
+        "succeeded",
+        7,
+        {"id": 7},
+        verified=False,
+        warnings=("assigned_to: ITFlow stored a different value.", "second"),
+    )
+    await db.set_step("w", "warn-op-0001", "two", "succeeded", 8, {"id": 8})
+    await db.set_status("w", "warn-op-0001", "succeeded", warnings_json='["x"]')
+    await db.close()
+
+    reopened = Database(path)
+    await reopened.start()
+    first = await reopened.step_result("w", "warn-op-0001", "one")
+    assert first == {
+        "entity_id": 7,
+        "data": {"id": 7},
+        "verified": False,
+        "warnings": ("assigned_to: ITFlow stored a different value.", "second"),
+    }
+    second = await reopened.step_result("w", "warn-op-0001", "two")
+    assert second is not None and second["verified"] is True and second["warnings"] == ()
+    last = await reopened.last_step_result("w", "warn-op-0001")
+    assert last is not None and last["entity_id"] == 8
+    assert (await reopened.lookup("w", "warn-op-0001"))["warnings_json"] == '["x"]'
+    await reopened.close()
+
+
+def test_load_warnings_tolerates_garbage() -> None:
+    load = database_module.load_warnings
+    assert load(None) == () and load("") == () and load("not json") == ()
+    assert load('{"a": 1}') == () and load('["a", 3, "b"]') == ("a", "b")
