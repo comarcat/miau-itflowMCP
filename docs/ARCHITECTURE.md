@@ -140,7 +140,7 @@ Clave única: `(identidad, operation_id)`. El hash se calcula sobre la herramien
 - Los avisos y la marca de verificación se guardan con cada paso y con la operación (`operation_steps.verified`, `warnings_json`; `operations.warnings_json`). Una repetición devuelve exactamente el mismo resultado, avisos incluidos, también tras reiniciar. Un fallo definitivo repetido devuelve también los avisos de los pasos anteriores.
 - Cada paso guarda su estado. `complete_task` usa dos: nota de evidencia y completar.
 
-Los listados de documentos cuentan bytes al recibir cada fragmento de transporte, también cuando una respuesta falla y se reintenta. El último fragmento ya entregado por el transporte puede sobrepasar el límite restante; se detiene la lectura antes de procesar más fragmentos o iniciar otro intento.
+Los listados de documentos cuentan bytes en el límite del transporte, antes de que HTTPX decodifique o descarte un búfer parcial. También cuentan los fragmentos recibidos antes de un fallo de lectura, por lo que los reintentos no restablecen el presupuesto. El último fragmento ya entregado puede exceder el límite restante hasta en un fragmento de transporte; se detiene la lectura antes de aceptar más bytes o iniciar otro intento.
 
 | Respuesta a un POST | Clasificación |
 |---|---|

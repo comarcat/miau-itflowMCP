@@ -55,6 +55,29 @@ async def _acquire_request_slot(deadline: float) -> None:
         await asyncio.sleep(min(0.01, remaining))
 
 
+class _CountingByteStream(httpx.AsyncByteStream):
+    """Count transport bytes before content decoding can buffer or discard them."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, counter: list[int], limit: int) -> None:
+        self._stream = stream
+        self._counter = counter
+        self._limit = limit
+
+    async def __aiter__(self):
+        async for chunk in self._stream:
+            self._counter[0] += len(chunk)
+            if self._counter[0] > self._limit:
+                raise AppError(
+                    ErrorCode.PRECONDITION_FAILED,
+                    "The document listing reached its response-size limit; narrow the search or "
+                    "read one document.",
+                )
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
 class HttpxITFlowApi:
     """ITFlow API implementation with safe errors and no automatic POST replay."""
 
@@ -449,11 +472,13 @@ class HttpxITFlowApi:
         response_limit = (
             _MAX_RESPONSE_BYTES if max_bytes is None else min(_MAX_RESPONSE_BYTES, max_bytes)
         )
+        if byte_counter is not None:
+            response.stream = _CountingByteStream(
+                response.stream, byte_counter, _MAX_DOCUMENT_LIST_BYTES
+            )
         try:
             async for chunk in response.aiter_bytes(chunk_size=min(64 * 1024, response_limit)):
                 size += len(chunk)
-                if byte_counter is not None:
-                    byte_counter[0] += len(chunk)
                 if size > response_limit:
                     await response.aclose()
                     if max_bytes is not None and max_bytes <= _MAX_RESPONSE_BYTES:

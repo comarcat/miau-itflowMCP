@@ -340,6 +340,39 @@ async def test_document_listing_charges_transient_response_bytes(monkeypatch) ->
 
 
 @pytest.mark.anyio
+async def test_document_listing_counts_partial_bytes_from_failing_streams(monkeypatch) -> None:
+    monkeypatch.setattr(client_module, "_MAX_DOCUMENT_LIST_BYTES", 128 * 1024)
+    consumed = 0
+    requests = 0
+
+    class FailingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal consumed
+            for _ in range(3):
+                chunk = b"x" * (16 * 1024)
+                consumed += len(chunk)
+                yield chunk
+            raise httpx.ReadError("synthetic mid-stream failure")
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(503, stream=FailingStream())
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(handler), jitter=lambda _low, _high: 0
+    ) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read_all(ReadEndpoint.DOCUMENTS)
+    assert caught.value.code is ErrorCode.PRECONDITION_FAILED
+    assert consumed <= 128 * 1024 + 16 * 1024
+    assert requests == 3
+
+
+@pytest.mark.anyio
 async def test_listing_attempt_uses_the_shorter_request_deadline() -> None:
     calls = 0
 
