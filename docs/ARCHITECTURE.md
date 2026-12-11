@@ -218,11 +218,13 @@ Cualquier valor desconocido, duplicado o inválido impide arrancar. Los tokens s
 ## 9. Reglas por herramienta
 
 - Cada parámetro tiene tipo y límite explícitos. Los campos desconocidos se rechazan.
-- `update_*` acepta `expected_updated_at`; si no coincide, `conflict`.
+- `update_*` acepta `expected_updated_at`; si no coincide, `conflict`. Se comprueba en `precheck`, nunca en `prepare`.
+- Las respuestas de escritura no incluyen elementos que puedan ser de otro cliente (tickets, totales).
+- `destructiveHint` es verdadero en las herramientas que modifican, completan o resuelven algo existente, y en `apply_project_template`, que crea muchos tickets a la vez y no se puede deshacer desde el MCP. Es falso en las lecturas y en las que solo crean o añaden.
 - `log_work` recibe `HH:MM:SS`, mayor que cero y de 24 horas como máximo.
 - `complete_task` exige evidencia y que todas las aprobaciones estén en `approved`.
 - `resolve_work_package` exige cero tareas abiertas, cero aprobaciones pendientes o rechazadas y ticket no cerrado.
-- `report_blocker` cambia el estado solo si `blocked` está en `ITFLOW_STATUS_MAP` **y** el ticket es interno y sin contacto. Si no, solo añade la nota e informa de ello.
+- `report_blocker` cambia el estado solo si `blocked` está en `ITFLOW_STATUS_MAP` **y** el ticket es interno, sin contacto y sin personas en copia (C-16). Si no, solo añade la nota e informa de ello.
 - `create_document` y `update_document` solo trabajan con `client_id=0`.
 - `create_task` rechaza con `conflict`, en `precheck`, un nombre que ya exista en el ticket, para poder conciliar por nombre.
 - `create_project` no acepta plantilla ni contacto. La plantilla va en `apply_project_template`.
