@@ -28,7 +28,18 @@ UNIT=/etc/systemd/system/miautrix-itflow-mcp.service
 FIXTURE=/var/www/itflow
 SOCKET_DIR=/run/mysqld
 WORK="$(mktemp -d /root/mcp-deploy-live.XXXXXX)"
-trap 'rm -rf -- "$WORK"' EXIT
+BAD_SOURCE=""
+cleanup() {
+  if [[ -n "$BAD_SOURCE" ]]; then
+    ip address del "$BAD_SOURCE/32" dev lo 2>/dev/null || true
+  fi
+  if [[ -f /usr/local/share/ca-certificates/mcp-deploy-live-test.crt ]]; then
+    rm -f -- /usr/local/share/ca-certificates/mcp-deploy-live-test.crt
+    update-ca-certificates --fresh >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$WORK"
+}
+trap cleanup EXIT
 
 [[ ! -e "$BASE" && ! -e "$ETC" && ! -e "$UNIT" ]] || {
   echo "Refusing: clean the previous test deployment before starting." >&2
@@ -58,7 +69,10 @@ unit_before="$(sha256sum "$UNIT" | cut -d ' ' -f 1)"
 python3 -I "$DEPLOYER" install --bundle "$BUNDLE"
 [[ "$(readlink "$BASE/current")" == "$current_before" ]]
 [[ "$(sha256sum "$UNIT" | cut -d ' ' -f 1)" == "$unit_before" ]]
-! systemctl is-active --quiet miautrix-itflow-mcp.service
+if systemctl is-active --quiet miautrix-itflow-mcp.service; then
+  echo "The service should still be stopped after install." >&2
+  exit 1
+fi
 echo "PASS fresh install and idempotent re-run; service remained stopped"
 
 python3 - "$ETC/server.env" <<'PY'
@@ -119,7 +133,10 @@ if python3 -I "$DEPLOYER" check; then
   echo "Invalid configuration unexpectedly passed check." >&2
   exit 1
 fi
-! systemctl is-active --quiet miautrix-itflow-mcp.service
+if systemctl is-active --quiet miautrix-itflow-mcp.service; then
+  echo "The service must remain stopped after the invalid configuration check." >&2
+  exit 1
+fi
 python3 - "$ETC/server.env" <<'PY'
 import sys
 from pathlib import Path
@@ -156,7 +173,7 @@ echo "PASS isolation of config.php, uploads and MariaDB sockets across MariaDB r
 
 cp -a "$BUNDLE" "$WORK/bundle-v2"
 printf 'variant=healthy-upgrade\n' >> "$WORK/bundle-v2/TARGET"
-(cd "$WORK/bundle-v2" && sha256sum *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
+(cd "$WORK/bundle-v2" && sha256sum -- *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
 python3 -I "$DEPLOYER" upgrade --bundle "$WORK/bundle-v2"
 current_after_upgrade="$(readlink "$BASE/current")"
 [[ "$current_after_upgrade" != "$current_before" ]]
@@ -198,12 +215,12 @@ current_stable="$(readlink "$BASE/current")"
 schema_stable="$(database_schema)"
 for variant in crash health-fail migration-fail; do
   python3 -I "$SCRIPT_DIR/make-variant.py" "$BUNDLE" "$WORK/$variant" "$variant"
-  (cd "$WORK/$variant" && sha256sum *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
+  (cd "$WORK/$variant" && sha256sum -- *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
   check_failed_upgrade_recovery "$variant" "$current_stable" "$schema_stable"
 done
 
 python3 -I "$SCRIPT_DIR/make-variant.py" "$BUNDLE" "$WORK/migration-success" migration-success
-(cd "$WORK/migration-success" && sha256sum *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
+(cd "$WORK/migration-success" && sha256sum -- *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
 python3 -I "$DEPLOYER" upgrade --bundle "$WORK/migration-success"
 [[ "$(database_schema)" != "$schema_stable" ]]
 if python3 -I "$DEPLOYER" rollback; then
@@ -217,6 +234,97 @@ python3 -I "$DEPLOYER" rollback --yes
 systemctl is-active --quiet miautrix-itflow-mcp.service
 python3 -I "$DEPLOYER" check
 echo "PASS schema-changing rollback restored its database backup after explicit confirmation"
+
+LAN_CIDR="$(ip -4 -o addr show dev eth0 scope global | awk '{print $4; exit}')"
+[[ -n "$LAN_CIDR" ]] || { echo "No private test interface address is available." >&2; exit 1; }
+LAN_IP="${LAN_CIDR%/*}"
+ALLOWED_SOURCES="$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$LAN_CIDR")"
+BAD_SOURCE=10.99.99.99
+ip address add "$BAD_SOURCE/32" dev lo
+mkdir -m 0700 "$WORK/pki"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/pki/test-ca.key"
+chmod 0600 "$WORK/pki/test-ca.key"
+openssl req -x509 -new -key "$WORK/pki/test-ca.key" -sha256 -days 3 \
+  -subj "/CN=Miautrix disposable test CA" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -addext "extendedKeyUsage=serverAuth" \
+  -addext "subjectAltName=URI:urn:miautrix:disposable-test-ca" \
+  -out "$WORK/pki/test-ca.crt"
+install -d -o root -g root -m 0755 /usr/local/share/miautrix-itflow-mcp-test
+install -m 0644 "$WORK/pki/test-ca.crt" /usr/local/share/ca-certificates/mcp-deploy-live-test.crt
+update-ca-certificates >/dev/null
+create_server_certificate() {
+  local key="$1"
+  local certificate="$2"
+  local san_ip="$3"
+  runuser -u "$SERVICE_USER" -- openssl genpkey -algorithm RSA \
+    -pkeyopt rsa_keygen_bits:2048 -out "$key"
+  runuser -u "$SERVICE_USER" -- chmod 0600 "$key"
+  cat > "$WORK/pki/server.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:$san_ip
+EOF
+  runuser -u "$SERVICE_USER" -- openssl req -new -key "$key" \
+    -subj "/CN=$san_ip" -outform PEM |
+    openssl x509 -req -in - -CA "$WORK/pki/test-ca.crt" \
+      -CAkey "$WORK/pki/test-ca.key" -CAcreateserial -out "$certificate" \
+      -days 3 -sha256 -extfile "$WORK/pki/server.ext"
+  chmod 0644 "$certificate"
+}
+create_server_certificate "$STATE/lan-server.key" \
+  /usr/local/share/miautrix-itflow-mcp-test/server.crt "$LAN_IP"
+openssl x509 -in /usr/local/share/miautrix-itflow-mcp-test/server.crt \
+  -noout -checkip "$LAN_IP"
+[[ "$(stat -c '%a:%U' "$WORK/pki/test-ca.key")" == "600:root" ]]
+[[ "$(stat -c '%a:%U' "$STATE/lan-server.key")" == "600:$SERVICE_USER" ]]
+python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" \
+  --cert /usr/local/share/miautrix-itflow-mcp-test/server.crt \
+  --key "$STATE/lan-server.key"
+curl --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
+unauthorized="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --request POST --header 'Content-Type: application/json' \
+  --header 'Accept: application/json, text/event-stream' --data '{}' \
+  "https://$LAN_IP:8765/mcp")"
+[[ "$unauthorized" == 401 ]]
+disallowed="$(curl --interface "$BAD_SOURCE" --silent --output /dev/null \
+  --write-out '%{http_code}' --request POST --header 'Content-Type: application/json' \
+  --header 'Accept: application/json, text/event-stream' --data '{}' \
+  "https://$LAN_IP:8765/mcp")"
+[[ "$disallowed" == 403 ]]
+listeners="$(ss -lnt | awk '$4 ~ /:8765$/ { print $4 }')"
+if grep -Eq '^(0\.0\.0\.0|\*|\[::\]):8765$' <<< "$listeners"; then
+  echo "The MCP port must not bind to a wildcard address." >&2
+  exit 1
+fi
+create_server_certificate "$STATE/lan-server-renewed.key" \
+  /usr/local/share/miautrix-itflow-mcp-test/server-renewed.crt "$LAN_IP"
+python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" \
+  --cert /usr/local/share/miautrix-itflow-mcp-test/server-renewed.crt \
+  --key "$STATE/lan-server-renewed.key"
+curl --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
+create_server_certificate "$STATE/lan-server-wrong.key" \
+  /usr/local/share/miautrix-itflow-mcp-test/server-wrong.crt 10.99.0.1
+if python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" \
+  --cert /usr/local/share/miautrix-itflow-mcp-test/server-wrong.crt \
+  --key "$STATE/lan-server-wrong.key"; then
+  echo "A server certificate with the wrong IP SAN was accepted." >&2
+  exit 1
+fi
+grep -q "MCP_BIND=$LAN_IP" "$ETC/network.env"
+curl --fail --silent --show-error "https://$LAN_IP:8765/healthz" >/dev/null
+python3 -I "$DEPLOYER" set-network --loopback
+curl --fail --silent --show-error http://127.0.0.1:8765/healthz >/dev/null
+listeners="$(ss -lnt | awk '$4 ~ /:8765$/ { print $4 }')"
+[[ "$listeners" == "127.0.0.1:8765" ]]
+rm -f -- /usr/local/share/ca-certificates/mcp-deploy-live-test.crt
+update-ca-certificates --fresh >/dev/null
+echo "PASS LAN TLS, allowed source, missing token, rejected source, certificate renewal and loopback restore"
 
 {
   find "$FIXTURE" -printf '%y %m %u:%g %p\n'

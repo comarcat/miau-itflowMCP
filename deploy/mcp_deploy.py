@@ -266,13 +266,7 @@ def release_name(bundle: Path, digest: str) -> str:
 def activate(system: System, release: Path) -> None:
     if not release.is_dir() or release.parent != system.p.base / "releases":
         raise DeployError("La versión no existe dentro del directorio releases.")
-    state = (
-        system.run(["systemctl", "show", "--property=ActiveState", "--value", SERVICE], check=False)
-        .stdout.decode()
-        .strip()
-    )
-    if state == "failed":
-        system.run(["systemctl", "reset-failed", SERVICE])
+    reset_failed_if_needed(system)
     system.run(["systemctl", "stop", SERVICE])
     system.replace_link(system.p.base / "current", release)
     system.write(system.p.isolation, system.read(release / "check-isolation.py"), 0o755)
@@ -366,6 +360,30 @@ def preflight(system: System, paths: tuple[str, str, str] | None = None) -> None
 def require_root(system: System) -> None:
     if not system.root():
         raise DeployError("Ejecute este comando con sudo.")
+
+
+def reset_failed_if_needed(system: System) -> None:
+    state = (
+        system.run(["systemctl", "show", "--property=ActiveState", "--value", SERVICE], check=False)
+        .stdout.decode()
+        .strip()
+    )
+    started = (
+        system.run(
+            [
+                "systemctl",
+                "show",
+                "--property=ExecMainStartTimestampMonotonic",
+                "--value",
+                SERVICE,
+            ],
+            check=False,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    if state in {"active", "failed"} or (state == "inactive" and started not in {"", "0"}):
+        system.run(["systemctl", "reset-failed", SERVICE])
 
 
 def install(system: System, bundle: Path) -> None:
@@ -462,6 +480,7 @@ def set_network(system: System, args: argparse.Namespace) -> None:
         sources = args.allowed_sources
         if not address.is_private or not sources:
             raise DeployError("Indique IP privada y MCP_ALLOWED_SOURCES.")
+        validate_bind_address(system, address)
         values = {
             "MCP_BIND": str(address),
             "MCP_PORT": "8765",
@@ -472,17 +491,41 @@ def set_network(system: System, args: argparse.Namespace) -> None:
         }
         if not all((args.cert, args.key)):
             raise DeployError("TLS exige certificado servidor y clave.")
+        validate_tls_material(system, str(address), args.cert, args.key)
     content = ("".join(f"{k}={v}\n" for k, v in values.items())).encode()
     try:
         system.write(path, content, 0o600)
-        system.run([str(system.p.base / "current/venv/bin/miautrix-itflow-mcp"), "check"])
+        service_check(system)
         if was_active:
+            reset_failed_if_needed(system)
             system.run(["systemctl", "restart", SERVICE])
             system.health(path)
-    except BaseException:
+    except BaseException as original_error:
         system.write(path, old, 0o600)
         if was_active:
-            system.run(["systemctl", "restart", SERVICE], check=False)
+            recovery_errors: list[str] = []
+            try:
+                reset_failed_if_needed(system)
+            except DeployError as reset_error:
+                recovery_errors.append(str(reset_error))
+            restart = system.run(["systemctl", "restart", SERVICE], check=False)
+            if restart.returncode:
+                recovery_errors.append(
+                    restart.stderr.decode(errors="replace").strip() or "restart falló"
+                )
+            if not restart.returncode:
+                try:
+                    system.health(path)
+                except DeployError as recovery_error:
+                    recovery_errors.append(str(recovery_error))
+            if recovery_errors:
+                raise DeployError(
+                    f"Falló el cambio de red: {original_error}. También falló la recuperación; "
+                    f"network.env contiene los valores previos, pero el servicio puede estar "
+                    f"detenido o sin salud. Ejecute `sudo python3 -I "
+                    f"{system.p.deploy / 'mcp_deploy.py'} start` y revise `status`. "
+                    f"Errores: {'; '.join(recovery_errors)}"
+                ) from original_error
         raise
 
 
@@ -517,6 +560,54 @@ def database_helper(
     if not isinstance(value, dict):
         raise DeployError("El ayudante SQLite devolvió metadatos incorrectos.")
     return value
+
+
+def validate_tls_material(system: System, address: str, cert: str, key: str) -> None:
+    certificate = system.run(
+        ["openssl", "x509", "-in", cert, "-noout", "-checkip", address], check=False
+    )
+    if certificate.returncode:
+        detail = certificate.stderr.decode(errors="replace").strip()
+        raise DeployError(
+            "OpenSSL rechazó el certificado TLS para la IP MCP_BIND: "
+            f"{detail or 'la IP no aparece en el SAN.'}"
+        )
+    public_certificate_key = system.run(
+        ["openssl", "x509", "-in", cert, "-pubkey", "-noout"]
+    ).stdout
+    public_private_key = system.run(["openssl", "pkey", "-in", key, "-pubout"]).stdout
+    if public_certificate_key != public_private_key:
+        raise DeployError("El certificado TLS no corresponde a la clave privada indicada.")
+
+
+def validate_bind_address(
+    system: System, address: ipaddress.IPv4Address | ipaddress.IPv6Address
+) -> None:
+    interfaces = json.loads(system.run(["ip", "-j", "address", "show"]).stdout)
+    found = any(
+        ipaddress.ip_address(info["local"]) == address
+        for interface in interfaces
+        for info in interface.get("addr_info", [])
+    )
+    if not found:
+        raise DeployError("MCP_BIND no pertenece a una interfaz local.")
+    if system.active():
+        return
+    listeners = system.run(["ss", "-H", "-ltn"]).stdout.decode().splitlines()
+    for line in listeners:
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        host, separator, port = fields[3].rpartition(":")
+        host = host.removeprefix("[").removesuffix("]")
+        try:
+            listener_address = ipaddress.ip_address(host)
+        except ValueError:
+            listener_address = None
+        conflicts = host == "*" or listener_address == address
+        conflicts = conflicts or (listener_address is not None and listener_address.is_unspecified)
+        if separator and port == "8765" and conflicts:
+            raise DeployError("El puerto 8765 de MCP_BIND ya está ocupado.")
 
 
 def database_path(system: System) -> str:
@@ -758,6 +849,7 @@ def status(system: System) -> None:
 
 def start_service(system: System) -> None:
     service_check(system)
+    reset_failed_if_needed(system)
     system.run(["systemctl", "start", SERVICE])
     system.health(system.p.etc / "network.env")
     system.run(["systemctl", "enable", SERVICE])
@@ -878,6 +970,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise DeployError(
                         "Operación interrumpida; revise status y ejecute clear-interrupted."
                     )
+                if args.command == "set-network" and not args.loopback:
+                    address = ipaddress.ip_address(args.bind)
+                    if not address.is_private:
+                        raise DeployError("Indique una IP privada para MCP_BIND.")
+                    validate_bind_address(system, address)
+                    validate_tls_material(system, args.bind, args.cert, args.key)
                 system.mark(args.command)
             dispatch(system, args)
             if mutating:
