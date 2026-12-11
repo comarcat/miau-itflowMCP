@@ -995,18 +995,18 @@ def _service_action(system: System, was_active: bool, command: str) -> Action:
 
 def _install(system: System, args: argparse.Namespace) -> None:
     _preflight(system, args, require_root=True)
-    bundle = Path(args.bundle).resolve()
+    bundle = system.resolve_external(Path(args.bundle))
     _load_bundle(system, bundle)
     release = args.release or system.release_timestamp()
     _check_release_name(release)
-    current = system.paths.resolve(system.paths.base / "current")
-    if current.is_symlink():
-        installed_digest = current.resolve() / ".bundle-sha256"
-        desired_digest = hashlib.sha256((bundle / "SHA256SUMS").read_bytes()).hexdigest()
-        if (
-            installed_digest.is_file()
-            and installed_digest.read_text(encoding="ascii") == desired_digest
-        ):
+    current = system.paths.base / "current"
+    if system.is_symlink(system.paths.resolve(current)):
+        installed_name = system.resolve_link(current).name
+        installed_digest = system.read(
+            system.paths.base / "releases" / installed_name / ".bundle-sha256"
+        )
+        desired_digest = hashlib.sha256(system.read_external(bundle / "SHA256SUMS")).hexdigest()
+        if installed_digest is not None and installed_digest.decode("ascii") == desired_digest:
             sys.stdout.write("Already installed from this identical bundle; no changes made.\n")
             return
         raise DeployError("An installation exists; use configure or upgrade.")

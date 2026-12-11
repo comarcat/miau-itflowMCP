@@ -18,7 +18,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_FILE_IO_FUNCTIONS = {
-    "_install",
     "_configure",
     "_upgrade",
     "_upgrade_actions",
