@@ -8,6 +8,14 @@ version = "0.1.0.dev0"
 description = "MCP server that gives AI agents scoped, audited access to ITFlow."
 readme = "README.md"
 requires-python = ">=3.12"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES.md"]
+authors = [{ name = "Cristobal Arboleda" }]
+classifiers = [
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Private :: Do Not Upload",
+]
 dependencies = [
     "mcp>=2.3,<2.4",
     "httpx>=0.28,<1",

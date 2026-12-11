@@ -42,3 +42,5 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - El MCP llama a ITFlow por loopback: se acepta HTTP sin TLS solo si la dirección es de loopback, `localhost` se convierte a `127.0.0.1` al leer la configuración, y la cabecera `Host` del sitio es obligatoria y se valida (3.1c, D-20).
 - Un oyente de red no arranca sin certificado y clave legibles, y nunca genera uno autofirmado como respaldo (3.1c, D-21).
 - `itflow_health` informa por qué ruta llegó, sin mostrar la clave (3.1c).
+- El proyecto se licencia bajo AGPL-3.0-or-later, con el copyright del owner, la sección de licencia en el README y `THIRD-PARTY-NOTICES.md` con las licencias del cierre completo de dependencias leídas de los metadatos instalados (D-22).
+- El certificado del MCP pasa a ser un certificado de origen de Cloudflare de 730 días, colocado por el owner: se retiran certbot, el token de Cloudflare, el gancho de renovación y el subcomando `renew`; `status` y `check` informan la caducidad (D-23).
