@@ -248,6 +248,35 @@ async def test_create_returns_safe_warning_when_itflow_changes_a_field(
 
 
 @pytest.mark.anyio
+async def test_create_reconciles_by_ref_when_itflow_changed_the_name(
+    kit: ToolKit, monkeypatch: Any
+) -> None:
+    create = kit.fake._documents_create
+
+    def create_with_normalized_name(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        response, status = create(body)
+        if status == 200:
+            kit.fake.rows["documents"][-1]["document_name"] = "ITFlow normalized fixture"
+        return response, status
+
+    monkeypatch.setattr(kit.fake, "_documents_create", create_with_normalized_name)
+    kit.fake.inject_fault("documents/create.php", "drop", after=True)
+    operation_id = _operation()
+    arguments = {
+        "name": "Requested fixture",
+        "markdown": "Private fixture value",
+        "operation_id": operation_id,
+    }
+    first = await kit.call("create_document", **arguments)
+    assert not first.ok and first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+    second = await kit.call("create_document", **arguments)
+    assert second.ok and second.data
+    assert second.verification.value == "pending"
+    assert second.warnings == ("document_name: ITFlow stored a different value.",)
+    assert sum(request["method"] == "POST" for request in kit.fake.requests) == 1
+
+
+@pytest.mark.anyio
 async def test_client_visible_document_update_is_unsupported_and_scope_mismatch_is_hidden(
     kit: ToolKit,
 ) -> None:

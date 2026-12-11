@@ -297,8 +297,7 @@ async def _create(app: AppContext, args: _CreateArgs) -> ToolResult:
                 (doc, row)
                 for row in rows
                 for doc in [_safe_document(row)]
-                if doc.document_name == args.name
-                and contains_ref(str(row.get("document_description", "")), ref)
+                if contains_ref(str(row.get("document_description", "")), ref)
             ]
 
         async def verify(write: WriteResult) -> VerifiedEntity:
