@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from ..endpoints import ReadEndpoint, WriteEndpoint
 from ..entities import Approval, Project, Task, Ticket
 from ..errors import AppError, ErrorCode
-from ..models import Identity, OperationId, ToolName, ToolResult
+from ..models import Identity, OperationId, Scope, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity
 from ..text import contains_ref, to_itflow_html
 from . import register_tool
@@ -27,6 +27,12 @@ _APPROVAL_WARNING = (
     "Tell the owner that this approval is waiting: ITFlow may not notify them. "
     "It can only be approved in the ITFlow UI."
 )
+_APPROVAL_REFERENCE_RE = re.compile(r"[A-Za-z_-]{0,32}[0-9]{1,16}\Z", re.ASCII)
+_TASK_NAME_RECONCILE_WARNING = "The task was matched by exact name only; verify it in ITFlow."
+_ARCHIVED_TICKETS_WARNING = (
+    "Archived tickets are not checked because ITFlow leaves them out of this view."
+)
+_NO_TICKETS_WARNING = "There were no tickets to check."
 _DECLINED_WARNING = (
     "The owner must settle declined approvals in the ITFlow UI before completing this task."
 )
@@ -167,13 +173,22 @@ async def _read_task_ticket_authorized(
     task = await _read_task(app, task_id)
     ticket = await _read_ticket(app, task.task_ticket_id)
     app.policy.authorize_scope(identity, tool, ticket.scope())
-    try:
-        task.scope(ticket)  # Verify that the task row and its ticket join agree.
-    except ValueError:
+    child_scope = _task_scope(task, ticket)
+    app.policy.authorize_scope(identity, tool, child_scope)
+    if task.task_ticket_id != ticket.ticket_id or task.ticket_client_id != ticket.ticket_client_id:
         raise AppError(
             ErrorCode.INTERNAL, "ITFlow returned inconsistent task scope data."
         ) from None
     return task, ticket
+
+
+def _task_scope(task: Task, ticket: Ticket) -> Scope:
+    """Use the child row's client and its parent ticket's project in the real scope."""
+    return Scope(
+        client_id=task.ticket_client_id,
+        project_id=ticket.ticket_project_id,
+        ticket_id=task.task_ticket_id,
+    )
 
 
 async def _read_replies(app: AppContext, ticket_id: int) -> list[dict[str, Any]]:
@@ -199,6 +214,13 @@ def _matching_pending_approvals(task: Task, approver: int) -> list[Approval]:
     ]
 
 
+def _approval_warning(reference: str | None) -> tuple[str, ...]:
+    """Add only a validated ticket prefix and number to the fixed approval notice."""
+    if reference is not None and _APPROVAL_REFERENCE_RE.fullmatch(reference):
+        return (f"{_APPROVAL_WARNING} Ticket reference: {reference}.",)
+    return (_APPROVAL_WARNING,)
+
+
 def _active_ticket(ticket: Ticket) -> bool:
     return not (
         ticket.ticket_resolved_at
@@ -215,7 +237,7 @@ async def _list_tasks(app: AppContext, args: _TicketId) -> ToolResult:
         tasks = await _read_tasks_for_ticket(app, ticket.ticket_id)
         items: list[ScopedItem] = []
         for task in tasks:
-            scope = task.scope(ticket)
+            scope = _task_scope(task, ticket)
             items.append(ScopedItem(scope, task.to_data()))
         return ReadOutcome.listing("task", items, parent=ticket.scope())
 
@@ -275,7 +297,7 @@ async def _create_task(app: AppContext, args: _CreateTask) -> ToolResult:
             return [
                 task
                 for task in await _read_tasks_for_ticket(app, ticket.ticket_id)
-                if task.task_name == name
+                if task.task_name == name and app.policy.allows(identity, _task_scope(task, ticket))
             ]
 
         async def verify(written: Any) -> VerifiedEntity:
@@ -300,9 +322,11 @@ async def _create_task(app: AppContext, args: _CreateTask) -> ToolResult:
             if not matches:
                 return None
             current = matches[0]
-            differences = _task_differences(current, body)
             return _verified(
-                current.task_id, current.to_data(), verified=not differences, warnings=differences
+                current.task_id,
+                current.to_data(),
+                verified=False,
+                warnings=(_TASK_NAME_RECONCILE_WARNING,),
             )
 
         async def precheck() -> None:
@@ -615,7 +639,7 @@ async def _request_approval(app: AppContext, args: _RequestApproval) -> ToolResu
                 ErrorCode.PRECONDITION_FAILED,
                 "Tasks on resolved or closed tickets cannot request approval.",
             )
-        notice = (_APPROVAL_WARNING,)
+        notice = _approval_warning(ticket.ticket_reference)
         matching = _matching_pending_approvals(task, approver)
         if matching:
             if len(matching) > 1:
@@ -734,18 +758,18 @@ async def _prepare_project_closure(app: AppContext, args: _ProjectId) -> ToolRes
                     }
                 )
             tasks = await _read_tasks_for_ticket(app, ticket.ticket_id)
-            task_count += len(tasks)
-            if task_count > _MAX_TASKS_PER_CLOSURE:
-                raise AppError(
-                    ErrorCode.PRECONDITION_FAILED,
-                    "Closure checks support at most 1,000 visible tasks; "
-                    "review larger projects in ITFlow.",
-                )
             for task in tasks:
-                task_scope = task.scope(ticket)
+                task_scope = _task_scope(task, ticket)
                 if not app.policy.allows(identity, task_scope):
                     hidden_items = True
                     continue
+                task_count += 1
+                if task_count > _MAX_TASKS_PER_CLOSURE:
+                    raise AppError(
+                        ErrorCode.PRECONDITION_FAILED,
+                        "Closure checks support at most 1,000 visible tasks; "
+                        "review larger projects in ITFlow.",
+                    )
                 for approval in task.approvals:
                     if approval.approval_status in {"pending", "declined"}:
                         blockers.append(
@@ -765,11 +789,16 @@ async def _prepare_project_closure(app: AppContext, args: _ProjectId) -> ToolRes
                         }
                     )
         data = {"ready": not blockers and not hidden_items, "missing": blockers}
+        data["tickets_checked"] = len(visible_tickets)
+        data["tasks_checked"] = task_count
         warnings = (
-            ("Some information is not available with your permissions.",) if hidden_items else ()
+            ["Some information is not available with your permissions."] if hidden_items else []
         )
+        warnings.append(_ARCHIVED_TICKETS_WARNING)
+        if not project.tickets:
+            warnings.append(_NO_TICKETS_WARNING)
         outcome = ReadOutcome.single("project_closure", project.project_id, data, project.scope())
-        return _read_warnings(outcome, warnings)
+        return _read_warnings(outcome, tuple(warnings))
 
     return await app.runner.read(ToolName.PREPARE_PROJECT_CLOSURE, call)
 

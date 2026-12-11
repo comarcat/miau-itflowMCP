@@ -8,13 +8,19 @@ from tests.toolkit import HiddenState, MutationCase, ReadCase, Refusal, ToolKit
 from tests.toolkit.checks import run_mutation_suite, run_read_suite
 
 from miautrix_itflow_mcp.errors import ErrorCode
-from miautrix_itflow_mcp.models import Role
+from miautrix_itflow_mcp.models import Role, Verification
 
 
 def _task_seed(fake: Any) -> dict[str, Any]:
     ticket = fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
     task = fake.seed_task(
         task_ticket_id=ticket["ticket_id"], ticket_client_id=17, task_name="Initial"
+    )
+    foreign_task = fake.seed_task(
+        task_id=2,
+        task_ticket_id=ticket["ticket_id"],
+        ticket_client_id=17,
+        task_name="Other task",
     )
     hidden_ticket = fake.seed_ticket(
         ticket_id=901, ticket_client_id=18, ticket_project_id=None, ticket_subject="Hidden"
@@ -28,6 +34,7 @@ def _task_seed(fake: Any) -> dict[str, Any]:
     return {
         "ticket": ticket,
         "task": task,
+        "foreign_task": foreign_task,
         "hidden_ticket": hidden_ticket,
         "hidden_task": hidden_task,
     }
@@ -36,7 +43,12 @@ def _task_seed(fake: Any) -> dict[str, Any]:
 def _create_case(kit: ToolKit) -> MutationCase:
     return MutationCase(
         "create_task",
-        {"ticket_id": 1, "name": "New task", "operation_id": "create-task-suite-0001"},
+        {
+            "ticket_id": 1,
+            "name": "New task",
+            "estimate_minutes": 45,
+            "operation_id": "create-task-suite-0001",
+        },
         1,
         _task_seed,
         lambda fake, seed: sum(
@@ -66,7 +78,7 @@ def _create_case(kit: ToolKit) -> MutationCase:
             ),
             Refusal("unsafe_name", ErrorCode.INVALID_INPUT, {"name": "<unsafe>"}, requests=0),
         ),
-        body_keys=(frozenset({"ticket_id", "client_id", "task_name"}),),
+        body_keys=(frozenset({"ticket_id", "client_id", "task_name", "task_completion_estimate"}),),
         client_id=17,
         ref_steps=(),
         not_applicable={
@@ -79,6 +91,9 @@ def _create_case(kit: ToolKit) -> MutationCase:
                 "not silently coerced."
             ),
             "hidden_states": ("Closed-ticket refusal and scope check cover this creation state."),
+            "embedded_seed": (
+                "Create task returns one task record, with no embedded project or ticket items."
+            ),
         },
         kit=kit,
     )
@@ -132,6 +147,7 @@ def _update_case(kit: ToolKit) -> MutationCase:
         unsatisfied_arguments={"order": 4},
         unsatisfied_body_keys=frozenset({"task_id", "client_id", "task_order"}),
         is_update=True,
+        updated_row=lambda _fake, seed: seed["task"],
         hidden_states=(
             HiddenState(
                 "completed",
@@ -147,6 +163,9 @@ def _update_case(kit: ToolKit) -> MutationCase:
             "ref_steps": "Task updates reconcile by comparing current fields, not an MCP-REF.",
             "coerced_arguments": (
                 "Valid names and non-negative bounded integers are sent without coercion."
+            ),
+            "embedded_seed": (
+                "Update task returns one task record, with no embedded project or ticket items."
             ),
         },
         kit=kit,
@@ -192,8 +211,9 @@ def _complete_case(kit: ToolKit) -> MutationCase:
             frozenset({"task_id", "client_id"}),
         ),
         client_id=17,
-        ref_steps=(),
+        ref_steps=(0,),
         satisfied_arguments={"evidence": "Verified fixture"},
+        foreign_arguments={"task_id": 2},
         hidden_states=(
             HiddenState(
                 "pending approval",
@@ -206,11 +226,11 @@ def _complete_case(kit: ToolKit) -> MutationCase:
             ),
         ),
         not_applicable={
-            "ref_steps": (
-                "A second operation sees a completed task in prepare before step reconciliation."
-            ),
             "coerced_arguments": (
                 "Evidence is bounded and escaped; valid evidence is not silently coerced."
+            ),
+            "embedded_seed": (
+                "Complete task returns one task record, with no embedded project or ticket items."
             ),
         },
         kit=kit,
@@ -280,6 +300,9 @@ def _approval_case(kit: ToolKit) -> MutationCase:
             ),
             "coerced_arguments": (
                 "Approver is fixed by configuration and validated as active before POST."
+            ),
+            "embedded_seed": (
+                "Approval request returns one approval record for the same task, not a container."
             ),
         },
         kit=kit,
@@ -405,7 +428,17 @@ def _read_closure_case() -> ReadCase:
         seed_visible,
         seed_hidden,
         lambda _fake, project: project["project_id"] == 1,
-        {"ready", "missing", "kind", "ticket_id", "ticket_reference", "task_id", "approval_id"},
+        {
+            "ready",
+            "missing",
+            "kind",
+            "ticket_id",
+            "ticket_reference",
+            "task_id",
+            "approval_id",
+            "tickets_checked",
+            "tasks_checked",
+        },
         hidden_arguments={"project_id": 2},
         missing_arguments={"project_id": 999999},
         embedded_seed=embedded,
@@ -485,6 +518,25 @@ async def test_A03_approval_status_declined_blocks_and_warns(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
+async def test_A03_approval_status_pending_blocks_completion(tmp_path: Path) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_client_id=17, ticket_project_id=None, ticket_prefix="TKT-", ticket_number=48
+        )
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        kit.fake.seed_approval(
+            task["task_id"],
+            approval_scope="internal",
+            approval_type="specific",
+            approval_required_user_id=2,
+        )
+        result = await kit.call("get_approval_status", task_id=task["task_id"])
+        assert result.ok
+        assert result.data["can_complete"] is False
+        assert result.data["owner_action_required"] is False
+
+
+@pytest.mark.anyio
 async def test_A03_prepare_project_closure_reports_visible_blockers(tmp_path: Path) -> None:
     async with ToolKit(
         tmp_path, role=Role.READER, scopes={"client_ids": [17], "project_ids": [1]}
@@ -510,6 +562,78 @@ async def test_A03_prepare_project_closure_reports_visible_blockers(tmp_path: Pa
             "open_task",
             "pending_approval",
         }
+        assert result.data["tickets_checked"] == 1
+        assert result.data["tasks_checked"] == 1
+        assert result.warnings == (
+            "Archived tickets are not checked because ITFlow leaves them out of this view.",
+        )
+
+
+@pytest.mark.anyio
+async def test_A03_prepare_project_closure_declined_approval_blocks(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path, role=Role.READER, scopes={"client_ids": [17], "project_ids": [1]}
+    ) as kit:
+        project = kit.fake.seed_project(project_id=1, project_client_id=17)
+        kit.fake.seed_ticket(
+            ticket_id=11, ticket_client_id=17, ticket_project_id=1, ticket_reference="TKT-11"
+        )
+        task = kit.fake.seed_task(task_id=22, task_ticket_id=11, ticket_client_id=17)
+        approval = kit.fake.seed_approval(
+            task["task_id"],
+            approval_scope="internal",
+            approval_type="specific",
+            approval_required_user_id=2,
+        )
+        declined = next(
+            row
+            for row in kit.fake.rows["task_approvals"]
+            if row["approval_id"] == approval["approval_id"]
+        )
+        declined["approval_status"] = "declined"
+        result = await kit.call("prepare_project_closure", project_id=project["project_id"])
+        assert result.ok and result.data["ready"] is False
+        assert any(item["kind"] == "declined_approval" for item in result.data["missing"])
+
+
+@pytest.mark.anyio
+async def test_A03_prepare_project_closure_enforces_ticket_limit(tmp_path: Path) -> None:
+    async with ToolKit(
+        tmp_path, role=Role.READER, scopes={"client_ids": [17], "project_ids": [1]}
+    ) as kit:
+        project = kit.fake.seed_project(project_id=1, project_client_id=17)
+        for ticket_id in range(1001, 1102):
+            kit.fake.seed_ticket(
+                ticket_id=ticket_id,
+                ticket_client_id=17,
+                ticket_project_id=1,
+                ticket_subject=f"Synthetic ticket {ticket_id}",
+            )
+        result = await kit.call("prepare_project_closure", project_id=project["project_id"])
+        assert result.error is not None
+        assert result.error.code is ErrorCode.PRECONDITION_FAILED
+
+
+@pytest.mark.anyio
+async def test_A03_prepare_project_closure_empty_project_warns_and_counts_zero(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path, role=Role.READER, scopes={"client_ids": [0], "project_ids": [1]}
+    ) as kit:
+        project = kit.fake.seed_project(project_id=1, project_client_id=0)
+        result = await kit.call("prepare_project_closure", project_id=project["project_id"])
+        assert result.ok
+        assert result.data == {
+            "ready": True,
+            "missing": [],
+            "tickets_checked": 0,
+            "tasks_checked": 0,
+        }
+        assert result.warnings == (
+            "Archived tickets are not checked because ITFlow leaves them out of this view.",
+            "There were no tickets to check.",
+        )
 
 
 @pytest.mark.anyio
@@ -530,7 +654,10 @@ async def test_A03_hidden_project_ticket_never_makes_closure_ready(tmp_path: Pat
         assert result.ok
         assert result.data["ready"] is False
         assert result.data["missing"] == []
-        assert result.warnings == ("Some information is not available with your permissions.",)
+        assert result.warnings == (
+            "Some information is not available with your permissions.",
+            "Archived tickets are not checked because ITFlow leaves them out of this view.",
+        )
         assert "SECRET" not in repr(result)
         assert not any(
             request["path"] == "tasks/read.php"
@@ -560,6 +687,25 @@ async def test_A03_create_task_replays_once_and_detects_existing_name(tmp_path: 
             operation_id="task-create-0002",
         )
         assert duplicate.error is not None and duplicate.error.code == "conflict"
+
+
+@pytest.mark.anyio
+async def test_A03_create_task_duplicate_name_comparison_is_case_sensitive(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        kit.fake.seed_task(
+            task_ticket_id=ticket["ticket_id"], ticket_client_id=17, task_name="Build report"
+        )
+        result = await kit.call(
+            "create_task",
+            ticket_id=ticket["ticket_id"],
+            name="build report",
+            operation_id="case-sensitive-task-001",
+        )
+        assert result.ok
+        assert sum(row.get("task_name") == "build report" for row in kit.fake.rows["tasks"]) == 1
 
 
 @pytest.mark.anyio
@@ -616,6 +762,60 @@ async def test_A03_update_task_only_sends_changed_fields(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
+async def test_A03_update_task_completed_task_and_missing_fields_are_refused(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(
+            task_ticket_id=ticket["ticket_id"],
+            ticket_client_id=17,
+            task_completed_at="2026-12-01 12:00:00",
+        )
+        completed = await kit.call(
+            "update_task",
+            task_id=task["task_id"],
+            name="No change",
+            operation_id="completed-update-001",
+        )
+        no_fields = await kit.call(
+            "update_task", task_id=task["task_id"], operation_id="empty-update-001"
+        )
+        assert completed.error and completed.error.code is ErrorCode.PRECONDITION_FAILED
+        assert no_fields.error and no_fields.error.code is ErrorCode.INVALID_INPUT
+        assert len(kit.fake.requests) == 2
+        assert not any(request["method"] == "POST" for request in kit.fake.requests)
+
+
+@pytest.mark.anyio
+async def test_A03_update_task_rechecks_completion_before_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        authorize = kit.app.policy.authorize_scope
+        calls = 0
+
+        def complete_after_prepare(identity: Any, tool: Any, scope: Any) -> None:
+            nonlocal calls
+            authorize(identity, tool, scope)
+            calls += 1
+            if calls == 3:
+                kit.fake.rows["tasks"][0]["task_completed_at"] = "2026-12-01 12:00:00"
+
+        monkeypatch.setattr(kit.app.policy, "authorize_scope", complete_after_prepare)
+        result = await kit.call(
+            "update_task",
+            task_id=task["task_id"],
+            name="Changed",
+            operation_id="complete-race-update-001",
+        )
+        assert result.error and result.error.code is ErrorCode.PRECONDITION_FAILED
+        assert not any(request["method"] == "POST" for request in kit.fake.requests)
+
+
+@pytest.mark.anyio
 async def test_A03_complete_task_records_internal_evidence_and_completes_once(
     tmp_path: Path,
 ) -> None:
@@ -644,7 +844,10 @@ async def test_A03_complete_task_records_internal_evidence_and_completes_once(
 
 
 @pytest.mark.anyio
-async def test_A03_complete_task_refuses_pending_gate_before_post(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status", ["pending", "declined"])
+async def test_A03_complete_task_refuses_pending_or_declined_gate_before_post(
+    tmp_path: Path, status: str
+) -> None:
     async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
         ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
         task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
@@ -654,6 +857,7 @@ async def test_A03_complete_task_refuses_pending_gate_before_post(tmp_path: Path
             approval_type="specific",
             approval_required_user_id=2,
         )
+        kit.fake.rows["task_approvals"][-1]["approval_status"] = status
         result = await kit.call(
             "complete_task",
             task_id=task["task_id"],
@@ -661,6 +865,7 @@ async def test_A03_complete_task_refuses_pending_gate_before_post(tmp_path: Path
             operation_id="task-gate-0001",
         )
         assert result.error is not None
+        assert len(kit.fake.requests) == 3
         assert not any(request["method"] == "POST" for request in kit.fake.requests)
 
 
@@ -692,6 +897,211 @@ async def test_A03_complete_task_recovers_lost_note_response_without_duplicate_n
         assert (
             len([r for r in kit.fake.rows["ticket_replies"] if "MCP-REF" in r["ticket_reply"]]) == 1
         )
+
+
+@pytest.mark.anyio
+async def test_A03_complete_task_reconcile_rejects_duplicate_evidence_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        kit.fake.inject_fault("ticket_replies/create.php", "read_timeout")
+        args = {
+            "task_id": task["task_id"],
+            "evidence": "Duplicate fixture evidence",
+            "operation_id": "duplicate-note-reconcile-001",
+        }
+        first = await kit.call("complete_task", **args)
+        assert first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+        note_body = next(
+            request["body"]["ticket_reply"]
+            for request in kit.fake.requests
+            if request["path"] == "ticket_replies/create.php"
+        )
+        authorize = kit.app.policy.authorize_scope
+        calls = 0
+
+        def add_duplicate_notes_after_prepare(identity: Any, tool: Any, scope: Any) -> None:
+            nonlocal calls
+            authorize(identity, tool, scope)
+            calls += 1
+            if calls == 3:
+                for _ in range(2):
+                    kit.fake.seed_reply(
+                        ticket["ticket_id"],
+                        ticket_reply=note_body,
+                        ticket_reply_type="Internal",
+                    )
+
+        monkeypatch.setattr(kit.app.policy, "authorize_scope", add_duplicate_notes_after_prepare)
+        posts_before = sum(request["method"] == "POST" for request in kit.fake.requests)
+        retry = await kit.call("complete_task", **args)
+        assert retry.error and retry.error.code is ErrorCode.OUTCOME_UNKNOWN
+        assert sum(request["method"] == "POST" for request in kit.fake.requests) == posts_before
+
+
+@pytest.mark.anyio
+async def test_A03_create_task_reconcile_rejects_duplicate_name_matches(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        args = {
+            "ticket_id": ticket["ticket_id"],
+            "name": "Adopted task",
+            "operation_id": "duplicate-task-reconcile-001",
+        }
+        kit.fake.inject_fault("tasks/create.php", "read_timeout")
+        first = await kit.call("create_task", **args)
+        assert first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+        for _ in range(2):
+            kit.fake.seed_task(
+                task_ticket_id=ticket["ticket_id"],
+                ticket_client_id=17,
+                task_name="Adopted task",
+            )
+        posts_before = sum(request["method"] == "POST" for request in kit.fake.requests)
+        retry = await kit.call("create_task", **args)
+        assert retry.error and retry.error.code is ErrorCode.OUTCOME_UNKNOWN
+        assert sum(request["method"] == "POST" for request in kit.fake.requests) == posts_before
+
+
+@pytest.mark.anyio
+async def test_A03_create_task_reconcile_adopts_single_exact_name_with_warning(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.ORCHESTRATOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        args = {
+            "ticket_id": ticket["ticket_id"],
+            "name": "Person-created task",
+            "operation_id": "adopt-task-reconcile-001",
+        }
+        kit.fake.inject_fault("tasks/create.php", "read_timeout")
+        first = await kit.call("create_task", **args)
+        assert first.error and first.error.code is ErrorCode.OUTCOME_UNKNOWN
+        human_task = kit.fake.seed_task(
+            task_ticket_id=ticket["ticket_id"],
+            ticket_client_id=17,
+            task_name="Person-created task",
+        )
+        post_count = sum(request["method"] == "POST" for request in kit.fake.requests)
+        recovered = await kit.call("create_task", **args)
+        assert recovered.ok and recovered.entity_id == human_task["task_id"]
+        assert recovered.verification is Verification.PENDING
+        assert recovered.warnings == (
+            "The task was matched by exact name only; verify it in ITFlow.",
+        )
+        assert sum(request["method"] == "POST" for request in kit.fake.requests) == post_count
+
+
+@pytest.mark.anyio
+async def test_A03_complete_task_rechecks_gate_before_first_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        authorize = kit.app.policy.authorize_scope
+        calls = 0
+
+        def add_gate_after_prepare(identity: Any, tool: Any, scope: Any) -> None:
+            nonlocal calls
+            authorize(identity, tool, scope)
+            calls += 1
+            if calls == 3:
+                kit.fake.seed_approval(
+                    task["task_id"],
+                    approval_scope="internal",
+                    approval_type="specific",
+                    approval_required_user_id=2,
+                )
+
+        monkeypatch.setattr(kit.app.policy, "authorize_scope", add_gate_after_prepare)
+        result = await kit.call(
+            "complete_task",
+            task_id=task["task_id"],
+            evidence="Evidence",
+            operation_id="approval-race-complete-001",
+        )
+        assert result.error and result.error.code is ErrorCode.PRECONDITION_FAILED
+        assert not any(request["method"] == "POST" for request in kit.fake.requests)
+
+
+@pytest.mark.anyio
+async def test_A03_request_approval_rechecks_equal_pending_before_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with ToolKit(
+        tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}, approver=2
+    ) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        authorize = kit.app.policy.authorize_scope
+        calls = 0
+
+        def add_equal_pending_after_prepare(identity: Any, tool: Any, scope: Any) -> None:
+            nonlocal calls
+            authorize(identity, tool, scope)
+            calls += 1
+            if calls == 3:
+                kit.fake.seed_approval(
+                    task["task_id"],
+                    approval_scope="internal",
+                    approval_type="specific",
+                    approval_required_user_id=2,
+                )
+
+        monkeypatch.setattr(kit.app.policy, "authorize_scope", add_equal_pending_after_prepare)
+        result = await kit.call(
+            "request_approval",
+            task_id=task["task_id"],
+            operation_id="approval-race-request-001",
+        )
+        assert result.error and result.error.code is ErrorCode.CONFLICT
+        assert not any(request["method"] == "POST" for request in kit.fake.requests)
+
+
+@pytest.mark.anyio
+async def test_A03_complete_refusal_after_evidence_note_does_not_repeat_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        create_reply = kit.fake._replies_create
+
+        def create_reply_then_gate(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+            result = create_reply(body)
+            kit.fake.seed_approval(
+                task["task_id"],
+                approval_scope="internal",
+                approval_type="specific",
+                approval_required_user_id=2,
+            )
+            return result
+
+        monkeypatch.setattr(kit.fake, "_replies_create", create_reply_then_gate)
+        args = {
+            "task_id": task["task_id"],
+            "evidence": "Recorded before refusal",
+            "operation_id": "complete-refused-after-note-001",
+        }
+        result = await kit.call("complete_task", **args)
+        assert result.error and result.error.code is ErrorCode.UPSTREAM_REJECTED
+        notes = [
+            row
+            for row in kit.fake.rows["ticket_replies"]
+            if row.get("ticket_reply_type") == "Internal"
+            and "MCP-REF" in row.get("ticket_reply", "")
+        ]
+        assert len(notes) == 1
+        post_count = sum(request["method"] == "POST" for request in kit.fake.requests)
+        retry = await kit.call("complete_task", **args)
+        assert retry == result
+        assert sum(request["method"] == "POST" for request in kit.fake.requests) == post_count
+        assert len(notes) == 1
 
 
 @pytest.mark.anyio
@@ -730,7 +1140,7 @@ async def test_A03_request_approval_warning_does_not_disclose_email_result(
         assert result.ok
         assert result.warnings == (
             "Tell the owner that this approval is waiting: ITFlow may not notify them. "
-            "It can only be approved in the ITFlow UI.",
+            "It can only be approved in the ITFlow UI. Ticket reference: TKT-18.",
         )
         assert "emailed" not in repr(result).lower()
         assert kit.fake.rows["task_approvals"][-1]["approval_required_user_id"] == approver
@@ -743,6 +1153,33 @@ async def test_A03_request_approval_warning_does_not_disclose_email_result(
         assert write["body"]["approval_type"] == "specific"
         assert raw_results == [expected_emailed]
         kit.fake.assert_no_customer_contact()
+
+
+@pytest.mark.anyio
+async def test_A03_equal_pending_approval_must_match_configured_approver(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}, approver=2
+    ) as kit:
+        ticket = kit.fake.seed_ticket(
+            ticket_client_id=17, ticket_project_id=None, ticket_prefix="TKT-", ticket_number=57
+        )
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        kit.fake.seed_approval(
+            task["task_id"],
+            approval_scope="internal",
+            approval_type="specific",
+            approval_required_user_id=1,
+        )
+        result = await kit.call(
+            "request_approval", task_id=task["task_id"], operation_id="different-approver-001"
+        )
+        assert result.ok
+        assert [row["approval_required_user_id"] for row in kit.fake.rows["task_approvals"]] == [
+            1,
+            2,
+        ]
 
 
 @pytest.mark.anyio
