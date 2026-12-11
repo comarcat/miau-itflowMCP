@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import cast
 
 import pytest
 from mcp.client import Client
@@ -48,6 +49,26 @@ async def test_tool_schema_and_validation_use_argument_model() -> None:
         description="Test mutation",
         destructive=True,
     )
+    with pytest.raises(ValueError, match="already registered"):
+        register_tool(
+            server,
+            object(),  # type: ignore[arg-type]
+            ToolName.GET_TICKET,
+            _Input,
+            handler,
+            description="Duplicate",
+            destructive=False,
+        )
+    with pytest.raises(ValueError, match="unknown tool name"):
+        register_tool(
+            server,
+            object(),  # type: ignore[arg-type]
+            cast(ToolName, "unknown_tool"),
+            _Input,
+            handler,
+            description="Unknown",
+            destructive=False,
+        )
     async with Client(server) as client:
         listed = await client.list_tools()
         tool = next(item for item in listed.tools if item.name == "get_ticket")

@@ -70,7 +70,9 @@ async def test_health_reports_configured_read_only_mode() -> None:
     assert result.structured_content["data"]["read_only"] is False
 
 
-def test_discovery_registers_sorted_modules_and_fails_on_import_or_register(monkeypatch) -> None:
+def test_discovery_registers_sorted_modules_and_fails_on_import_or_register(
+    monkeypatch, caplog
+) -> None:
     import importlib
     from types import ModuleType
 
@@ -78,6 +80,7 @@ def test_discovery_registers_sorted_modules_and_fails_on_import_or_register(monk
 
     original_import = importlib.import_module
     seen: list[str] = []
+    caplog.set_level("ERROR", logger="miautrix_itflow_mcp.server")
 
     def fake_import(name: str, package: str | None = None):
         if name == ".tools":
@@ -108,6 +111,7 @@ def test_discovery_registers_sorted_modules_and_fails_on_import_or_register(monk
     )
     with pytest.raises(ImportError, match="expected fake"):
         server_module.create_server(_app(_Api()))
+    assert "broken" in caplog.text
     monkeypatch.setattr(
         server_module,
         "iter_modules",
@@ -115,3 +119,4 @@ def test_discovery_registers_sorted_modules_and_fails_on_import_or_register(monk
     )
     with pytest.raises(RuntimeError, match="does not define register"):
         server_module.create_server(_app(_Api()))
+    assert "no_register" in caplog.text

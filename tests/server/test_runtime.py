@@ -57,7 +57,7 @@ def test_injected_context_wraps_normal_transport() -> None:
         events.append("transport")
 
     entrypoint._run(
-        cast(Settings, SimpleNamespace(transport="stdio")),
+        cast(Settings, SimpleNamespace(transport="stdio", tls_cert_file=None, tls_key_file=None)),
         context_factory=_factory(events),
         transport_runner=transport,
     )
@@ -73,7 +73,9 @@ def test_context_exits_when_transport_raises() -> None:
 
     with pytest.raises(RuntimeError, match="transport failure"):
         entrypoint._run(
-            cast(Settings, SimpleNamespace(transport="stdio")),
+            cast(
+                Settings, SimpleNamespace(transport="stdio", tls_cert_file=None, tls_key_file=None)
+            ),
             context_factory=_factory(events),
             transport_runner=transport,
         )
@@ -89,11 +91,28 @@ def test_context_exits_when_transport_is_cancelled() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         entrypoint._run(
-            cast(Settings, SimpleNamespace(transport="stdio")),
+            cast(
+                Settings, SimpleNamespace(transport="stdio", tls_cert_file=None, tls_key_file=None)
+            ),
             context_factory=_factory(events),
             transport_runner=transport,
         )
     assert events == ["enter", "transport", "exit"]
+
+
+def test_tls_validation_happens_before_context_entry(tmp_path: Path) -> None:
+    events: list[str] = []
+    settings = cast(
+        Settings,
+        SimpleNamespace(
+            transport="stdio",
+            tls_cert_file=tmp_path / "bad-cert.pem",
+            tls_key_file=tmp_path / "bad-key.pem",
+        ),
+    )
+    with pytest.raises(AppError, match="certificate or key could not be loaded"):
+        entrypoint._run(settings, context_factory=_factory(events))
+    assert events == []
 
 
 @pytest.mark.parametrize("received_signal", [signal.SIGTERM, signal.SIGINT])
@@ -135,7 +154,7 @@ def test_http_signal_shutdown_exits_context(received_signal, monkeypatch) -> Non
 def test_context_entry_failure_logs_safe_reason_and_returns_nonzero(
     monkeypatch, caplog, capsys
 ) -> None:
-    settings = cast(Settings, SimpleNamespace())
+    settings = cast(Settings, SimpleNamespace(tls_cert_file=None, tls_key_file=None))
 
     def fail_on_entry(_settings: Settings) -> _Context:
         return _Context([], fail=True)
@@ -153,7 +172,7 @@ def test_context_entry_failure_logs_safe_reason_and_returns_nonzero(
 
 
 def test_untrusted_exception_text_is_not_logged(monkeypatch, caplog) -> None:
-    settings = cast(Settings, SimpleNamespace())
+    settings = cast(Settings, SimpleNamespace(tls_cert_file=None, tls_key_file=None))
 
     class SecretContext:
         async def __aenter__(self) -> AppContext:
@@ -178,12 +197,13 @@ def test_main_logs_to_stderr_only_in_a_subprocess() -> None:
     script = textwrap.dedent(
         """
         import miautrix_itflow_mcp.__main__ as entry
+        from types import SimpleNamespace
         from miautrix_itflow_mcp.errors import AppError, ErrorCode
         class Context:
             async def __aenter__(self):
                 raise AppError(ErrorCode.UNSUPPORTED, 'safe startup reason')
             async def __aexit__(self, *args): pass
-        entry.load_settings = lambda: object()
+        entry.load_settings = lambda: SimpleNamespace(tls_cert_file=None, tls_key_file=None)
         entry._build_context = lambda _settings: Context()
         raise SystemExit(entry.main())
         """
@@ -198,6 +218,34 @@ def test_main_logs_to_stderr_only_in_a_subprocess() -> None:
     assert result.returncode == 1
     assert result.stdout == ""
     assert "safe startup reason" in result.stderr
+
+
+def test_main_sets_httpx_loggers_and_keyboard_interrupt_is_clean(monkeypatch) -> None:
+    monkeypatch.setattr(entrypoint, "load_settings", lambda: cast(Settings, SimpleNamespace()))
+    monkeypatch.setattr(
+        entrypoint, "_run", lambda _settings: (_ for _ in ()).throw(KeyboardInterrupt)
+    )
+    monkeypatch.setattr(sys, "argv", ["miautrix-itflow-mcp", "run"])
+    assert entrypoint.main() == 0
+    assert __import__("logging").getLogger("httpx").level == __import__("logging").WARNING
+    assert __import__("logging").getLogger("httpcore").level == __import__("logging").WARNING
+
+
+def test_second_shutdown_signal_forces_server_exit() -> None:
+    server = SimpleNamespace(
+        should_exit=True, force_exit=False, server_state=SimpleNamespace(connections=[])
+    )
+    entrypoint._stop_server_on_signal(server, signal.SIGTERM, None)
+    assert server.should_exit is True and server.force_exit is True
+
+
+def test_stdio_transport_cancellation_is_reraised() -> None:
+    class CancelledTransport:
+        async def run_stdio_async(self) -> None:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(entrypoint._run_stdio(CancelledTransport()))
 
 
 def _process_env(tmp_path: Path, transport: str, port: int) -> dict[str, str]:
@@ -227,7 +275,7 @@ def _process_env(tmp_path: Path, transport: str, port: int) -> dict[str, str]:
     return env
 
 
-def _main_script(marker: Path) -> str:
+def _main_script(marker: Path, *, graceful_timeout: int = 1) -> str:
     return textwrap.dedent(
         f"""
         from pathlib import Path
@@ -241,8 +289,14 @@ def _main_script(marker: Path) -> str:
             def __init__(self, settings): self.settings = settings
             async def __aenter__(self):
                 return SimpleNamespace(settings=self.settings, api=Api(), runner=Runner())
-            async def __aexit__(self, *args): Path({str(marker)!r}).write_text('closed')
+            async def __aexit__(self, *args):
+                path = Path({str(marker)!r})
+                path.write_text(path.read_text() + 'x' if path.exists() else 'closed')
         entry._build_context = lambda settings: Context(settings)
+        original_http_server = entry._create_http_server
+        entry._create_http_server = lambda mcp, settings, *, tls_context: original_http_server(
+            mcp, settings, tls_context=tls_context,
+            graceful_timeout_seconds={graceful_timeout!r})
         original_stdio = entry._run_stdio
         async def signal_ready(mcp):
             Path({str(marker.with_suffix(".ready"))!r}).write_text('ready')
@@ -294,6 +348,71 @@ def test_real_http_process_exits_context_on_signal(tmp_path: Path, received_sign
         assert marker.read_text(encoding="utf-8") == "closed"
         assert stdout == ""
     finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.parametrize("send_second_signal", [False, True])
+def test_slow_post_does_not_block_signal_context_exit(
+    tmp_path: Path, send_second_signal: bool
+) -> None:
+    if os.name == "nt" and send_second_signal:
+        pytest.skip("Windows CTRL_BREAK is not reliably delivered a second time to subprocesses")
+    import socket
+
+    import httpx2
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    marker = tmp_path / "slow-post-context-exited"
+    env = _process_env(tmp_path, "http", port)
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    graceful_timeout = 10 if send_second_signal else 1
+    process = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", _main_script(marker, graceful_timeout=graceful_timeout)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=flags,
+    )
+    slow_connection: socket.socket | None = None
+    try:
+        for _ in range(100):
+            try:
+                response = httpx2.get(f"http://127.0.0.1:{port}/healthz", timeout=0.2)
+                if response.status_code == 200:
+                    break
+            except httpx2.HTTPError:
+                time.sleep(0.05)
+        else:
+            pytest.fail("HTTP subprocess did not start")
+        slow_connection = socket.create_connection(("127.0.0.1", port), timeout=2)
+        slow_connection.sendall(
+            (
+                f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                "Authorization: Bearer fake-token\r\n"
+                "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+            ).encode()
+        )
+        time.sleep(0.15)
+        started = time.monotonic()
+        signal_to_send = signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM
+        process.send_signal(signal_to_send)
+        if send_second_signal:
+            time.sleep(0.5)
+            process.send_signal(signal_to_send)
+        _, stderr = process.communicate(timeout=6)
+        elapsed = time.monotonic() - started
+        assert process.returncode == 0, stderr
+        assert marker.read_text(encoding="utf-8") == "closed"
+        assert elapsed < (2 if send_second_signal else 4)
+    finally:
+        if slow_connection is not None:
+            slow_connection.close()
         if process.poll() is None:
             process.kill()
             process.wait()

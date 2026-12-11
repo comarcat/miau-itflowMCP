@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import hmac
+import logging
 from importlib import import_module
 from pkgutil import iter_modules
 from typing import Any
@@ -12,13 +13,15 @@ from typing import Any
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
 from .config import Settings
 from .ports import AppContext
+
+logger = logging.getLogger(__name__)
 
 _request_identity: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "miautrix_itflow_mcp_identity", default=None
@@ -82,6 +85,11 @@ async def _healthz(_request: Any) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
+async def _get_not_supported(_request: Any) -> Response:
+    """Do not leave server-initiated SSE streams open; clients use POST requests."""
+    return Response(status_code=405, headers={"Allow": "POST"})
+
+
 def create_server(app: AppContext) -> MCPServer:
     """Compose the MCP server; phase 2 modules each add one import and register call."""
     mcp = MCPServer(
@@ -99,9 +107,14 @@ def create_server(app: AppContext) -> MCPServer:
         if not module.name.startswith("_")
     )
     for module_name in module_names:
-        tool_module = import_module(f".tools.{module_name}", package="miautrix_itflow_mcp")
+        try:
+            tool_module = import_module(f".tools.{module_name}", package="miautrix_itflow_mcp")
+        except Exception as exc:
+            logger.error("Failed to import tool module %s (%s).", module_name, type(exc).__name__)
+            raise
         register = getattr(tool_module, "register", None)
         if not callable(register):
+            logger.error("Tool module %s does not define register(mcp, app).", module_name)
             raise RuntimeError(f"Tool module {module_name!r} does not define register(mcp, app).")
         register(mcp, app)
     return mcp
@@ -125,5 +138,7 @@ def create_http_app(mcp: MCPServer, settings: Settings) -> ASGIApp:
         transport_security=transport_security(settings),
         host=settings.bind,
     )
+    # Keep the SDK middleware stack (including Host/Origin validation) around this route.
+    app.routes.insert(0, Route("/mcp", _get_not_supported, methods=["GET"]))
     app.routes.append(Route("/healthz", _healthz, methods=["GET"]))
     return _BearerIdentityMiddleware(app, StaticTokenVerifier(settings))
