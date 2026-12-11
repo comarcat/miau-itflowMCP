@@ -155,7 +155,7 @@ def _delete(state: Path, name: str, digest: str | None) -> None:
         Path(f"{path}{suffix}").unlink(missing_ok=True)
 
 
-def main() -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "operation",
@@ -174,7 +174,11 @@ def main() -> int:
     parser.add_argument("--database", type=Path)
     parser.add_argument("--name")
     parser.add_argument("--sha256")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
     try:
         state = args.state_dir.absolute()
         database = args.database.absolute() if args.database is not None else None

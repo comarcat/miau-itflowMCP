@@ -246,9 +246,6 @@ class System:
             return self.paths.resolve(target)
         raise DeployError(f"Expected a release symlink at {path}.")
 
-    def remove_external_file(self, path: Path) -> None:
-        path.unlink(missing_ok=True)
-
     def write_atomic(self, path: Path, data: bytes, mode: int = 0o644) -> None:
         target = self.paths.resolve(path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -397,7 +394,6 @@ class Action:
     name: str
     apply: Callable[[], None]
     undo: Callable[[], None]
-    recovery: dict[str, object]
 
 
 class Runner:
@@ -407,7 +403,6 @@ class Runner:
         self.system = system
         self.marker = marker
         self.applied: list[Action] = []
-        self.undo_errors: list[str] = []
 
     def execute(
         self,
@@ -421,6 +416,11 @@ class Runner:
             for action in actions:
                 sys.stdout.write(f"Would {action.name}\n")
             return
+        if self.system.read(self.marker) is not None:
+            raise DeployError(
+                "The last operation was interrupted; restore the LXC snapshot, "
+                "or inspect the host and use clear-interrupted."
+            )
         old_term = signal.getsignal(signal.SIGTERM)
 
         def interrupt(_signum: int, _frame: object) -> None:
@@ -428,11 +428,6 @@ class Runner:
 
         signal.signal(signal.SIGTERM, interrupt)
         try:
-            if self.system.read(self.marker) is not None:
-                raise DeployError(
-                    "The last operation was interrupted; restore the LXC snapshot, "
-                    "or inspect the host and use clear-interrupted."
-                )
             self.system.write_atomic(
                 self.marker,
                 json.dumps(
@@ -618,7 +613,7 @@ def _file_action(system: System, path: Path, content: bytes, mode: int) -> Actio
     def undo() -> None:
         system.restore_snapshot(old)
 
-    return Action(f"write {path}", apply, undo, {"type": "snapshot", "state": old})
+    return Action(f"write {path}", apply, undo)
 
 
 def _owner_action(system: System, path: Path, user: str, group: str, mode: int) -> Action:
@@ -631,12 +626,7 @@ def _owner_action(system: System, path: Path, user: str, group: str, mode: int) 
     def undo() -> None:
         system.restore_snapshot(old)
 
-    return Action(
-        f"set owner and mode for {path}",
-        apply,
-        undo,
-        {"type": "snapshot", "state": old},
-    )
+    return Action(f"set owner and mode for {path}", apply, undo)
 
 
 def _snapshot_action(
@@ -652,12 +642,7 @@ def _snapshot_action(
         if after_restore is not None:
             after_restore()
 
-    return Action(
-        "save pre-operation state",
-        noop,
-        undo,
-        {"type": "snapshot", "state": old},
-    )
+    return Action("save pre-operation state", noop, undo)
 
 
 def _load_bundle(system: System, bundle: Path) -> tuple[list[Path], Path]:
@@ -798,14 +783,7 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
             if system.user_exists("miautrix-itflow-mcp"):
                 _checked(system, ["userdel", "miautrix-itflow-mcp"])
 
-        actions.append(
-            Action(
-                "create service user",
-                create_user,
-                remove_user,
-                {"type": "user", "name": "miautrix-itflow-mcp"},
-            )
-        )
+        actions.append(Action("create service user", create_user, remove_user))
     for directory, mode in (
         (paths.base, 0o755),
         (paths.base / "releases", 0o755),
@@ -824,7 +802,6 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
                 f"create {path}",
                 lambda: system.make_directory(path, parents=True, exist_ok=True, mode=permissions),
                 lambda: system.restore_snapshot(old),
-                {"type": "snapshot", "state": old},
             )
 
         actions.append(make_dir())
@@ -874,14 +851,7 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
     def remove_release() -> None:
         system.remove_tree(release_path)
 
-    actions.append(
-        Action(
-            f"build release {release}",
-            build_release,
-            remove_release,
-            {"type": "remove", "path": str(release_path)},
-        )
-    )
+    actions.append(Action(f"build release {release}", build_release, remove_release))
     unit = _systemd_unit(release_path)
     actions.append(_file_action(system, paths.unit, unit, 0o644))
     deploy_env = b"MCP_BIND=127.0.0.1\nMCP_ALLOWED_SOURCES=\n"
@@ -898,7 +868,6 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
             "initialize service-owned database backup directory",
             lambda: system.initialize_backup_directory(release_path),
             lambda: system.remove_empty_backup_directory(release_path),
-            {"type": "database-backup-directory"},
         )
     )
     bundle_digest = hashlib.sha256(system.read_external(bundle / "SHA256SUMS")).hexdigest().encode()
@@ -909,7 +878,6 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
             "verify candidate unit",
             lambda: _checked(system, ["systemd-analyze", "verify", str(candidate_unit)]),
             lambda: None,
-            {"type": "noop"},
         )
     )
     old_link = system.snapshot([paths.base / "current"])
@@ -918,7 +886,6 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
             "activate release",
             lambda: system.symlink_swap(paths.base / "current", release_path),
             lambda: system.restore_snapshot(old_link),
-            {"type": "snapshot", "state": old_link},
         )
     )
     actions.append(
@@ -926,7 +893,6 @@ def _actions_for_install(system: System, bundle: Path, release: str) -> list[Act
             "reload systemd manager",
             lambda: _checked(system, ["systemctl", "daemon-reload"]),
             lambda: None,
-            {"type": "noop"},
         )
     )
     return actions
@@ -989,7 +955,6 @@ def _service_action(system: System, was_active: bool, command: str) -> Action:
         f"systemd {command}",
         lambda: run(command),
         lambda: run("start" if was_active else "stop"),
-        {"type": "service", "active": was_active},
     )
 
 
@@ -1155,10 +1120,7 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
 
     actions = [
         Action(
-            "save previous configuration and service state",
-            lambda: None,
-            restore_configuration,
-            {"type": "snapshot", "state": old_state},
+            "save previous configuration and service state", lambda: None, restore_configuration
         ),
         _file_action(system, system.paths.etc / "deploy.env", env_data, 0o640),
         _file_action(system, system.paths.dropin, dropin, 0o644),
@@ -1168,16 +1130,12 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
                 system, ["systemd-analyze", "verify", str(system.paths.resolve(system.paths.unit))]
             ),
             lambda: None,
-            {"type": "noop"},
         ),
-        Action(
-            "validate MCP configuration", lambda: _check_cli(system), lambda: None, {"type": "noop"}
-        ),
+        Action("validate MCP configuration", lambda: _check_cli(system), lambda: None),
         Action(
             "reload systemd",
             lambda: _checked(system, ["systemctl", "daemon-reload"]),
             lambda: None,
-            {"type": "noop"},
         ),
     ]
     if exposed:
@@ -1188,7 +1146,6 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
                 "create TLS directory",
                 lambda: system.make_directory(tls_dir, parents=True, exist_ok=True, mode=0o755),
                 lambda: system.restore_snapshot(tls_old),
-                {"type": "snapshot", "state": tls_old},
             ),
             _file_action(
                 system, tls_dir / "server.crt", system.read_external(Path(args.cert)), 0o644
@@ -1207,15 +1164,9 @@ InaccessiblePaths={args.config} {args.uploads} {args.mariadb_dir} /run/mysqld
     if was_active:
         actions.append(_service_action(system, True, "restart"))
         health_env = _strict_env(system, system.paths.etc / "server.env") | values
-        actions.append(
-            Action(
-                "health check", lambda: _health(system, health_env), lambda: None, {"type": "noop"}
-            )
-        )
+        actions.append(Action("health check", lambda: _health(system, health_env), lambda: None))
     else:
-        actions.append(
-            Action("leave service stopped", lambda: None, lambda: None, {"type": "noop"})
-        )
+        actions.append(Action("leave service stopped", lambda: None, lambda: None))
     if args.dry_run:
         Runner(system, system.paths.metadata / "interrupted.json").execute(
             "configure", actions, dry_run=True, release="current"
@@ -1331,17 +1282,9 @@ def _upgrade_actions(
             "initialize database backup directory",
             lambda: system.initialize_backup_directory(previous),
             lambda: system.remove_empty_backup_directory(previous),
-            {"type": "database-backup-directory"},
         )
     )
-    actions.append(
-        Action(
-            "backup SQLite database",
-            make_backup,
-            undo_backup,
-            {"type": "database-backup", "release": str(previous), "name": backup},
-        )
-    )
+    actions.append(Action("backup SQLite database", make_backup, undo_backup))
     release_dir = paths.resolve(release)
 
     def build() -> None:
@@ -1367,12 +1310,7 @@ def _upgrade_actions(
             raise DeployError("Application wheel installation failed.")
 
     actions.append(
-        Action(
-            f"build release {release_name}",
-            build,
-            lambda: system.remove_tree(release),
-            {"type": "remove", "path": str(release)},
-        )
+        Action(f"build release {release_name}", build, lambda: system.remove_tree(release))
     )
     actions.append(
         _file_action(
@@ -1389,7 +1327,6 @@ def _upgrade_actions(
             "verify candidate unit",
             lambda: _checked(system, ["systemd-analyze", "verify", str(paths.resolve(paths.unit))]),
             lambda: None,
-            {"type": "noop"},
         )
     )
     old_link = system.snapshot([paths.base / "current"])
@@ -1398,7 +1335,6 @@ def _upgrade_actions(
             "activate release",
             lambda: system.symlink_swap(paths.base / "current", release),
             lambda: system.restore_snapshot(old_link),
-            {"type": "snapshot", "state": old_link},
         )
     )
     metadata = {
@@ -1428,7 +1364,6 @@ def _upgrade_actions(
             lambda: system.restore_snapshot(
                 {str(paths.metadata / "releases" / f"{release_name}.json"): {"type": "missing"}}
             ),
-            {"type": "noop"},
         )
     )
     actions.append(
@@ -1436,22 +1371,14 @@ def _upgrade_actions(
             "reload systemd",
             lambda: _checked(system, ["systemctl", "daemon-reload"]),
             lambda: None,
-            {"type": "noop"},
         )
     )
     if was_active:
         actions.append(_service_action(system, True, "start"))
-        actions.append(
-            Action("health check", lambda: _health(system, env), lambda: None, {"type": "noop"})
-        )
+        actions.append(Action("health check", lambda: _health(system, env), lambda: None))
     else:
         actions.append(
-            Action(
-                "validate configuration while stopped",
-                lambda: _check_cli(system),
-                lambda: None,
-                {"type": "noop"},
-            )
+            Action("validate configuration while stopped", lambda: _check_cli(system), lambda: None)
         )
     return actions
 
@@ -1517,7 +1444,6 @@ def _rollback_actions(
                 "preserve current database",
                 lambda: preserved.update(system.backup_database(current_release, database, old_db)),
                 lambda: system.delete_backup(current_release, old_db),
-                {"type": "database-backup", "release": str(current_release), "name": old_db},
             )
         )
 
@@ -1529,19 +1455,13 @@ def _rollback_actions(
             system.restore_database(current_release, database, old_db, digest)
 
         actions.append(
-            Action(
-                "restore matching database backup",
-                restore_previous,
-                restore_current,
-                {"type": "database", "backup": old_db, "sha256": "", "database": str(database)},
-            )
+            Action("restore matching database backup", restore_previous, restore_current)
         )
     actions.append(
         Action(
             "activate previous release",
             lambda: system.symlink_swap(paths.base / "current", target),
             lambda: system.restore_snapshot(old_link),
-            {"type": "snapshot", "state": old_link},
         )
     )
     actions.append(
@@ -1549,24 +1469,16 @@ def _rollback_actions(
             "reload systemd",
             lambda: _checked(system, ["systemctl", "daemon-reload"]),
             lambda: None,
-            {"type": "noop"},
         )
     )
     if was_active:
         actions.append(_service_action(system, True, "start"))
         env = _strict_env(system, paths.etc / "server.env")
         env.update(_strict_env(system, paths.etc / "deploy.env"))
-        actions.append(
-            Action("health check", lambda: _health(system, env), lambda: None, {"type": "noop"})
-        )
+        actions.append(Action("health check", lambda: _health(system, env), lambda: None))
     else:
         actions.append(
-            Action(
-                "validate configuration while stopped",
-                lambda: _check_cli(system),
-                lambda: None,
-                {"type": "noop"},
-            )
+            Action("validate configuration while stopped", lambda: _check_cli(system), lambda: None)
         )
     return actions
 
@@ -1574,20 +1486,21 @@ def _rollback_actions(
 def _rollback(system: System, args: argparse.Namespace) -> None:
     _preflight(system, args, require_root=True)
     paths = system.paths
-    current = paths.resolve(paths.base / "current").resolve(strict=True)
-    if current.parent != paths.resolve(paths.base / "releases").resolve():
-        raise DeployError("Current release resolves outside releases directory.")
-    metadata_file = paths.resolve(paths.metadata / "releases" / f"{current.name}.json")
-    if not metadata_file.is_file():
+    current_link = paths.base / "current"
+    current_name = system.resolve_link(current_link).name
+    current = _resolved_release(paths, system, current_name)
+    metadata_bytes = system.read(paths.metadata / "releases" / f"{current.name}.json")
+    if metadata_bytes is None:
         raise DeployError("No previous-release metadata exists.")
-    metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+    metadata = json.loads(metadata_bytes)
     target = _resolved_release(paths, system, Path(metadata["previous"]).name)
-    database = paths.resolve(
+    database = _database_path(
+        system,
         Path(
             _strict_env(system, paths.etc / "server.env").get(
                 "MCP_DB_PATH", str(paths.state / "state.sqlite3")
             )
-        )
+        ),
     )
     backup = metadata.get("backup")
     backup_sha256 = metadata.get("sha256")
@@ -1631,7 +1544,11 @@ def _rollback(system: System, args: argparse.Namespace) -> None:
 def _status(system: System) -> None:
     paths = system.paths
     current = paths.resolve(paths.base / "current")
-    version = system.resolved(current).name if system.is_symlink(current) else "not installed"
+    version = (
+        system.resolve_link(paths.base / "current").name
+        if system.is_symlink(current)
+        else "not installed"
+    )
     env = _strict_env(system, paths.etc / "deploy.env")
     marker = system.read(paths.metadata / "interrupted.json")
     interrupted = "no"
@@ -1649,7 +1566,7 @@ def _status(system: System) -> None:
         )
     except DeployError:
         backups = []
-    isolation = "configured" if paths.resolve(paths.dropin).is_file() else "not configured"
+    isolation = "configured" if system.read(paths.dropin) is not None else "not configured"
     sys.stdout.write(f"version: {version}\n")
     sys.stdout.write(f"service: {'active' if _service_active(system) else 'stopped'}\n")
     sys.stdout.write(f"mode: {'TLS/LAN' if env.get('MCP_TLS_CERT_FILE') else 'loopback'}\n")
@@ -1703,8 +1620,11 @@ def main(argv: Sequence[str] | None = None, *, system: System | None = None) -> 
         elif args.command == "clear-interrupted":
             if not active_system.is_root() and active_system.paths.root == Path("/"):
                 raise DeployError("Run this operation as root.")
-            active_system.remove_file(active_system.paths.metadata / "interrupted.json")
-            sys.stdout.write("Interrupted marker cleared. Review the host state first.\n")
+            if args.dry_run:
+                sys.stdout.write("Would remove only the interrupted marker.\n")
+            else:
+                active_system.remove_file(active_system.paths.metadata / "interrupted.json")
+                sys.stdout.write("Interrupted marker cleared. Review the host state first.\n")
         elif args.command == "status":
             _status(active_system)
         elif args.command == "check":

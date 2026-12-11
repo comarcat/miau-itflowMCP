@@ -17,13 +17,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-ALLOWED_FILE_IO_FUNCTIONS = {
-    "_rollback",
-    "_status",
-}
+ALLOWED_FILE_IO_FUNCTIONS: set[str] = set()
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+from deploy.database_helper import _parser as _database_helper_parser  # noqa: E402
 from deploy.mcp_deploy import (  # noqa: E402
     Action,
     DeployError,
@@ -677,18 +675,20 @@ def test_runner_continues_undo_after_one_undo_fails(tmp_path: Path) -> None:
     fake = FakeSystem(paths)
     events: list[str] = []
     actions = [
-        Action("one", lambda: events.append("apply-one"), lambda: events.append("undo-one"), {}),
+        Action(
+            "one",
+            lambda: events.append("apply-one"),
+            lambda: events.append("undo-one"),
+        ),
         Action(
             "two",
             lambda: events.append("apply-two"),
             lambda: (_ for _ in ()).throw(RuntimeError("bad undo")),
-            {},
         ),
         Action(
             "three",
             lambda: (_ for _ in ()).throw(RuntimeError("action failed")),
             lambda: events.append("undo-three"),
-            {},
         ),
     ]
     with pytest.raises(DeployError):
@@ -710,7 +710,11 @@ def test_power_cut_keeps_simple_interrupted_marker(tmp_path: Path) -> None:
     fake.power_cut_after_action_at = 0
     actions = [
         _file_action(fake, config, b"MCP_BIND=10.1.2.3\n", 0o640),
-        Action("later action", lambda: None, lambda: None, {"type": "noop"}),
+        Action(
+            "later action",
+            lambda: None,
+            lambda: None,
+        ),
     ]
     with pytest.raises(SystemExit, match="Injected power cut"):
         Runner(fake, paths.metadata / "interrupted.json").execute(
@@ -738,6 +742,40 @@ def test_clear_interrupted_only_removes_marker(tmp_path: Path) -> None:
     assert main(["clear-interrupted"], system=fake) == 0
     assert not paths.resolve(paths.metadata / "interrupted.json").exists()
     assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["install", "--bundle", "missing"],
+        ["configure", "--config", "/itflow/config.php", "--uploads", "/itflow/uploads"],
+        ["upgrade", "--bundle", "missing"],
+        ["rollback"],
+    ],
+)
+def test_mutating_operations_refuse_interrupted_marker(
+    arguments: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = Paths(root=tmp_path / "refuse-interrupted")
+    paths.root.mkdir()
+    paths.resolve(paths.metadata).mkdir(parents=True)
+    marker = paths.resolve(paths.metadata / "interrupted.json")
+    marker.write_text('{"operation":"upgrade","release":"next","time":1}', encoding="utf-8")
+    fake = FakeSystem(paths)
+
+    assert main(arguments, system=fake) == 1
+    assert "restore the LXC snapshot" in capsys.readouterr().err
+    assert marker.is_file()
+
+
+def test_dry_run_clear_interrupted_does_not_remove_marker(tmp_path: Path) -> None:
+    paths = Paths(root=tmp_path / "dry-clear")
+    paths.resolve(paths.metadata).mkdir(parents=True)
+    marker = paths.resolve(paths.metadata / "interrupted.json")
+    marker.write_text("{}", encoding="utf-8")
+
+    assert main(["--dry-run", "clear-interrupted"], system=FakeSystem(paths)) == 0
+    assert marker.is_file()
 
 
 def test_prune_keeps_current_previous_and_deletes_backup_as_service_user(
@@ -795,14 +833,12 @@ def test_interrupts_roll_back_applied_actions(interrupt: str, tmp_path: Path) ->
             "keyboard interrupt",
             lambda: (_ for _ in ()).throw(KeyboardInterrupt()),
             lambda: None,
-            {},
         )
     else:
         interrupt_action = Action(
             "SIGTERM",
             lambda: signal.raise_signal(signal.SIGTERM),
             lambda: None,
-            {},
         )
     actions = [
         _file_action(fake, config, b"MCP_BIND=10.1.2.3\n", 0o640),
@@ -908,33 +944,34 @@ def test_system_boundary_owns_process_and_platform_io() -> None:
     assert not violations, "System boundary violations: " + ", ".join(violations)
 
 
-def test_filesystem_calls_are_routed_through_system() -> None:
-    source = (ROOT / "deploy/mcp_deploy.py").read_text(encoding="utf-8")
+_FORBIDDEN_FILESYSTEM_METHODS = {
+    "mkdir",
+    "unlink",
+    "rename",
+    "replace",
+    "chmod",
+    "exists",
+    "is_file",
+    "is_dir",
+    "is_symlink",
+    "stat",
+    "lstat",
+    "iterdir",
+    "glob",
+    "rglob",
+    "symlink_to",
+    "readlink",
+    "touch",
+    "rmdir",
+    "read_text",
+    "read_bytes",
+    "write_text",
+    "write_bytes",
+}
+
+
+def _filesystem_violations(source: str) -> set[str]:
     tree = ast.parse(source)
-    forbidden = {
-        "mkdir",
-        "unlink",
-        "rename",
-        "replace",
-        "chmod",
-        "exists",
-        "is_file",
-        "is_dir",
-        "is_symlink",
-        "stat",
-        "lstat",
-        "iterdir",
-        "glob",
-        "rglob",
-        "symlink_to",
-        "readlink",
-        "touch",
-        "rmdir",
-        "read_text",
-        "read_bytes",
-        "write_text",
-        "write_bytes",
-    }
     violations: set[str] = set()
 
     class FileBoundaryVisitor(ast.NodeVisitor):
@@ -959,6 +996,13 @@ def test_filesystem_calls_are_routed_through_system() -> None:
                 name = node.func.attr
                 via_system = (
                     isinstance(node.func.value, ast.Name) and node.func.value.id == "system"
+                ) or (
+                    isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "system"
+                )
+                via_paths = (
+                    isinstance(node.func.value, ast.Name) and node.func.value.id == "paths"
+                ) or (
+                    isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "paths"
                 )
                 is_string_replace = (
                     name == "replace"
@@ -967,17 +1011,44 @@ def test_filesystem_calls_are_routed_through_system() -> None:
                     and isinstance(node.func.value.func, ast.Name)
                     and node.func.value.func.id == "str"
                 )
-                if name in forbidden and not is_string_replace and not via_system:
+                is_read_or_write = name.startswith(("read_", "write_"))
+                if (
+                    (name in _FORBIDDEN_FILESYSTEM_METHODS or is_read_or_write)
+                    and not is_string_replace
+                    and not via_system
+                ):
                     violations.add(self.function)
-                if name == "resolve" and not node.args:
+                if name == "resolve" and (not via_paths or not node.args):
                     violations.add(self.function)
                 if name == "resolve" and any(keyword.arg == "strict" for keyword in node.keywords):
                     violations.add(self.function)
             self.generic_visit(node)
 
     FileBoundaryVisitor().visit(tree)
+    return violations
+
+
+def test_filesystem_calls_are_routed_through_system() -> None:
+    source = (ROOT / "deploy/mcp_deploy.py").read_text(encoding="utf-8")
+    violations = _filesystem_violations(source)
     assert violations <= ALLOWED_FILE_IO_FUNCTIONS, (
         "Unexpected filesystem access outside System: " + ", ".join(sorted(violations))
+    )
+
+
+@pytest.mark.parametrize("method", sorted(_FORBIDDEN_FILESYSTEM_METHODS))
+def test_filesystem_boundary_detects_planted_method_calls(method: str) -> None:
+    assert _filesystem_violations(f"def planted():\n    target.{method}()\n") == {"planted"}
+
+
+@pytest.mark.parametrize("call", ["target.resolve()", "target.resolve(strict=True)"])
+def test_filesystem_boundary_detects_unapproved_resolve(call: str) -> None:
+    assert _filesystem_violations(f"def planted():\n    {call}\n") == {"planted"}
+
+
+def test_filesystem_boundary_allows_paths_resolve_and_system_reads() -> None:
+    assert not _filesystem_violations(
+        "def allowed(paths, system, path):\n    paths.resolve(path)\n    system.read_text(path)\n"
     )
 
 
@@ -1009,6 +1080,19 @@ def test_runbook_deploy_cli_commands_parse() -> None:
             for part in args
         ]
         _parser().parse_args(normalized)
+
+    helper_commands = [
+        line.strip()
+        for line in runbook.splitlines()
+        if "database-helper.py" in line and line.strip().startswith("sudo runuser ")
+    ]
+    assert helper_commands
+    for command in helper_commands:
+        parts = shlex.split(command)
+        helper_index = next(
+            index for index, part in enumerate(parts) if part.endswith("database-helper.py")
+        )
+        _database_helper_parser().parse_args(parts[helper_index + 1 :])
 
     remote_commands = [
         line.strip()
