@@ -1,0 +1,5 @@
+[[identity]]
+name = "codex-reader"
+role = "reader"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+client_ids = [0]
