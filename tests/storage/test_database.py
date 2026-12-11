@@ -31,10 +31,25 @@ async def test_migrations_lock_permissions_and_reopen_unknown(tmp_path) -> None:
         lambda: (
             db._connection.execute("PRAGMA journal_mode").fetchone()[0],
             db._connection.execute("PRAGMA foreign_keys").fetchone()[0],
+            db._connection.execute("PRAGMA busy_timeout").fetchone()[0],
         )
     )
     assert str(pragmas[0]).lower() == "wal"
     assert pragmas[1] == 1
+    assert pragmas[2] == 5000
+    operations_columns = await asyncio.to_thread(
+        lambda: {
+            row[1]: row[3]
+            for row in db._connection.execute("PRAGMA table_info(operations)").fetchall()
+        }
+    )
+    assert operations_columns["client_id"] == 1
+    with pytest.raises(sqlite3.IntegrityError):
+        await asyncio.to_thread(
+            db._connection.execute,
+            "INSERT INTO operations(identity,operation_id,tool,payload_hash,status,"
+            "created_at,updated_at,client_id) VALUES('x','y','z','h','pending','n','n',NULL)",
+        )
     scope = {"client_id": 0, "project_id": None, "ticket_id": None}
     acquired, _, _ = await db.reserve(
         "fake-reader", "op-crash-001", "create_project", "a" * 64, scope, _audit()
@@ -102,10 +117,35 @@ async def test_synthetic_second_migration_is_atomic_and_retryable(tmp_path, monk
         encoding="utf-8",
     )
     monkeypatch.setattr(database_module, "MIGRATIONS_DIR", migration_dir)
+    original_connect = sqlite3.connect
+    rollbacks = 0
+
+    class RecordingConnection:
+        def __init__(self, connection):
+            object.__setattr__(self, "_connection", connection)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+        def __setattr__(self, name, value):
+            setattr(self._connection, name, value)
+
+        def execute(self, statement, *args):
+            nonlocal rollbacks
+            if statement.strip().upper() == "ROLLBACK":
+                rollbacks += 1
+            return self._connection.execute(statement, *args)
+
+    def recording_connect(*args, **kwargs):
+        return RecordingConnection(original_connect(*args, **kwargs))
+
+    monkeypatch.setattr(sqlite3, "connect", recording_connect)
     path = tmp_path / "migration.sqlite"
     failed = Database(path)
     with pytest.raises(sqlite3.OperationalError):
         await failed.start()
+    assert rollbacks == 1
+    monkeypatch.setattr(sqlite3, "connect", original_connect)
     with sqlite3.connect(path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
         assert (

@@ -67,13 +67,13 @@ class Database:
             if os.name == "posix":
                 os.chmod(self.path, 0o600)
             connection = sqlite3.connect(
-                self.path, timeout=30, isolation_level=None, check_same_thread=False
+                self.path, timeout=5, isolation_level=None, check_same_thread=False
             )
             connection.row_factory = sqlite3.Row
             with self._guard:
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.execute("PRAGMA foreign_keys=ON")
-                connection.execute("PRAGMA busy_timeout=30000")
+                connection.execute("PRAGMA busy_timeout=5000")
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 migration_files = sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql"))
                 latest = max((int(path.name[:3]) for path in migration_files), default=0)
