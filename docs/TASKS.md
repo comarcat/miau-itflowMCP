@@ -16,7 +16,7 @@ Una tarea pasa a `done` solo con evidencia enlazada y revisión del arquitecto. 
 | 0.2 | Modelos, schemas, política y convenciones | Arquitecto | 0.1 | done |
 | 1.1 | Cliente HTTP, errores, paginación, TLS | Codex A | 0.2 | done |
 | 1.2 | Identidad, policy, auditoría, idempotencia SQLite | Codex B | 0.2 | done |
-| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | in_progress (falta la composición real) |
+| 1.3 | Estructura MCP, stdio/HTTP, packaging | Codex C | 0.2 | done |
 | 1.4 | Servidor ITFlow simulado para los tests | Codex D | 0.2 | done |
 | 1.4b | Instalación, rollback, runbook y plan UAT | Codex E | 0.2 | in_progress |
 | 2.0 | Banco de pruebas común de las herramientas | Codex D + Sonnet | 1.2, 1.3, 1.4 | done |
@@ -95,7 +95,7 @@ El tope del apagado con SQLite ocupado se corrigió en `9dde02b`. Faltan dos pru
 - [x] TLS y filtro de equipos permitidos para el uso en la LAN (D-16, D-17)
 - [x] `itflow_health`
 - [x] `pyproject.toml`, lockfile, `.env.example` y wheel
-- [ ] Composición con los módulos reales y pruebas de extremo a extremo (gate G2)
+- [x] Composición con los módulos reales y pruebas de extremo a extremo (gate G2)
 
 **Aceptación:** `tools/list` y `tools/call` responden con mock. Cubre A01 en simulación.
 

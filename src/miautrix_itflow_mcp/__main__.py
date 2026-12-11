@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import logging
+import os
 import secrets
 import signal
+import sqlite3
 import ssl
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from types import FrameType
 from typing import Any
 
 from .config import ConfigError, Settings, load_settings
 from .errors import AppError, ErrorCode
 from .ports import AppContext
+from .storage.database import MIGRATIONS_DIR
 
 logger = logging.getLogger("miautrix_itflow_mcp")
 ContextFactory = Callable[[Settings], AbstractAsyncContextManager[AppContext]]
 TransportRunner = Callable[[AppContext, Settings], Awaitable[None]]
 HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 10
+STDIO_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 10
 
 
 class _SignalState:
@@ -50,20 +60,83 @@ def _shutdown_signal_handlers(handler: Callable[[int, FrameType | None], None]) 
             signal.signal(sig, previous)
 
 
-async def _run_stdio(mcp: Any) -> None:
+async def _run_stdio(
+    mcp: Any, shutdown_after_signal: Callable[[], Awaitable[None]] | None = None
+) -> None:
     task = asyncio.create_task(mcp.run_stdio_async())
+    stopped = asyncio.Event()
     state = _SignalState()
+    loop = asyncio.get_running_loop()
 
     def stop(sig: int, _frame: FrameType | None) -> None:
+        if state.received is not None:
+            # The graceful exit stack is already being run. A further signal
+            # explicitly requests an immediate process stop.
+            _flush_before_exit()
+            os._exit(1)
         state.received = sig
-        task.cancel()
+
+        def cancel_transport() -> None:
+            task.cancel()
+            stopped.set()
+
+        # signal.signal callbacks run on the interpreter's main thread, but
+        # Event.set alone does not wake asyncio's selector on every platform.
+        loop.call_soon_threadsafe(cancel_transport)
 
     with _shutdown_signal_handlers(stop):
+        signal_task = asyncio.create_task(stopped.wait())
         try:
-            await task
-        except asyncio.CancelledError:
-            if state.received is None:
-                raise
+            done, _pending = await asyncio.wait(
+                (task, signal_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done:
+                if state.received is not None:
+                    task.add_done_callback(_retrieve_task_exception)
+                    if shutdown_after_signal is not None:
+                        await shutdown_after_signal()
+                    raise _StdioSignalStop
+                await task
+                return
+        finally:
+            signal_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await signal_task
+        # Do not await this task: the SDK's stdin reader is a blocking thread
+        # and asyncio.run() cannot join it. The caller must close the context
+        # and terminate the process after its resources have shut down.
+        task.add_done_callback(_retrieve_task_exception)
+        if shutdown_after_signal is not None:
+            await shutdown_after_signal()
+        raise _StdioSignalStop
+
+
+class _StdioSignalStop(Exception):
+    """Internal signal used to close the service stack before os._exit."""
+
+
+def _retrieve_task_exception(task: asyncio.Task[None]) -> None:
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        task.exception()
+
+
+def _flush_before_exit() -> None:
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+
+
+async def _exit_stdio_after_signal(stack: AsyncExitStack) -> None:
+    exit_code = 0
+    try:
+        async with asyncio.timeout(STDIO_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS):
+            await stack.aclose()
+    except BaseException:
+        exit_code = 1
+    _flush_before_exit()
+    os._exit(exit_code)
 
 
 def _load_tls_context(settings: Settings) -> ssl.SSLContext | None:
@@ -145,19 +218,85 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_state(settings: Settings) -> None:
+    """Read-only validation of state-directory permissions and SQLite schema version."""
+    state_dir = settings.db_path.parent
+    writable = state_dir.is_dir() and os.access(state_dir, os.W_OK)
+    if os.name == "posix" and state_dir.is_dir():
+        try:
+            writable = writable and bool(state_dir.stat().st_mode & 0o222)
+        except OSError:
+            writable = False
+    if not writable:
+        raise ConfigError(["MCP_DB_PATH: state directory is not writable."])
+
+    if not settings.db_path.exists():
+        return
+    latest = max(
+        (int(path.name[:3]) for path in MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql")),
+        default=0,
+    )
+    uri = f"{settings.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+        try:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        raise ConfigError(["MCP_DB_PATH: existing state database cannot be read."]) from None
+    if version > latest:
+        raise ConfigError(["MCP_DB_PATH: database schema version is not supported."])
+
+
 @asynccontextmanager
 async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
-    """Lazy composition boundary for client, identity, policy, runner and storage.
+    """Build and close the real client, identity, policy, runner, and database stack.
 
-    The phase 1.1 and 1.2 modules are integrated by the coordinator. Keep their imports
-    here so config commands and the MCP transport remain independently testable.
+    Construction performs no ITFlow requests. Resources are registered immediately after
+    successful acquisition so later startup failures and close failures still release all
+    earlier resources in runner, API, database order.
     """
-    del settings
-    raise AppError(
-        ErrorCode.UNSUPPORTED,
-        "The runtime client, identity, policy, runner, and storage wiring is pending integration.",
-    )
-    yield  # pragma: no cover - makes this a typed async context manager seam.
+    from .client import HttpxITFlowApi
+    from .compatibility import C15Runner
+    from .identity import HttpIdentityProvider, StdioIdentityProvider
+    from .policy import DefaultPolicy
+    from .runner import OperationRunner
+    from .server import current_identity_name
+    from .storage import Database
+
+    database = Database(settings.db_path)
+    async with AsyncExitStack() as stack:
+        try:
+            await database.start()
+        except RuntimeError as exc:
+            message = str(exc)
+            if message == "The database is already in use by another instance.":
+                raise AppError(ErrorCode.CONFLICT, message) from None
+            if message == "Database schema is newer than this application supports.":
+                raise AppError(ErrorCode.PRECONDITION_FAILED, message) from None
+            raise
+        stack.push_async_callback(database.close)
+
+        api = HttpxITFlowApi(settings)
+        stack.push_async_callback(api.aclose)
+
+        identities = (
+            StdioIdentityProvider(settings)
+            if settings.transport == "stdio"
+            else HttpIdentityProvider(settings, current_identity_name)
+        )
+        policy = DefaultPolicy(settings, database)
+        operation_runner = OperationRunner(identities, policy, api, database)
+        stack.push_async_callback(operation_runner.shutdown)
+
+        yield AppContext(
+            settings=settings,
+            api=api,
+            policy=policy,
+            runner=C15Runner(operation_runner, api),
+            identities=identities,
+        )
 
 
 def _run(
@@ -170,21 +309,25 @@ def _run(
 
     async def serve() -> None:
         tls_context = _load_tls_context(settings)
-        async with factory(settings) as app:
-            if transport_runner is not None:
-                await transport_runner(app, settings)
-                return
-            from .server import create_server
+        async with AsyncExitStack() as stack:
+            app = await stack.enter_async_context(factory(settings))
+            try:
+                if transport_runner is not None:
+                    await transport_runner(app, settings)
+                    return
+                from .server import create_server
 
-            mcp = create_server(app)
-            if settings.transport == "stdio":
-                await _run_stdio(mcp)
-            else:
-                server = _create_http_server(mcp, settings, tls_context=tls_context)
-                with _shutdown_signal_handlers(
-                    lambda sig, frame: _stop_server_on_signal(server, sig, frame)
-                ):
-                    await server.serve()
+                mcp = create_server(app)
+                if settings.transport == "stdio":
+                    await _run_stdio(mcp, lambda: _exit_stdio_after_signal(stack))
+                else:
+                    server = _create_http_server(mcp, settings, tls_context=tls_context)
+                    with _shutdown_signal_handlers(
+                        lambda sig, frame: _stop_server_on_signal(server, sig, frame)
+                    ):
+                        await server.serve()
+            except _StdioSignalStop:
+                await _exit_stdio_after_signal(stack)
 
     asyncio.run(serve())
 
@@ -205,7 +348,12 @@ def main() -> int:
         sys.stderr.write(f"{exc}\n")
         return 2
     if args.command == "check":
-        sys.stdout.write("Configuration is valid.\n")
+        try:
+            _check_state(settings)
+        except ConfigError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+        sys.stdout.write("Configuration is valid; ITFlow was not contacted.\n")
         return 0
     try:
         _run(settings)

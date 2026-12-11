@@ -61,6 +61,76 @@ async def no_sleep(_: float) -> None:
 
 
 @pytest.mark.anyio
+async def test_read_errors_distinguish_transport_failure_from_answered_520() -> None:
+    async def disconnected(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("private connection diagnostic")
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(disconnected), sleep=no_sleep
+    ) as api:
+        with pytest.raises(AppError) as connection_error:
+            await api.read(ReadEndpoint.CLIENTS)
+    assert connection_error.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert connection_error.value.retryable is True
+    assert connection_error.value.message == "Could not reach ITFlow."
+    assert "private connection diagnostic" not in str(connection_error.value)
+
+    async def html_520(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            520,
+            text="private proxy page",
+            headers={"content-type": "text/html"},
+        )
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(html_520), sleep=no_sleep, jitter=lambda *_: 0
+    ) as api:
+        with pytest.raises(AppError) as answered_error:
+            await api.read(ReadEndpoint.CLIENTS)
+    assert answered_error.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert answered_error.value.retryable is True
+    assert answered_error.value.message == "ITFlow answered with an error."
+    assert "private proxy page" not in str(answered_error.value)
+
+
+@pytest.mark.anyio
+async def test_malformed_gzip_error_drops_httpx_request_from_exception_chain() -> None:
+    secret = "fake-test-key"
+
+    async def malformed_gzip(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"not a gzip stream",
+            headers={"content-encoding": "gzip"},
+        )
+
+    async with HttpxITFlowApi(
+        settings(), transport=transport_for(malformed_gzip), sleep=no_sleep
+    ) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read(ReadEndpoint.CLIENTS)
+
+    error = caught.value
+    assert error.code is ErrorCode.UPSTREAM_UNAVAILABLE
+    assert error.retryable is True
+    assert error.message == "ITFlow answered with an error."
+    chain = []
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        chain.append(current)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert all(not isinstance(item, (httpx.Request, httpx.Headers)) for item in chain)
+    assert secret not in repr(error)
+    assert secret not in "".join(repr(item) for item in chain)
+
+
+@pytest.mark.anyio
 async def test_read_parses_data_and_exact_no_results_message() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["X-API-Key"] == "fake-test-key"
@@ -92,6 +162,69 @@ async def test_other_false_read_is_rejected_without_upstream_message() -> None:
             await api.read(ReadEndpoint.CLIENTS)
     assert caught.value.code is ErrorCode.UPSTREAM_REJECTED
     assert "secret upstream detail" not in repr(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("content", "content_type", "message"),
+    [
+        (
+            b'{"success":"False","message":"private upstream text"}',
+            "application/json",
+            "ITFlow refused the request.",
+        ),
+        (b"<html>private proxy text</html>", "text/html", "An intermediary refused the request."),
+        (
+            b'{"error":"private proxy text"}',
+            "application/json",
+            "An intermediary refused the request.",
+        ),
+    ],
+)
+async def test_read_denial_distinguishes_itflow_from_intermediary_without_body(
+    content: bytes, content_type: str, message: str
+) -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, content=content, headers={"content-type": content_type})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.read(ReadEndpoint.CLIENTS)
+
+    assert caught.value.code is ErrorCode.UPSTREAM_DENIED
+    assert caught.value.message == message
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("content", "content_type", "message"),
+    [
+        (
+            b'{"success":"False","message":"private upstream text"}',
+            "application/json",
+            "ITFlow refused the request.",
+        ),
+        (b"<html>private proxy text</html>", "text/html", "An intermediary refused the request."),
+    ],
+)
+async def test_write_denial_distinguishes_itflow_from_intermediary_without_retry(
+    content: bytes, content_type: str, message: str
+) -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(403, content=content, headers={"content-type": content_type})
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(AppError) as caught:
+            await api.write(WriteEndpoint.PROJECTS_CREATE, {"project_name": "fake"})
+
+    assert calls == 1
+    assert caught.value.code is ErrorCode.UPSTREAM_DENIED
+    assert caught.value.message == message
 
 
 @pytest.mark.anyio
@@ -661,7 +794,7 @@ async def test_identity_encoding_response_cap_and_sanitized_traceback(caplog: An
     async with HttpxITFlowApi(
         settings(), transport=transport_for(large_handler), sleep=no_sleep
     ) as api:
-        with pytest.raises(AppError, match="oversized"):
+        with pytest.raises(AppError, match="ITFlow answered with an error"):
             await api.read(ReadEndpoint.CLIENTS)
 
 
