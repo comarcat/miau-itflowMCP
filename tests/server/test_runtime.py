@@ -107,6 +107,15 @@ def test_tls_validation_happens_before_context_entry(tmp_path: Path) -> None:
     assert events == []
 
 
+@pytest.mark.parametrize("bind", ["localhost", "127.0.0.1", "::1"])
+def test_loopback_listener_does_not_require_tls_files(bind: str) -> None:
+    settings = cast(
+        Settings,
+        SimpleNamespace(bind=bind, tls_cert_file=None, tls_key_file=None),
+    )
+    assert entrypoint._load_tls_context(settings) is None
+
+
 def test_network_listener_requires_tls_files(tmp_path: Path) -> None:
     settings = cast(
         Settings,

@@ -460,9 +460,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             problems.add("ITFLOW_BASE_URL: http is only allowed for loopback hosts; use https.")
         else:
             if host.lower() == "localhost":
-                port = f":{parts.port}" if parts.port is not None else ""
+                url_port = f":{parts.port}" if parts.port is not None else ""
                 base_url = urlunsplit(
-                    (parts.scheme, f"127.0.0.1{port}", parts.path.rstrip("/"), "", "")
+                    (parts.scheme, f"127.0.0.1{url_port}", parts.path.rstrip("/"), "", "")
                 )
             else:
                 base_url = raw_url.rstrip("/")
@@ -577,7 +577,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         )
         bind = DEFAULT_BIND
     elif _is_loopback(bind):
-        pass
+        if bind.lower() == "localhost":
+            bind = "127.0.0.1"
     elif _is_private_bind(bind):
         exposed = True
     else:

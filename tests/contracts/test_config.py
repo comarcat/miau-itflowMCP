@@ -243,6 +243,11 @@ def test_loopback_bind_may_carry_tls(env: dict[str, str], tmp_path: Path) -> Non
     assert load_settings(env).tls_key_file == tmp_path / "key.pem"
 
 
+def test_localhost_bind_is_normalized_to_loopback_literal(env: dict[str, str]) -> None:
+    env["MCP_BIND"] = "localhost"
+    assert load_settings(env).bind == "127.0.0.1"
+
+
 @pytest.mark.parametrize("drop", ["MCP_TLS_CERT_FILE", "MCP_TLS_KEY_FILE"])
 def test_tls_files_come_in_pairs(env: dict[str, str], tmp_path: Path, drop: str) -> None:
     lan = lan_env(env, tmp_path, "10.0.0.5")
