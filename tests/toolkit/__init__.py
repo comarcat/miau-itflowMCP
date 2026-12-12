@@ -37,6 +37,7 @@ from tests.fakes.itflow import FakeITFlow
 
 from miautrix_itflow_mcp import __version__
 from miautrix_itflow_mcp.client import HttpxITFlowApi
+from miautrix_itflow_mcp.compatibility import C15Runner
 from miautrix_itflow_mcp.config import load_settings
 from miautrix_itflow_mcp.errors import ErrorCode
 from miautrix_itflow_mcp.identity import StdioIdentityProvider
@@ -326,7 +327,25 @@ class ToolKit:
         await self._database.start()
         identity_provider = StdioIdentityProvider(self.settings)
         policy = DefaultPolicy(self.settings, self._database)
-        runner = OperationRunner(identity_provider, policy, self._api, self._database)
+        self.operation_runner = OperationRunner(
+            identity_provider, policy, self._api, self._database
+        )
+        # Wrapped exactly as __main__ wires it. The suite used a bare OperationRunner
+        # while production always ran through C15Runner, so a method the wrapper was
+        # missing could not be caught here (ERR-051). The fixture now exercises the
+        # wiring that actually ships.
+        runner = C15Runner(self.operation_runner, self._api)
+        # Pay the compatibility probes here, as a long-running server already has: they
+        # happen once per process, not once per operation. Warming them keeps every
+        # assertion about "which requests did this operation make" true, while the
+        # fixture still runs the wrapper production uses. The probes themselves are
+        # covered in tests/server/test_compatibility.py.
+        probed_from = len(self.fake.requests)
+        await runner._check_support()
+        # Drop only the entries the warm-up just added. Clearing the whole log would
+        # erase history that checks like restart_between_attempts measure *across* a
+        # reopen, which is how the first attempt at this broke nine tests.
+        del self.fake.requests[probed_from:]
         from miautrix_itflow_mcp.ports import AppContext
 
         self.app = AppContext(self.settings, self._api, policy, runner, identity_provider)

@@ -123,8 +123,8 @@ async def test_create_retry_does_not_adopt_a_predictable_planted_reference(tmp_p
         assert not first.ok and first.error is not None
         assert first.error.code == "upstream_rejected"
         # Model a crash after the attempt marker but before the POST reaches ITFlow.
-        await kit.app.runner.database.set_status(identity.name, operation_id, "unknown")
-        await kit.app.runner.database.set_step(
+        await kit.operation_runner.database.set_status(identity.name, operation_id, "unknown")
+        await kit.operation_runner.database.set_step(
             identity.name, operation_id, "create_project", "unknown"
         )
         retry = await kit.call("create_project", **arguments)

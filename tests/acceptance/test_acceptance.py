@@ -91,7 +91,11 @@ async def acceptance(
         )
         settings = replace(kit.settings, identities=identities, transport="http")
         kit.app.policy._settings = settings
-        kit.app.runner.identities = HttpIdentityProvider(settings, current_identity_name)
+        # The inner runner, not the C15Runner wrapper: assigning on the wrapper would
+        # just create an attribute nobody reads, leaving the real runner on the stdio
+        # provider, so every token would execute as the fixture's fixed identity. In
+        # production the provider is passed to OperationRunner's constructor.
+        kit.operation_runner.identities = HttpIdentityProvider(settings, current_identity_name)
         mcp = create_server(kit.app)
         http_app = create_http_app(mcp, settings)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -642,7 +646,9 @@ async def test_registered_cross_client_replay_is_refused_without_data(
             ),
         )
         app.kit.app.policy._settings = replay_settings
-        app.kit.app.runner.identities = HttpIdentityProvider(replay_settings, current_identity_name)
+        app.kit.operation_runner.identities = HttpIdentityProvider(
+            replay_settings, current_identity_name
+        )
         before = len(app.kit.fake.rows[table])
         replay = await app.call("owner", tool, arguments)
         assert not replay.ok and replay.error.code is ErrorCode.NOT_FOUND

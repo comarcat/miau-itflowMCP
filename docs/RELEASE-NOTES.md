@@ -1,5 +1,47 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.0.2 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Corrección **recomendada para cualquier instalación**.
+
+Las 26 herramientas, los endpoints y los contratos siguen iguales. No hay migración de base de
+datos y los clientes conectados no necesitan tocar nada.
+
+### Por qué actualizar
+
+En 1.0.0 y 1.0.1, **ningún intento denegado se registraba en la auditoría**. El rechazo funcionaba
+—una escritura en modo solo lectura se bloqueaba de verdad— pero no dejaba rastro, y el cliente
+recibía un error opaco sin código.
+
+La causa: `C15Runner`, el envoltorio de compatibilidad que está activo en **todos** los despliegues,
+no implementaba `audit_refusal`. El envoltorio de herramientas lo llama en sus cuatro caminos de
+rechazo, así que cada uno terminaba en `AttributeError`.
+
+Se encontró midiendo en el servidor real, no en una prueba: al comprobar que el modo solo lectura
+bloquea una escritura, el bloqueo ocurrió pero la fila de auditoría no apareció.
+
+### Qué cambia
+
+| Capa | Arreglo |
+|---|---|
+| El defecto | `C15Runner.audit_refusal` delega en el runner envuelto |
+| El tipo | `audit_refusal` entra en el protocolo `Runner` y se quitan los cuatro `cast(Any, ...)` que cegaban a mypy |
+| La causa de fondo | el fixture de pruebas envuelve con `C15Runner` igual que producción, así que la batería deja de probar un cableado que no se publica |
+
+Esa tercera es la que importa a futuro: las 1079 pruebas construían un `OperationRunner` desnudo.
+Al corregirlo salió a la luz que una prueba esperaba 2 peticiones donde producción hace 4, por las
+dos sondas de compatibilidad que la batería nunca había visto.
+
+### Qué comprobar después del upgrade
+
+| Comprobación | Esperado |
+|---|---|
+| `serverInfo.version` | `1.0.2` |
+| Una escritura con modo solo lectura activo | error con código `forbidden`, **y** una fila nueva en `audit` con `outcome` de rechazo |
+| Herramientas expuestas | 26, las mismas |
+
+---
+
 ## 1.0.1 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Versión de corrección sobre 1.0.0, instalada el mismo día.

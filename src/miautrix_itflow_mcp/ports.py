@@ -48,6 +48,7 @@ from typing import Any, Protocol
 
 from .config import Settings
 from .endpoints import ReadEndpoint, WriteEndpoint
+from .errors import AppError
 from .models import Identity, Scope, ToolName, ToolResult
 
 
@@ -414,6 +415,20 @@ class Runner(Protocol):
 
         ``prepare`` receives the identity and ``ref``, the ``MCP-REF`` string to write into
         ITFlow (``text.operation_ref(identity, operation_id)``).
+        """
+        ...
+
+    async def audit_refusal(
+        self, identity: Identity | None, tool: ToolName, error: AppError, started: float
+    ) -> bool:
+        """Record an attempt refused before the pipeline ran; return whether it was stored.
+
+        The tool wrapper calls this for every refusal it decides itself: an unknown
+        identity, a tool the role may not call, a mutation while read-only, invalid
+        arguments, and any unexpected exception. A denied attempt is the part of the
+        audit trail that matters most, so this is part of the protocol and **every**
+        implementation must provide it, wrappers included: a wrapper that forgets it
+        turns each refusal into an opaque error with no audit row (ERR-051).
         """
         ...
 

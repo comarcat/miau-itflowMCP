@@ -10,7 +10,7 @@ aprobaciones.
 | Arquitecto y project manager | Claude (Opus) |
 | Implementación | Agentes Codex en worktrees separados, con revisión independiente por ronda |
 | Línea base de alcance | [definición v0.1](docs/Miautrix-ITFlow-MCP-Project-v0.1.md) del 2026-12-08 |
-| Versión | 1.0.1 |
+| Versión | 1.0.2 |
 | Licencia | AGPL-3.0-or-later ([LICENSE](LICENSE)) |
 
 ## Qué hace

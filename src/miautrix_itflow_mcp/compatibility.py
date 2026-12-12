@@ -49,6 +49,11 @@ class C15Runner:
 
         return await self._runner.mutate(tool, operation_id, payload, prepare_after_check)
 
+    async def audit_refusal(
+        self, identity: Identity | None, tool: ToolName, error: AppError, started: float
+    ) -> bool:
+        return await self._runner.audit_refusal(identity, tool, error, started)
+
     async def shutdown(self) -> None:
         await self._runner.shutdown()
 

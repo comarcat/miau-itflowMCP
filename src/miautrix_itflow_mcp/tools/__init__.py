@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.tools.base import Tool
@@ -69,7 +69,7 @@ def register_tool[ArgsT: BaseModel](
             identity = app.identities.current()
             app.policy.authorize_tool(identity, name)
         except AppError as exc:
-            if await cast(Any, app.runner).audit_refusal(identity, name, exc, started):
+            if await app.runner.audit_refusal(identity, name, exc, started):
                 return ToolResult.failure(exc)
             return ToolResult.failure(
                 AppError(
@@ -81,7 +81,7 @@ def register_tool[ArgsT: BaseModel](
             parsed = args_model.model_validate(arguments)
         except (ValidationError, TypeError, ValueError):
             error = AppError(ErrorCode.INVALID_INPUT, "Invalid tool arguments.")
-            if await cast(Any, app.runner).audit_refusal(identity, name, error, started):
+            if await app.runner.audit_refusal(identity, name, error, started):
                 return ToolResult.failure(error)
             return ToolResult.failure(
                 AppError(
@@ -92,7 +92,7 @@ def register_tool[ArgsT: BaseModel](
         try:
             return await handler(parsed)
         except AppError as exc:
-            if await cast(Any, app.runner).audit_refusal(identity, name, exc, started):
+            if await app.runner.audit_refusal(identity, name, exc, started):
                 return ToolResult.failure(exc)
             return ToolResult.failure(
                 AppError(
@@ -103,7 +103,7 @@ def register_tool[ArgsT: BaseModel](
         except Exception as exc:
             logger.error("Tool %s failed unexpectedly (%s).", name.value, type(exc).__name__)
             error = AppError(ErrorCode.INTERNAL, "The request could not be completed.")
-            if await cast(Any, app.runner).audit_refusal(identity, name, error, started):
+            if await app.runner.audit_refusal(identity, name, error, started):
                 return ToolResult.failure(error)
             return ToolResult.failure(
                 AppError(

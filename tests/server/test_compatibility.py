@@ -168,6 +168,34 @@ async def test_c15_probe_timeout_is_bounded_and_retried_before_mutation(monkeypa
     assert len(api.calls) == 3  # timed out projects probe, then both probes on retry
 
 
+@pytest.mark.anyio
+async def test_c15_delegates_audit_refusal_to_the_wrapped_runner() -> None:
+    """ERR-051: the wrapper shipped without this and every refusal went unaudited.
+
+    The tool wrapper calls ``audit_refusal`` for each refusal it decides itself.
+    ``C15Runner`` wraps the real runner in every deployment, so a missing method
+    there meant a read-only or forbidden attempt raised ``AttributeError``, reached
+    the client as an opaque "Error executing tool X", and left no audit row.
+    """
+    recorded: list[tuple[str | None, ToolName, ErrorCode]] = []
+
+    class RecordingRunner(_Runner):
+        async def audit_refusal(self, identity, tool, error, started) -> bool:
+            recorded.append((identity.name if identity else None, tool, error.code))
+            return True
+
+    inner = RecordingRunner()
+    runner = C15Runner(inner, _Api())
+    stored = await runner.audit_refusal(
+        Identity("someone", Role.READER, frozenset({0})),
+        ToolName.CREATE_PROJECT,
+        AppError(ErrorCode.FORBIDDEN, "This operation is not permitted."),
+        0.0,
+    )
+    assert stored is True
+    assert recorded == [("someone", ToolName.CREATE_PROJECT, ErrorCode.FORBIDDEN)]
+
+
 def test_c15_probe_timeout_is_shorter_than_the_tool_budget() -> None:
     assert compatibility_module._C15_PROBE_TIMEOUT_SECONDS == 2.0
 

@@ -4,7 +4,24 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
-## [Sin publicar]
+## [1.0.2] — 2026-12-12
+
+Versión de corrección, y la más importante de las tres. Arregla **ERR-051**: en producción, desde
+la primera instalación, **ningún intento denegado se auditaba**.
+
+### Corregido
+- `C15Runner` envuelve al runner real en todos los despliegues y no implementaba `audit_refusal`,
+  así que los cuatro caminos de rechazo del envoltorio de herramientas —identidad desconocida, rol
+  insuficiente, mutación en modo solo lectura y argumentos inválidos— morían con un
+  `AttributeError`. El rechazo era correcto, pero **no dejaba fila de auditoría** y el cliente
+  recibía `Error executing tool X` en lugar de un `forbidden` con su código (ERR-051).
+- `audit_refusal` pasa a formar parte del protocolo `Runner` y se eliminan los cuatro
+  `cast(Any, app.runner)` que cegaban a mypy. Cualquier implementación incompleta, envoltorios
+  futuros incluidos, ahora falla la comprobación de tipos.
+- El fixture de pruebas envuelve con `C15Runner` igual que `__main__`: las 1079 pruebas corrían
+  contra un `OperationRunner` desnudo, un cableado que producción nunca usa. Esa divergencia es la
+  razón de fondo por la que el defecto llegó al servidor.
+
 
 ### Documentación
 - `docs/GUI-1.5.md`: definición del **panel de administración de la versión 1.5**, aprobada por el

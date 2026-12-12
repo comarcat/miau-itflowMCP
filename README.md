@@ -1,6 +1,6 @@
 # Miautrix ITFlow MCP
 
-**Versión 1.0.1** — Servidor MCP de Python que da a agentes de IA acceso acotado y auditado a
+**Versión 1.0.2** — Servidor MCP de Python que da a agentes de IA acceso acotado y auditado a
 ITFlow 26.12.9. Expone las **26 herramientas** del contrato v0.1 sobre proyectos, tickets, tareas,
 notas, horas, aprobaciones y documentos, con identidades por cliente, roles, allowlists, modo solo
 lectura, idempotencia por `operation_id` y auditoría local en SQLite.

@@ -6,17 +6,20 @@ import dataclasses
 
 import pytest
 
+from miautrix_itflow_mcp.compatibility import C15Runner
 from miautrix_itflow_mcp.endpoints import WriteEndpoint
 from miautrix_itflow_mcp.models import Scope
 from miautrix_itflow_mcp.ports import (
     Plan,
     ReadKind,
     ReadOutcome,
+    Runner,
     ScopedItem,
     Step,
     VerifiedEntity,
     WriteResult,
 )
+from miautrix_itflow_mcp.runner import OperationRunner
 
 
 def test_write_result_extra_is_not_in_repr() -> None:
@@ -154,3 +157,23 @@ def test_verified_entity_and_read_outcome_warning_defaults() -> None:
     assert ReadOutcome.single("t", 1, {}, Scope(0), warnings=("n",)).warnings == ("n",)
     assert ReadOutcome.listing("t", [], warnings=("n",)).warnings == ("n",)
     assert ReadOutcome.unscoped("t", {}, warnings=("n",)).warnings == ("n",)
+
+
+def test_every_runner_implementation_provides_the_whole_protocol() -> None:
+    """ERR-051: a wrapper that forgets a method sends refusals to nowhere.
+
+    ``C15Runner`` wraps the real runner in every deployment, and it shipped
+    without ``audit_refusal``. The tool wrapper reached it through
+    ``cast(Any, ...)``, so mypy could not see the hole and every refusal became
+    an opaque error with no audit row. The cast is gone; this keeps the next
+    wrapper honest, including one added without touching the protocol.
+    """
+    required = {
+        name
+        for name in dir(Runner)
+        if not name.startswith("_") and callable(getattr(Runner, name, None))
+    }
+    assert {"read", "mutate", "audit_refusal"} <= required
+    for implementation in (OperationRunner, C15Runner):
+        missing = sorted(name for name in required if not hasattr(implementation, name))
+        assert not missing, f"{implementation.__name__} is missing {missing}"
