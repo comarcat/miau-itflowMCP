@@ -1083,8 +1083,6 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
             sys.stderr.write(
                 f"No se completó una limpieza TLS posterior a la confirmación: {cleanup_error}\n"
             )
-        prune_tls_generations(system, old_target)
-        raise
 
 
 def database_helper(
@@ -2092,7 +2090,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         with system.lock() if mutating else contextlib.nullcontext():
             if mutating and args.command != "clear-interrupted":
                 record = system.operation_record()
-                if record is not None:
+                active_start_with_pending_operation = (
+                    args.command == "start" and system.active() and record is not None
+                )
+                if record is not None and not active_start_with_pending_operation:
                     recover_interrupted(system, args.command)
             if args.command == "install":
                 digest = verify_bundle(args.bundle)

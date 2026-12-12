@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import ast
+import contextlib
 import hashlib
 import os
 import re
@@ -132,6 +134,74 @@ def test_start_on_active_service_checks_health_without_restarting_or_stopping(
     assert calls == [["systemctl", "enable", mcp_deploy.SERVICE]]
 
 
+def test_start_reports_pending_operation_after_confirming_healthy_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deploy import mcp_deploy
+
+    system = System(Paths(etc=tmp_path / "etc", state=tmp_path / "state"))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(mcp_deploy, "service_check", lambda _system: None)
+    monkeypatch.setattr(system, "active", lambda: True)
+    monkeypatch.setattr(system, "health", lambda _path: None)
+    monkeypatch.setattr(system, "operation_record", lambda: {"operation": "upgrade"})
+    monkeypatch.setattr(system, "run", lambda argv, **_kwargs: calls.append(list(argv)))
+
+    start_service(system)
+
+    assert calls == [["systemctl", "enable", mcp_deploy.SERVICE]]
+    output = capsys.readouterr().out
+    assert "servicio ya está sano" in output
+    assert "upgrade" in output
+    assert "Repita el comando upgrade" in output
+
+
+def test_start_cli_does_not_recover_other_pending_operation_before_health_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deploy import mcp_deploy
+
+    system = System(Paths(etc=tmp_path / "etc", state=tmp_path / "state"))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(mcp_deploy, "System", lambda: system)
+    monkeypatch.setattr(mcp_deploy, "require_root", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "isolation_paths", lambda *_args: {})
+    monkeypatch.setattr(mcp_deploy, "preflight", lambda *_args: None)
+    monkeypatch.setattr(system, "lock", lambda: contextlib.nullcontext())
+    monkeypatch.setattr(system, "active", lambda: True)
+    monkeypatch.setattr(system, "operation_record", lambda: {"operation": "upgrade"})
+    monkeypatch.setattr(mcp_deploy, "service_check", lambda _system: None)
+    monkeypatch.setattr(system, "health", lambda _path: None)
+    monkeypatch.setattr(system, "run", lambda argv, **_kwargs: calls.append(list(argv)))
+
+    assert mcp_deploy.main(["start"]) == 0
+    assert calls == [["systemctl", "enable", mcp_deploy.SERVICE]]
+    output = capsys.readouterr().out
+    assert "servicio ya está sano" in output
+    assert "Repita el comando upgrade" in output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="deployment symlinks are POSIX paths")
+def test_service_check_rejects_unprepared_configured_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deploy import mcp_deploy
+
+    paths = Paths(base=tmp_path / "opt", etc=tmp_path / "etc")
+    paths.etc.mkdir()
+    release = paths.base / "releases" / "release-0123456789abcdef"
+    release.mkdir(parents=True)
+    (paths.base / "current").symlink_to(release)
+    (paths.etc / "server.env").write_text("MCP_DB_PATH=/var/lib/other.sqlite3\n")
+    (paths.etc / "network.env").write_text("MCP_BIND=127.0.0.1\nMCP_PORT=8765\n")
+    system = System(paths)
+    monkeypatch.setattr(mcp_deploy, "bundle_schema", lambda _release: 4)
+    monkeypatch.setattr(mcp_deploy, "read_database_schema", lambda _path: None)
+
+    with pytest.raises(DeployError, match=r"base SQLite configurada.*install o upgrade"):
+        service_check(system)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="secure unlink uses POSIX directory descriptors")
 def test_secure_key_removal_overwrites_open_inode_before_unlink(tmp_path: Path) -> None:
     key = tmp_path / "old-key.pem"
@@ -222,6 +292,79 @@ def test_tls_cleanup_failure_after_commit_is_reported_without_raising(
     monkeypatch.setattr(mcp_deploy, "prune_tls_generations", fail_prune)
     cleanup_tls_after_commit(system, "gen-current")
     assert "posterior a la confirmación" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="TLS generations use POSIX symlinks")
+def test_tls_prune_interruption_after_deleting_old_generation_keeps_confirmed_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deploy import mcp_deploy
+
+    paths = Paths(etc=tmp_path / "etc", state=tmp_path / "state", deploy=tmp_path / "deploy")
+    paths.etc.mkdir()
+    paths.state.mkdir()
+    paths.deploy.mkdir()
+    system = System(paths)
+    old = paths.tls_root / "gen-old"
+    old.mkdir(parents=True)
+    (old / "fullchain.pem").write_bytes(b"old certificate")
+    (old / "server-key.pem").write_bytes(b"old fake key")
+    paths.tls_current.symlink_to(old)
+    (paths.etc / "network.env").write_text(
+        f"MCP_BIND=10.1.2.3\nMCP_PORT=8765\nMCP_TLS_CERT_FILE={paths.tls_chain}\n"
+        f"MCP_TLS_KEY_FILE={paths.tls_key}\n"
+    )
+    cert = tmp_path / "new-cert.pem"
+    key = tmp_path / "new-key.pem"
+    cert.write_bytes(b"new certificate")
+    key.write_bytes(b"new fake key")
+
+    def prepare(_system: System, cert_data: bytes, key_data: bytes) -> Path:
+        generation = paths.tls_root / f"gen-{len(list(paths.tls_root.glob('gen-*')))}"
+        generation.mkdir(parents=True)
+        (generation / "fullchain.pem").write_bytes(cert_data)
+        (generation / "server-key.pem").write_bytes(key_data)
+        return generation
+
+    def interrupt_after_pruning(_system: System, keep: str | None) -> None:
+        assert keep == paths.tls_current.resolve().name
+        mcp_deploy.System.remove(system, old)
+        raise KeyboardInterrupt("injected prune interruption")
+
+    monkeypatch.setattr(mcp_deploy, "require_root", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "validate_bind_address", lambda *_args: None)
+    monkeypatch.setattr(mcp_deploy, "validate_public_certificate", lambda *_args: None)
+    monkeypatch.setattr(mcp_deploy, "prepare_tls_generation", prepare)
+    monkeypatch.setattr(mcp_deploy, "tls_previous_pair", lambda *_args: (b"old cert", b"old key"))
+    monkeypatch.setattr(mcp_deploy, "service_check", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "reset_failed_if_needed", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "ensure_serving_certificate", lambda *_args: None)
+    monkeypatch.setattr(mcp_deploy, "prune_tls_generations", interrupt_after_pruning)
+    monkeypatch.setattr(system, "user_exists", lambda: True)
+    monkeypatch.setattr(system, "active", lambda: True)
+    monkeypatch.setattr(system, "owner", lambda *_args: None)
+    monkeypatch.setattr(system, "mode", lambda *_args: None)
+    monkeypatch.setattr(
+        system, "run", lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0, b"", b"")
+    )
+    health_checks: list[Path] = []
+    monkeypatch.setattr(system, "health", lambda path: health_checks.append(path))
+
+    mcp_deploy.configure_public_tls(
+        system,
+        argparse.Namespace(
+            bind="10.1.2.3",
+            allowed_sources="10.1.0.0/16",
+            cert=cert,
+            key=key,
+        ),
+    )
+
+    confirmed = paths.tls_current.resolve(strict=True)
+    assert confirmed.is_dir() and confirmed.name != old.name
+    assert not old.exists()
+    assert health_checks == [paths.etc / "network.env"]
+    assert "limpieza TLS posterior a la confirmación" in capsys.readouterr().err
 
 
 def test_deploy_migrates_schema_as_service_user_before_start(
