@@ -117,3 +117,39 @@ Observaciones o condiciones:
 
 
 ```
+
+## Estado de mi condición, al 2026-12-12 02:30
+
+**Satisfecha.** Hicieron falta tres rondas más de las previstas, porque la ronda 6 encontró un
+defecto que no estaba en la lista: el instalador privilegiado administraba el árbol TLS dentro
+de un directorio escribible por la cuenta del servicio (ERR-033, decisión D-25). Se corrigió
+en la ronda 7 moviéndolo a `/etc/miautrix-itflow-mcp/tls`. La ronda 8 quitó el protocolo de
+acuse entre instalador y servicio, que era una adición mía y había producido defectos en tres
+rondas seguidas, la última de ellas un `start` repetido que detenía un servicio sano
+(ERR-034).
+
+Dos verificaciones independientes del camino de primera publicación, en distros distintas:
+
+| Quién | Veredicto |
+|---|---|
+| Revisor Codex `gpt-6.2-sol`, ronda 8 | **Aprueba** la primera publicación TLS, con la ruta de SQLite fijada antes de `install` |
+| Arquitecto, mediciones propias en `miau-opus-verify` | Sin defectos en ocho mediciones |
+
+Lo medido en ambos casos: `install` → `configure-public-tls` → `start` devuelve 0 en los tres
+pasos con el servicio detenido hasta el final; `{"status":"ok"}` contra la raíz de origen; un
+cliente sin esa raíz rechaza el certificado con error 60, de modo que la confianza del sistema
+no se amplía; `start` repetido cinco veces deja el servicio activo las cinco; una rotación TLS
+interrumpida ya no impide arrancar; y una unidad desparejada o una base por detrás del esquema
+sí impiden arrancar, con una sola negativa y sin agotar los reintentos de systemd.
+
+Hallazgos que quedan abiertos, todos **fuera** del camino de la primera instalación:
+ERR-035 (alta, rotación), ERR-036 (media, conversión desde un layout que este servidor no
+tiene), ERR-037 (media, mover la ruta de la base después de instalar) y ERR-038 (baja,
+claridad del mensaje de `start`). Los cuatro están encargados en la ronda 9, que entrará al
+servidor como `upgrade` después de instalar. La recuperación de ERR-035 quedó documentada en
+la sección 13 del runbook: repetir `configure-public-tls` con los dos PEM reconstruye la
+generación completa, sin pérdida de datos.
+
+**Qué falta para ejecutar:** solo su visto bueno presencial. No instalo mientras usted duerme,
+aunque la autorización escrita exista: es una acción sobre su servidor que conviene hacer con
+usted despierto, y requiere su clave privada, que no he leído ni voy a leer.
