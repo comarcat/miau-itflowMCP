@@ -25,6 +25,13 @@ definición v0.1.
 ### Operación
 - Alcance de lectura del LXC de producción ampliado al cliente 1, aprobado por el owner y anotado
   con sus mediciones en `docs/INSTALL-APPROVAL.md`. `MCP_READ_ONLY` sigue en `true`.
+- 1.0.1 instalada en el LXC de producción el mismo día (`release-069568e86ed9af86`), con respaldo
+  previo y los dos arreglos comprobados en producción. La sesión de Claude Code siguió conectada
+  durante el upgrade, sin reconfigurar nada.
+- Token Bearer de `codex-reader` rotado a petición del owner: el nuevo queda en
+  `/root/mcp-tokens.txt` (`0600`) para que él lo pegue en Codex, y el anterior está revocado
+  (devuelve 401, comprobado). El de `claude-reader` no se tocó. Sigue pendiente rotar la API key de
+  ITFlow, que solo puede emitirse desde la interfaz de ITFlow.
 
 ## [1.0.0] — 2026-12-12
 

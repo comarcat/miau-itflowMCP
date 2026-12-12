@@ -167,6 +167,11 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [ ] Smoke tests de **escritura**, cuando se habiliten: requieren el respaldo de ITFlow y el proyecto piloto. Hermes queda fuera de v1.0 (D-24) y Windmill solo si hay cliente disponible. Nota original: Hermes queda fuera de v0.1 (D-24) y Windmill solo si hay cliente disponible. El handshake MCP, `tools/list` y `itflow_health` ya se probaron contra el servidor real desde un cliente HTTP
 - [x] Documentación de la versión 1.0.0: guía paso a paso para no técnicos, README, PROJECT.md, notas de versión, changelog, registro de errores con los 43 defectos y sus arreglos, y la decisión D-26 sobre el número de versión
 - [x] Publicar 1.0.0 y actualizar la instalación del LXC a esa versión. El `upgrade` queda probado en el servidor real: respaldo previo, `--dry-run`, upgrade, servicio activo y sano, y `serverInfo` reportando `1.0.0`
+- [x] Publicar **1.0.1** y actualizar la instalación del LXC. Hecho el 2026-12-12: arreglos de diagnóstico de ERR-049 y ERR-050, respaldo previo, `upgrade` con código 0 a `release-069568e86ed9af86`, y los dos campos nuevos comprobados en producción (`mcp_version: 1.0.1`, `reads_authorized: true`, `effective_client_ids: [0, 1]`). La sesión de Claude Code siguió conectada durante el upgrade
+- [x] Ampliar el alcance de lectura al cliente 1, aprobado por el owner el 2026-12-12. `list_clients` devuelve «Miautrix.tech» y `MCP_READ_ONLY` sigue en `true`
+- [x] Rotar el token Bearer de `codex-reader`, a petición del owner el 2026-12-12. El nuevo está en `/root/mcp-tokens.txt` (`0600`); el anterior devuelve 401, comprobado. Su valor nunca pasó por el transcript
+- [ ] **El owner pega el token nuevo de `codex-reader`** en `~/.codex/config.toml`, bajo `[mcp_servers.miautrix_itflow.http_headers]`. Hasta entonces Codex dará 401
+- [ ] **Rotar la API key de ITFlow.** Su valor llegó al transcript. No se puede hacer desde el agente: ITFlow no expone ningún endpoint para crear claves, se emiten desde su interfaz web. El procedimiento está en `docs/INSTALL-APPROVAL.md`
 - [ ] Probar `rollback` en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`. El respaldo de destino está disponible en el servidor
 
 ### 3.3 UAT (owner)

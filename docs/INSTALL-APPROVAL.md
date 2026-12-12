@@ -270,3 +270,78 @@ Los dos archivos se respaldaron antes del cambio en `/root/server.env.bak-202612
 El efecto es exactamente que las dos identidades `reader` pueden **ver** el cliente 1 y lo que
 cuelgue de él. ITFlow todavía no tiene proyectos, tickets ni documentos: los tres endpoints
 responden «No resource (for this client and company) with the specified parameter(s)».
+
+## Upgrade a 1.0.1 y rotación del token de Codex — 2026-12-12
+
+**Aprobado por el owner** el 2026-12-12: «haz el upgrade al servidor con esos dos fixes y rota el
+key pero deja una copia en el txt asi lo actualizo en codex luego», y el número de versión en un
+mensaje posterior: «v1.0.1».
+
+### Artefactos
+
+Construidos desde el commit de release con `deploy/assemble-release.sh`. Los checksums del bundle se
+verificaron **dos veces**: en el equipo de desarrollo y otra vez en el servidor tras desempacar.
+
+| Artefacto | SHA256 |
+|---|---|
+| `miautrix_itflow_mcp-1.0.1-py3-none-any.whl` | `92ed561788a09ccd32d32735c87117bc4fa024c29419aa9195946f1c8cf1e14e` |
+| `release-1.0.1.tar.gz` (el bundle completo, tal como se transfirió) | `534c66c58bb2c178bfab9c1c4159947a54304e3b861164c3a206922dc83b8e3e` |
+
+El hash del tar fue **idéntico** en origen y en destino, así que la transferencia no alteró nada.
+
+### Antes de tocar nada
+
+| Paso | Resultado |
+|---|---|
+| Respaldo por el instalador | `database-1797093148.sqlite3`, esquema 3 |
+| `status` previo | `active`, `health=healthy`, `release-8111079bc0424d93` |
+| Copia de `identities.toml` antes de rotar | `/root/identities.toml.bak-rot-*`, modo `0600` |
+| Copia de `mcp-tokens.txt` antes de reescribirlo | `/root/mcp-tokens.txt.bak-*`, modo `0600` |
+
+**La snapshot de Proxmox que pide el runbook no se tomó**: no tengo acceso a esa consola. La red de
+seguridad usada fue el respaldo del instalador más el `rollback` con destino disponible, que para
+1.0.1 es seguro porque no hay cambio de esquema. Queda anotado como desviación del procedimiento.
+
+### Upgrade
+
+| Comprobación | Resultado |
+|---|---|
+| `upgrade --bundle` | código 0, `release-069568e86ed9af86`, servicio activo |
+| `status` posterior | `health=healthy`, `isolation=verified in service namespace`, `interrupted=no`, `rollback-target-backup=available` |
+| `itflow_health` por el túnel, desde Claude Code | `mcp_version: 1.0.1`, `reads_authorized: true`, `effective_client_ids: [0, 1]`, los seis endpoints `available` |
+| `list_clients` por el túnel | el cliente 1, «Miautrix.tech» |
+| Sesión de Claude Code | **siguió conectada**, sin reconectar ni reconfigurar nada |
+
+Los dos arreglos de 1.0.1 están comprobados en producción: `reads_authorized` y
+`effective_client_ids` son campos que 1.0.0 no emitía.
+
+### Rotación del token de `codex-reader`
+
+Se rotó el token **Bearer del MCP** de la identidad `codex-reader`, que es el que se actualiza en
+Codex. Generado con `new-token` en el servidor; su valor no pasó por el transcript en ningún momento,
+solo su `sha256`.
+
+| Comprobación | Resultado |
+|---|---|
+| `sha256` nuevo en `identities.toml` | presente una vez; el anterior, cero veces |
+| Token nuevo contra `initialize` | **200** |
+| Token anterior contra `initialize` | **401** — revocado de verdad |
+| Un token inexistente | **401** |
+| Token de `claude-reader` | **200**, intacto: no se tocó |
+
+El token nuevo queda en `/root/mcp-tokens.txt`, modo `0600`, root. El archivo se reescribió porque
+tenía una etiqueta engañosa (`codex-executor`, cuando no existe ninguna identidad `executor`) y una
+línea de hash huérfana. Ahora lista solo los **dos tokens vigentes**, con el rol, los clientes, dónde
+vive cada uno y las instrucciones exactas para pegarlo en Codex. El anterior se eliminó del archivo
+después de comprobar que el servidor lo rechaza.
+
+**Codex dará 401 hasta que el owner pegue el token nuevo** en `~/.codex/config.toml`, bajo
+`[mcp_servers.miautrix_itflow.http_headers]`. Eso es lo que él pidió dejar pendiente.
+
+### Lo que sigue sin hacerse
+
+La **API key de ITFlow no se rotó**, y esa sigue pendiente. ITFlow no expone ningún endpoint para
+crear claves de API: se emiten desde su interfaz web, por una persona. El procedimiento es: crear una
+clave nueva en ITFlow, escribirla en el archivo que apunta `ITFLOW_API_KEY_FILE` sin eco en pantalla,
+reiniciar el servicio, comprobar con `itflow_health` que `reads_authorized` sigue en `true`, y
+**entonces** revocar la anterior en ITFlow. Importa porque el valor actual llegó al transcript.

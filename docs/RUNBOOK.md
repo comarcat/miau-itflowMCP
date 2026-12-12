@@ -478,6 +478,9 @@ Instalado y verificado en el LXC 10.11.1.30 el 2026-12-12. Lo medido ahi:
 | Con token valido desde origen no permitido | 403 |
 | `itflow_health` por MCP | `itflow_available: true`, los seis endpoints de lectura disponibles |
 | `list_clients` por MCP con el token real (2026-12-12, tras ampliar el alcance al cliente 1) | `ok: true`, un elemento: `client_id: 1`, «Miautrix.tech» |
+| `upgrade` a 1.0.1 (2026-12-12) | código 0, `release-069568e86ed9af86`, servicio activo y sano; la sesión de Claude Code **no se cortó** |
+| `itflow_health` en 1.0.1 | `mcp_version: 1.0.1`, `reads_authorized: true`, `effective_client_ids: [0, 1]` |
+| Rotación del token de `codex-reader` (2026-12-12) | el nuevo da 200, el anterior 401; el de `claude-reader` intacto |
 | Herramientas expuestas | 26 |
 | Reinicio de la unidad | vuelve activa y responde 200 |
 
