@@ -924,7 +924,7 @@ def cleanup_tls_after_commit(system: System, keep: str | None) -> None:
     for action in actions:
         try:
             action()
-        except Exception as cleanup_error:
+        except BaseException as cleanup_error:
             sys.stderr.write(
                 f"No se completó una limpieza TLS posterior a la confirmación: {cleanup_error}\n"
             )
@@ -1015,6 +1015,7 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
     if previous_generation is not None:
         system.replace_link(system.p.tls_current, previous_generation)
     new_generation = prepare_tls_generation(system, cert_data, key_data)
+    committed = False
     try:
         system.owner(system.p.etc, "root", USER)
         system.mode(system.p.etc, 0o750)
@@ -1035,11 +1036,13 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
             system.run(["systemctl", "restart", SERVICE])
             system.health(path)
             ensure_serving_certificate(system, path, system.p.tls_chain)
-        system.clear_marker()
-        # The new generation and service state are committed. Cleanup failures
-        # must never enter the rollback path and remove the confirmed release.
-        cleanup_tls_after_commit(system, new_generation.name)
+        committed = True
     except BaseException as original_error:
+        if committed:
+            sys.stderr.write(
+                f"TLS público quedó confirmado; falló la finalización posterior: {original_error}\n"
+            )
+            return
         recovery_errors: list[str] = []
         try:
             if old_target:
@@ -1068,6 +1071,18 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
             ) from original_error
         system.remove(previous_network)
         system.clear_marker()
+    # After the listener has been verified the new generation is authoritative.
+    # Marker removal and pruning are best-effort and cannot enter rollback.
+    for action in (
+        system.clear_marker,
+        lambda: cleanup_tls_after_commit(system, new_generation.name),
+    ):
+        try:
+            action()
+        except BaseException as cleanup_error:
+            sys.stderr.write(
+                f"No se completó una limpieza TLS posterior a la confirmación: {cleanup_error}\n"
+            )
         prune_tls_generations(system, old_target)
         raise
 
@@ -1232,12 +1247,17 @@ def remove_legacy_tls_files(system: System) -> None:
     previous_key = system.p.deploy / "tls-previous-key.pem"
     for key in (legacy_key, previous_key):
         system.secure_remove_key(key)
+    tls_root = system.p.state / "tls"
+    if tls_root.is_dir():
+        for key in tls_root.rglob("server-key.pem"):
+            system.secure_remove_key(key)
+        for key in tls_root.rglob("*key*.pem"):
+            if key.is_file():
+                system.secure_remove_key(key)
     for path in (
         system.p.etc / "mcp-fullchain.pem",
-        system.p.state / "tls",
-        legacy_key,
+        tls_root,
         system.p.deploy / "tls-previous-fullchain.pem",
-        previous_key,
     ):
         system.remove(path)
 
@@ -1323,6 +1343,22 @@ def service_check(system: System) -> None:
     values = parse_env(system.read(system.p.etc / "server.env"))
     network = parse_env(system.read(system.p.etc / "network.env"))
     values.update(network)
+    current = system.p.base / "current"
+    if current.exists():
+        try:
+            configured = Path(values.get("MCP_DB_PATH", str(system.p.state / "operations.sqlite3")))
+            schema = read_database_schema(configured)
+            expected = bundle_schema(current.resolve(strict=True))
+        except (OSError, ValueError, sqlite3.Error, DeployError):
+            raise DeployError(
+                "La base SQLite configurada no existe o no tiene un esquema preparado; "
+                "ejecute install o upgrade con el MCP_DB_PATH correcto."
+            ) from None
+        if not isinstance(schema, int) or schema < expected:
+            raise DeployError(
+                "La base SQLite configurada no existe o no tiene el esquema requerido; "
+                "ejecute install o upgrade con el MCP_DB_PATH correcto."
+            )
     if network.get("MCP_TLS_CERT_FILE"):
         if not network.get("MCP_TLS_KEY_FILE"):
             raise DeployError("Falta la clave TLS configurada.")
@@ -1827,6 +1863,13 @@ def start_service(system: System) -> None:
         if was_active:
             system.health(system.p.etc / "network.env")
             system.run(["systemctl", "enable", SERVICE])
+            record = system.operation_record()
+            if record is not None:
+                operation = str(record.get("operation", "desconocida"))
+                sys.stdout.write(
+                    f"El servicio ya está sano; queda pendiente la operación {operation}. "
+                    f"Repita el comando {operation} para recuperarla.\n"
+                )
             return
         reset_failed_if_needed(system)
         system.run(["systemctl", "start", SERVICE])

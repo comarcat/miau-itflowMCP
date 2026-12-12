@@ -176,6 +176,34 @@ def test_legacy_and_generation_keys_are_zeroed_through_open_descriptors(tmp_path
             os.close(descriptor)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="secure unlink uses POSIX directory descriptors")
+def test_legacy_tls_conversion_zeroes_current_and_old_generation_keys(
+    tmp_path: Path,
+) -> None:
+    paths = Paths(state=tmp_path / "state", deploy=tmp_path / "deploy", etc=tmp_path / "etc")
+    paths.state.mkdir()
+    paths.deploy.mkdir()
+    current = paths.state / "tls" / "current"
+    generation = paths.state / "tls" / "gen-old"
+    generation.mkdir(parents=True)
+    current.symlink_to(generation)
+    keys = [generation / "server-key.pem"]
+    keys[0].write_bytes(b"old generation key")
+    flat = paths.state / "mcp-server-key.pem"
+    flat.write_bytes(b"flat legacy key")
+    descriptors = [os.open(key, os.O_RDONLY) for key in (*keys, flat)]
+    originals = [key.stat().st_size for key in (*keys, flat)]
+    try:
+        remove_legacy_tls_files(System(paths))
+        assert not (paths.state / "tls").exists()
+        assert not flat.exists()
+        for descriptor, size in zip(descriptors, originals, strict=True):
+            assert os.read(descriptor, size) == b"\0" * size
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
 def test_tls_cleanup_failure_after_commit_is_reported_without_raising(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
