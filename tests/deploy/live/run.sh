@@ -24,6 +24,7 @@ SERVICE_USER=miautrix-itflow-mcp
 BASE=/opt/miautrix-itflow-mcp
 ETC=/etc/miautrix-itflow-mcp
 STATE=/var/lib/miautrix-itflow-mcp
+TLS_CURRENT="$STATE/tls/current"
 DEPLOY_STATE=/var/lib/miautrix-itflow-mcp-deploy
 UNIT=/etc/systemd/system/miautrix-itflow-mcp.service
 FIXTURE=/var/www/itflow
@@ -194,6 +195,8 @@ cp -a "$BUNDLE" "$WORK/bundle-v2"
 printf 'variant=healthy-upgrade\n' >> "$WORK/bundle-v2/TARGET"
 (cd "$WORK/bundle-v2" && sha256sum -- *.whl requirements.txt TARGET mcp_deploy.py database_helper.py check-isolation.py unit.service server.env.example wheelhouse/*.whl > SHA256SUMS)
 python3 -I "$DEPLOYER" upgrade --bundle "$WORK/bundle-v2"
+python3 -I "$DEPLOYER" upgrade --bundle "$WORK/bundle-v2"
+echo "PASS same-bundle upgrade is idempotent"
 current_after_upgrade="$(readlink "$BASE/current")"
 [[ "$current_after_upgrade" != "$current_before" ]]
 systemctl is-active --quiet miautrix-itflow-mcp.service
@@ -508,12 +511,12 @@ fi
 python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
   --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
   --key "$WORK/pki/public-direct.key"
-[[ "$(grep -c -- '-----BEGIN CERTIFICATE-----' "$ETC/mcp-fullchain.pem")" == 1 ]]
+[[ "$(grep -c -- '-----BEGIN CERTIFICATE-----' "$TLS_CURRENT/fullchain.pem")" == 1 ]]
 curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error \
   --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
   https://mcp-flow.miautrix.tech:8765/healthz >/dev/null
-[[ "$(stat -c '%a:%U' "$STATE/mcp-server-key.pem")" == "600:$SERVICE_USER" ]]
-[[ "$(stat -c '%a:%G' "$ETC/mcp-fullchain.pem")" == "640:$SERVICE_USER" ]]
+[[ "$(stat -c '%a:%U' "$TLS_CURRENT/server-key.pem")" == "600:$SERVICE_USER" ]]
+[[ "$(stat -c '%a:%G' "$TLS_CURRENT/fullchain.pem")" == "640:$SERVICE_USER" ]]
 grep -q '^MCP_ALLOWED_HOSTS=mcp-flow.miautrix.tech$' "$ETC/network.env"
 runuser -u "$SERVICE_USER" -- test ! -r "$WORK/pki/test-ca.key"
 
@@ -535,6 +538,19 @@ create_dns_variant() {
     -CAkey "$WORK/pki/test-ca.key" -CAcreateserial "${validity_args[@]}" \
     -sha256 -extfile "$WORK/pki/$name.ext" -out "$cert"
 }
+create_dns_variant second-leaf mcp-flow.miautrix.tech 3
+cat "$WORK/pki/public-direct.crt" "$WORK/pki/second-leaf.crt" \
+  > "$WORK/pki/two-leaves.pem"
+current_generation="$(readlink "$TLS_CURRENT")"
+if python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/two-leaves.pem" \
+  --key "$WORK/pki/public-direct.key"; then
+  echo "A certificate bundle containing two leaf certificates was accepted." >&2
+  exit 1
+fi
+[[ "$(readlink "$TLS_CURRENT")" == "$current_generation" ]]
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+echo "PASS two-leaf certificate bundle was rejected before changing the active generation"
 create_dns_variant wrong-host other.invalid 3
 if python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
   --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/wrong-host.crt" \
@@ -565,9 +581,15 @@ python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
 python3 -I "$DEPLOYER" status | grep -q 'certificate warning=less than 30 days remain'
 python3 -I "$DEPLOYER" check > "$WORK/near-expiry-check.log" 2>&1
 grep -q 'Aviso: el certificado TLS vence' "$WORK/near-expiry-check.log"
-install -m 0644 "$WORK/pki/expired.crt" "$ETC/mcp-fullchain.pem"
-install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 \
-  "$WORK/pki/expired.key" "$STATE/mcp-server-key.pem"
+python3 -I - "$WORK/pki/expired.crt" "$WORK/pki/expired.key" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "/opt/miautrix-itflow-mcp/current")
+from mcp_deploy import System, prepare_tls_generation
+system = System()
+generation = prepare_tls_generation(system, Path(sys.argv[1]).read_bytes(), Path(sys.argv[2]).read_bytes())
+system.replace_link(system.p.tls_current, generation)
+PY
 if python3 -I "$DEPLOYER" status > "$WORK/expired-status.log" 2>&1; then
   echo "status accepted an expired certificate." >&2
   exit 1
@@ -583,10 +605,28 @@ if python3 -I "$DEPLOYER" check > "$WORK/expired-check.log" 2>&1; then
   exit 1
 fi
 grep -q 'El certificado TLS expiró' "$WORK/expired-check.log"
-install -o root -g "$SERVICE_USER" -m 0640 "$WORK/pki/public-direct.crt" "$ETC/mcp-fullchain.pem"
+mkdir -m 0755 "$WORK/kill-systemctl-expired"
+cat > "$WORK/kill-systemctl-expired/systemctl" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = restart ]; then
+  kill -KILL "$PPID" || true
+  exit 137
+fi
+exec /usr/bin/systemctl "$@"
+SH
+chmod 0755 "$WORK/kill-systemctl-expired/systemctl"
+if PATH="$WORK/kill-systemctl-expired:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
+  --key "$WORK/pki/public-direct.key"; then
+  echo "The expired-pair TLS interruption unexpectedly returned normally." >&2
+  exit 1
+fi
+[[ -f /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
 python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
   --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
   --key "$WORK/pki/public-direct.key"
+echo "PASS retry replaced an expired previous TLS generation with the supplied valid pair"
 python3 -I "$DEPLOYER" check
 echo "PASS hostname, key-match, expiration validation and status/check warnings"
 create_dns_variant interrupted mcp-flow.miautrix.tech 3
@@ -616,6 +656,24 @@ curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error \
   --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
   https://mcp-flow.miautrix.tech:8765/healthz >/dev/null
 echo "PASS interrupted public TLS configuration replayed from its durable record"
+
+python3 -I "$DEPLOYER" set-network --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" \
+  --cert /usr/local/share/miautrix-itflow-mcp-test/server.crt \
+  --key "$STATE/lan-server.key"
+if PATH="$WORK/kill-systemctl:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
+  --key "$WORK/pki/public-direct.key"; then
+  echo "The set-network TLS conversion interruption unexpectedly returned normally." >&2
+  exit 1
+fi
+[[ -f /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/pki/public-direct.crt" \
+  --key "$WORK/pki/public-direct.key"
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+echo "PASS set-network TLS listener converted to public TLS on the retry"
 
 listeners="$(ss -lnt | awk '$4 ~ /:8765$/ { print $4 }')"
 if grep -Eq '^(0\\.0\\.0\\.0|\\*|\\[::\\]):8765$' <<< "$listeners"; then
@@ -652,9 +710,46 @@ diff -u "$fixture_before" "$WORK/itflow.after"
 [[ "$(systemctl show --property=MainPID --value mariadb.service)" == "$restarted_mariadb_pid" ]]
 [[ "$(awk '{print $22}' "/proc/$restarted_mariadb_pid/stat")" == "$restarted_mariadb_start" ]]
 echo "PASS ITFlow fixture files unchanged; MariaDB remained running after explicit restart"
+if python3 -I "$DEPLOYER" uninstall > "$WORK/unconfirmed-uninstall.log" 2>&1; then
+  echo "Uninstall without --yes unexpectedly succeeded." >&2
+  exit 1
+fi
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
+systemctl is-active --quiet miautrix-itflow-mcp.service
+echo "PASS unconfirmed uninstall left the active deployment and interruption state unchanged"
+python3 -I - "$DEPLOYER" <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("mcp_deploy_test", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+system = module.System()
+target = system.p.deploy / "tls-previous-key.pem"
+target.write_bytes(b"obviously-fake-key-copy")
+original_remove = system.remove
+def injected_remove(path):
+    if path == target:
+        raise PermissionError("injected unlink failure")
+    original_remove(path)
+system.remove = injected_remove
+try:
+    module.uninstall(system, True)
+except PermissionError:
+    pass
+else:
+    raise SystemExit("uninstall ignored an injected TLS unlink failure")
+assert system.user_exists(), "uninstall deleted the service identity after the unlink failure"
+assert target.is_file(), "the injected recovery key copy unexpectedly disappeared"
+PY
+echo "PASS uninstall failed loudly and retained the account after an injected TLS unlink failure"
 python3 -I "$DEPLOYER" uninstall --yes
 [[ ! -e "$BASE" && ! -e "$UNIT" ]]
 [[ -f "$ETC/server.env" && -f "$STATE/operations.sqlite3" && -d "$STATE/backups" ]]
+[[ ! -e "$TLS_CURRENT" && ! -e "$STATE/tls" ]]
+[[ ! -e /var/lib/miautrix-itflow-mcp-deploy/tls-previous-key.pem ]]
 echo "PASS uninstall stopped and removed the service while preserving configuration and backups"
 rm -rf -- "$ETC" "$STATE" /var/lib/miautrix-itflow-mcp-deploy /usr/local/lib/miautrix-itflow-mcp
 if getent passwd "$SERVICE_USER" >/dev/null; then

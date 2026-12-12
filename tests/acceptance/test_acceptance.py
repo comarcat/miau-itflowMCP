@@ -1598,8 +1598,11 @@ async def test_A15_process_restart_reconciles_write_applied_before_crash(
             await asyncio.wait_for(entered.wait(), timeout=15)
             assert len(fake.rows["projects"]) == 1
             first_process.kill()
-            await first_process.wait()
+            # Cancel the pipe reader before process exit can deliver EOF. On
+            # Linux the EOF wakeup can otherwise win this race and turn the
+            # expected cancellation into JSONDecodeError.
             first_call.cancel()
+            await first_process.wait()
             with pytest.raises(asyncio.CancelledError):
                 await first_call
         finally:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
 import threading
@@ -542,8 +543,18 @@ async def test_retention_loop_survives_a_failed_daily_pass(tmp_path, monkeypatch
     db = Database(tmp_path / "retention-retry.sqlite")
     await db.start()
     called = threading.Event()
+    logged = threading.Event()
     sleep_calls = 0
     blocker = asyncio.Event()
+
+    class RetentionLogHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if "SQLite retention pass failed" in record.getMessage():
+                logged.set()
+
+    logger = logging.getLogger("miautrix_itflow_mcp.storage.database")
+    handler = RetentionLogHandler()
+    logger.addHandler(handler)
 
     def flaky_pass() -> None:
         called.set()
@@ -559,13 +570,17 @@ async def test_retention_loop_survives_a_failed_daily_pass(tmp_path, monkeypatch
     monkeypatch.setattr(db, "_retention_pass", flaky_pass)
     monkeypatch.setattr(database_module.asyncio, "sleep", immediate_once)
     task = asyncio.create_task(db._retention_loop())
-    assert await asyncio.to_thread(called.wait, 1)
-    assert not task.done()
-    assert "SQLite retention pass failed" in caplog.text
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    await db.close()
+    try:
+        assert await asyncio.to_thread(called.wait, 1)
+        assert await asyncio.to_thread(logged.wait, 1)
+        assert not task.done()
+        assert "SQLite retention pass failed" in caplog.text
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        logger.removeHandler(handler)
+        await db.close()
 
 
 @pytest.mark.anyio

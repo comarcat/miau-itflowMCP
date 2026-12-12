@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,11 +31,11 @@ STATE = Path("/var/lib/miautrix-itflow-mcp")
 DEPLOY = Path("/var/lib/miautrix-itflow-mcp-deploy")
 UNIT = Path("/etc/systemd/system/miautrix-itflow-mcp.service")
 ISOLATION = Path("/usr/local/lib/miautrix-itflow-mcp/check-isolation.py")
-TLS_CHAIN = ETC / "mcp-fullchain.pem"
-TLS_KEY = STATE / "mcp-server-key.pem"
+TLS_KEY = STATE / "tls/current/server-key.pem"
 PUBLIC_HOST = "mcp-flow.miautrix.tech"
 SERVICE = "miautrix-itflow-mcp.service"
 USER = "miautrix-itflow-mcp"
+START_TOKEN = Path("/run/miautrix-itflow-mcp-deploy-start.pid")
 
 
 class DeployError(RuntimeError):
@@ -49,8 +50,22 @@ class Paths:
     deploy: Path = DEPLOY
     unit: Path = UNIT
     isolation: Path = ISOLATION
-    tls_chain: Path = TLS_CHAIN
-    tls_key: Path = TLS_KEY
+
+    @property
+    def tls_root(self) -> Path:
+        return self.state / "tls"
+
+    @property
+    def tls_current(self) -> Path:
+        return self.tls_root / "current"
+
+    @property
+    def tls_chain(self) -> Path:
+        return self.tls_current / "fullchain.pem"
+
+    @property
+    def tls_key(self) -> Path:
+        return self.tls_current / "server-key.pem"
 
 
 class System:
@@ -66,6 +81,14 @@ class System:
         input_data: bytes | None = None,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
+        authorize_start = (
+            len(argv) >= 3
+            and argv[0] == "systemctl"
+            and argv[1] in {"start", "restart"}
+            and argv[2] == SERVICE
+        )
+        if authorize_start:
+            self.write(START_TOKEN, f"{os.getpid()}\n".encode(), 0o600)
         try:
             result = subprocess.run(  # noqa: S603 -- fixed argument arrays, shell parsing is disabled.
                 list(argv),
@@ -77,6 +100,9 @@ class System:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise DeployError(f"No se pudo ejecutar {argv[0]}: {exc}") from exc
+        finally:
+            if authorize_start:
+                START_TOKEN.unlink(missing_ok=True)
         if check and result.returncode:
             detail = result.stderr.decode(errors="replace").strip()
             raise DeployError(f"Falló {argv[0]} ({result.returncode}): {detail}")
@@ -98,6 +124,7 @@ class System:
                 os.fsync(stream.fileno())
             os.chmod(tmp, mode)
             os.replace(tmp, path)
+            self.fsync_dir(path.parent)
         finally:
             Path(tmp).unlink(missing_ok=True)
 
@@ -107,6 +134,15 @@ class System:
         tmp.unlink(missing_ok=True)
         tmp.symlink_to(target)
         os.replace(tmp, link)
+        self.fsync_dir(link.parent)
+
+    @staticmethod
+    def fsync_dir(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def copy_bundle(self, source: Path, dest: Path) -> None:
         shutil.copytree(source, dest, symlinks=False)
@@ -367,6 +403,21 @@ def release_name(bundle: Path, digest: str) -> str:
     return f"release-{digest}"
 
 
+def bundle_schema(bundle: Path) -> int:
+    wheels = list(bundle.glob("miautrix_itflow_mcp-*.whl"))
+    if len(wheels) != 1:
+        raise DeployError("El bundle no contiene un único wheel de la aplicación.")
+    with zipfile.ZipFile(wheels[0]) as archive:
+        versions = [
+            int(Path(name).name[:3])
+            for name in archive.namelist()
+            if re.fullmatch(r"miautrix_itflow_mcp/storage/migrations/[0-9]{3}_[^/]+\.sql", name)
+        ]
+    if not versions:
+        raise DeployError("El bundle no declara un esquema de base de datos.")
+    return max(versions)
+
+
 def activate(system: System, release: Path, *, start: bool = True) -> None:
     if not release.is_dir() or release.parent != system.p.base / "releases":
         raise DeployError("La versión no existe dentro del directorio releases.")
@@ -393,6 +444,11 @@ def activate(system: System, release: Path, *, start: bool = True) -> None:
     if not start:
         return
     try:
+        if record is not None:
+            record.update({"phase": "service-starting", "updated_at": system.now()})
+            system.write(
+                system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600
+            )
         system.run(["systemctl", "start", SERVICE])
         if record is not None:
             record.update({"phase": "started", "updated_at": system.now()})
@@ -669,6 +725,13 @@ def set_network(system: System, args: argparse.Namespace) -> None:
         system.write(path, content, 0o600)
         service_check(system)
         if was_active:
+            system.mark(
+                "set-network",
+                previous="network",
+                was_active=True,
+                phase="service-starting",
+                backup={"network": old.hex()},
+            )
             reset_failed_if_needed(system)
             system.run(["systemctl", "restart", SERVICE])
             system.health(path)
@@ -703,6 +766,57 @@ def set_network(system: System, args: argparse.Namespace) -> None:
         raise
 
 
+def prepare_tls_generation(system: System, cert_data: bytes, key_data: bytes) -> Path:
+    if not cert_data or not key_data:
+        raise DeployError("El par TLS indicado está vacío.")
+    system.p.tls_root.mkdir(parents=True, exist_ok=True, mode=0o750)
+    system.mode(system.p.tls_root, 0o750)
+    system.owner(system.p.tls_root, "root", USER)
+    generation = system.p.tls_root / f"gen-{time.time_ns():x}"
+    generation.mkdir(mode=0o770)
+    # mkdir applies umask 022, so explicitly grant the service group staging access.
+    system.mode(generation, 0o770)
+    system.owner(generation, "root", USER)
+    chain = generation / "fullchain.pem"
+    key = generation / "server-key.pem"
+    try:
+        system.write(chain, cert_data, 0o640)
+        system.owner(chain, "root", USER)
+        copy_private_key_to(system, key, key_data)
+        system.mode(generation, 0o750)
+        system.fsync_dir(generation)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(str(chain), str(key))
+    except (OSError, ssl.SSLError) as exc:
+        system.remove(generation)
+        raise DeployError("El par TLS preparado no carga junto.") from exc
+    except BaseException:
+        system.remove(generation)
+        raise
+    return generation
+
+
+def tls_previous_pair(system: System, network: bytes) -> tuple[bytes, bytes] | None:
+    values = parse_env(network)
+    cert_path = Path(values["MCP_TLS_CERT_FILE"]) if values.get("MCP_TLS_CERT_FILE") else None
+    key_path = Path(values["MCP_TLS_KEY_FILE"]) if values.get("MCP_TLS_KEY_FILE") else None
+    if cert_path is None or key_path is None:
+        # Upgrade older deployments whose TLS files used the pre-generation paths.
+        cert_path = system.p.etc / "mcp-fullchain.pem"
+        key_path = system.p.state / "mcp-server-key.pem"
+    cert_data, key_data = system.read(cert_path), system.read(key_path)
+    if cert_data and key_data:
+        return cert_data, key_data
+    return None
+
+
+def prune_tls_generations(system: System, keep: str | None) -> None:
+    if not system.p.tls_root.is_dir():
+        return
+    for generation in system.p.tls_root.glob("gen-*"):
+        if generation.name != keep:
+            system.remove(generation)
+
+
 def configure_public_tls(system: System, args: argparse.Namespace) -> None:
     require_root(system)
     address = ipaddress.ip_address(args.bind)
@@ -728,8 +842,6 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
     }
     cert_data = system.read(args.cert)
     key_data = system.read(args.key)
-    previous_chain = system.p.deploy / "tls-previous-fullchain.pem"
-    previous_key = system.p.deploy / "tls-previous-key.pem"
     if (
         parse_env(system.read(network_file)) == requested
         and system.read(system.p.tls_chain) == cert_data
@@ -752,20 +864,15 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
 
     path = system.p.etc / "network.env"
     old_network = system.read(path)
-    old_chain = system.read(system.p.tls_chain)
-    old_key = system.read(system.p.tls_key)
     previous_network = system.p.deploy / "tls-previous-network.env"
     was_active = system.active()
     content = "".join(f"{name}={value}\n" for name, value in requested.items()).encode()
     system.write(previous_network, old_network, 0o600)
-    if old_chain and old_key:
-        system.write(previous_chain, old_chain, 0o640)
-        system.owner(previous_chain, "root", USER)
-        system.write(previous_key, old_key, 0o600)
-        system.owner(previous_key, USER, USER)
-    else:
-        system.remove(previous_chain)
-        system.remove(previous_key)
+    old_pair = tls_previous_pair(system, old_network)
+    previous_generation = (
+        prepare_tls_generation(system, *old_pair) if old_pair is not None else None
+    )
+    old_target = previous_generation.name if previous_generation is not None else None
     system.mark(
         "configure-public-tls",
         desired="public-tls",
@@ -773,43 +880,49 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
         if not parse_env(old_network).get("MCP_TLS_CERT_FILE")
         else "public-tls",
         was_active=was_active,
+        backup={"previous_generation": old_target},
     )
+    if previous_generation is not None:
+        system.replace_link(system.p.tls_current, previous_generation)
+    new_generation = prepare_tls_generation(system, cert_data, key_data)
     try:
         system.owner(system.p.etc, "root", USER)
         system.mode(system.p.etc, 0o750)
-        system.write(system.p.tls_chain, cert_data, 0o640)
-        system.owner(system.p.tls_chain, "root", USER)
-        copy_private_key(system, key_data)
+        # The cert and key become visible together through this single rename.
+        system.replace_link(system.p.tls_current, new_generation)
         system.write(path, content, 0o600)
         service_check(system)
         if was_active:
+            system.mark(
+                "configure-public-tls",
+                desired="public-tls",
+                previous="public-tls" if old_pair is not None else "loopback",
+                was_active=True,
+                phase="service-starting",
+                backup={"previous_generation": old_target},
+            )
             reset_failed_if_needed(system)
             system.run(["systemctl", "restart", SERVICE])
             system.health(path)
+            ensure_serving_certificate(system, path, system.p.tls_chain)
+        system.remove(previous_network)
+        prune_tls_generations(system, new_generation.name)
         system.clear_marker()
     except BaseException as original_error:
         recovery_errors: list[str] = []
         try:
-            if previous_chain.is_file() and previous_key.is_file():
-                system.write(system.p.tls_chain, system.read(previous_chain), 0o640)
-                system.owner(system.p.tls_chain, "root", USER)
-                copy_private_key(system, system.read(previous_key))
-            elif old_chain:
-                system.write(system.p.tls_chain, old_chain, 0o640)
-                system.owner(system.p.tls_chain, "root", USER)
+            if old_target:
+                system.replace_link(system.p.tls_current, system.p.tls_root / old_target)
             else:
-                system.remove(system.p.tls_chain)
-            if old_key:
-                copy_private_key(system, old_key)
-            else:
-                remove_private_key(system)
+                system.remove(system.p.tls_current)
             if old_network:
                 system.write(path, old_network, 0o600)
             else:
                 system.remove(path)
+            system.remove(new_generation)
         except BaseException as restore_error:
             recovery_errors.append(f"No se restauraron los archivos de TLS: {restore_error}")
-        if was_active:
+        if was_active and not recovery_errors:
             try:
                 reset_failed_if_needed(system)
                 system.run(["systemctl", "restart", SERVICE])
@@ -821,6 +934,8 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
                 f"Falló la configuración TLS ({original_error}). La recuperación también falló: "
                 f"{'; '.join(recovery_errors)}. Revise `status` y el journal del servicio."
             ) from original_error
+        system.remove(previous_network)
+        prune_tls_generations(system, old_target)
         system.clear_marker()
         raise
 
@@ -911,10 +1026,20 @@ def validate_public_certificate(system: System, cert: Path, key: Path) -> None:
     )
     if not blocks or remainder.strip():
         raise DeployError("El archivo de certificado contiene bloques PEM inválidos.")
-    for block in blocks:
+    for index, block in enumerate(blocks):
         parsed = system.run(["openssl", "x509", "-noout"], input_data=block, check=False)
         if parsed.returncode:
             raise DeployError("No se pudo leer un bloque del certificado TLS indicado.")
+        constraints = system.run(
+            ["openssl", "x509", "-noout", "-ext", "basicConstraints"],
+            input_data=block,
+            check=False,
+        ).stdout.decode(errors="replace")
+        is_ca = "CA:TRUE" in constraints
+        if (index == 0 and is_ca) or (index > 0 and not is_ca):
+            raise DeployError(
+                "El archivo debe contener una sola hoja seguida únicamente por certificados CA."
+            )
     check_host = system.run(
         ["openssl", "x509", "-in", str(cert), "-noout", "-checkhost", PUBLIC_HOST],
         check=False,
@@ -970,10 +1095,6 @@ def validate_public_certificate(system: System, cert: Path, key: Path) -> None:
         raise DeployError("El certificado no corresponde a la clave privada indicada.")
 
 
-def copy_private_key(system: System, key_data: bytes) -> None:
-    copy_private_key_to(system, system.p.tls_key, key_data)
-
-
 def copy_private_key_to(system: System, target: Path, key_data: bytes) -> None:
     if not key_data:
         raise DeployError("La clave TLS está vacía.")
@@ -982,9 +1103,13 @@ def copy_private_key_to(system: System, target: Path, key_data: bytes) -> None:
         "target=sys.argv[1]\n"
         "fd,tmp=tempfile.mkstemp(prefix='.tls-key-',dir=os.path.dirname(target))\n"
         "try:\n"
-        " with os.fdopen(fd,'wb') as stream: stream.write(sys.stdin.buffer.read())\n"
+        " with os.fdopen(fd,'wb') as stream:\n"
+        "  stream.write(sys.stdin.buffer.read()); stream.flush(); os.fsync(stream.fileno())\n"
         " os.chmod(tmp,0o600)\n"
         " os.replace(tmp,target)\n"
+        " dfd=os.open(os.path.dirname(target),os.O_RDONLY|getattr(os,'O_DIRECTORY',0))\n"
+        " try: os.fsync(dfd)\n"
+        " finally: os.close(dfd)\n"
         "finally:\n"
         " if os.path.exists(tmp): os.unlink(tmp)\n"
     )
@@ -1027,13 +1152,9 @@ def ensure_serving_certificate(system: System, env_file: Path, cert: Path) -> No
 
 
 def remove_private_key(system: System) -> None:
-    if not system.user_exists():
-        system.p.tls_key.unlink(missing_ok=True)
-        return
-    script = "import os,sys\ntry: os.unlink(sys.argv[1])\nexcept FileNotFoundError: pass\n"
-    system.run(
-        ["runuser", "-u", USER, "--", "python3", "-I", "-c", script, str(system.p.tls_key)],
-    )
+    # Generation directories are root-owned and read-only to the service user;
+    # root must remove the key before removing the generation tree.
+    system.p.tls_key.unlink(missing_ok=True)
 
 
 def validate_bind_address(
@@ -1208,7 +1329,7 @@ def upgrade(system: System, bundle: Path) -> None:
             or system.p.unit.read_bytes() != expected_unit
             or unit != str(system.p.unit)
             or loaded not in {"no", ""}
-            or schema != 4
+            or schema != bundle_schema(bundle)
             or (was_active and service_state != "active")
             or (not was_active and service_state == "active")
         ):
@@ -1482,27 +1603,40 @@ def recover_interrupted(system: System, command: str) -> None:
         system.clear_marker()
         return
     if operation == "configure-public-tls":
-        prior_chain = system.p.deploy / "tls-previous-fullchain.pem"
-        prior_key = system.p.deploy / "tls-previous-key.pem"
         network = system.p.etc / "network.env"
         previous_network = system.p.deploy / "tls-previous-network.env"
-        if prior_chain.is_file() and prior_key.is_file():
-            system.write(system.p.tls_chain, system.read(prior_chain), 0o640)
-            system.owner(system.p.tls_chain, "root", USER)
-            copy_private_key(system, system.read(prior_key))
+        backup = record.get("backup")
+        generation_name = backup.get("previous_generation") if isinstance(backup, dict) else None
+        if isinstance(generation_name, str) and re.fullmatch(r"gen-[0-9a-f]+", generation_name):
+            generation = system.p.tls_root / generation_name
+            if not generation.is_dir():
+                raise DeployError("No existe la generación TLS previa para recuperar.")
+            system.replace_link(system.p.tls_current, generation)
         elif record.get("previous") == "loopback":
-            system.remove(system.p.tls_chain)
-            remove_private_key(system)
+            system.remove(system.p.tls_current)
         else:
             raise DeployError("No existe el par TLS previo para recuperar la operación.")
         if previous_network.is_file():
             system.write(network, system.read(previous_network), 0o600)
-        if was_active:
+        # A retry of configure-public-tls continues below with the operator's
+        # PEMs. Do not restart an expired previous certificate before that retry.
+        if was_active and command != "configure-public-tls":
+            system.mark(
+                "configure-public-tls",
+                previous=str(record.get("previous") or "loopback"),
+                was_active=True,
+                phase="service-starting",
+                backup=backup if isinstance(backup, dict) else None,
+            )
             reset_failed_if_needed(system)
             system.run(["systemctl", "restart", SERVICE])
             system.health(network)
             if parse_env(system.read(network)).get("MCP_TLS_CERT_FILE"):
-                ensure_serving_certificate(system, network, system.p.tls_chain)
+                ensure_serving_certificate(
+                    system, network, Path(parse_env(system.read(network))["MCP_TLS_CERT_FILE"])
+                )
+        system.remove(previous_network)
+        prune_tls_generations(system, generation_name if isinstance(generation_name, str) else None)
         system.clear_marker()
         return
     if operation == "set-network":
@@ -1512,6 +1646,13 @@ def recover_interrupted(system: System, command: str) -> None:
         network = system.p.etc / "network.env"
         system.write(network, bytes.fromhex(saved_network), 0o600)
         if was_active:
+            system.mark(
+                "set-network",
+                previous="network",
+                was_active=True,
+                phase="service-starting",
+                backup=backup_value if isinstance(backup_value, dict) else None,
+            )
             reset_failed_if_needed(system)
             system.run(["systemctl", "restart", SERVICE])
             system.health(network)
@@ -1574,11 +1715,44 @@ def uninstall(system: System, yes: bool) -> None:
         0o600,
     )
     system.remove(system.p.tls_chain)
+    # Remove every generation and legacy recovery copy before deleting the
+    # service identity. A failed unlink is a failed uninstall.
+    system.remove(system.p.tls_root)
+    for path in (
+        system.p.deploy / "tls-previous-fullchain.pem",
+        system.p.deploy / "tls-previous-key.pem",
+        system.p.deploy / "tls-previous-network.env",
+        system.p.etc / "mcp-fullchain.pem",
+        system.p.state / "mcp-server-key.pem",
+    ):
+        system.remove(path)
+    if system.p.tls_root.exists() or any(
+        path.exists()
+        for path in (
+            system.p.deploy / "tls-previous-fullchain.pem",
+            system.p.deploy / "tls-previous-key.pem",
+            system.p.deploy / "tls-previous-network.env",
+            system.p.etc / "mcp-fullchain.pem",
+            system.p.state / "mcp-server-key.pem",
+        )
+    ):
+        raise DeployError("No se pudieron eliminar todas las copias TLS protegidas.")
     system.remove(system.p.unit)
     system.run(["systemctl", "daemon-reload"])
     system.remove(system.p.base)
     system.run(["userdel", USER], check=False)
     sys.stdout.write(f"Conserve {system.p.etc}, {system.p.state} y {system.p.deploy}.\n")
+
+
+def boot_guard(system: System) -> None:
+    record = system.operation_record()
+    authorized_pid = system.read(START_TOKEN).decode(errors="ignore").strip()
+    authorized = authorized_pid.isdigit() and Path(f"/proc/{authorized_pid}").exists()
+    if record is not None and not authorized:
+        sys.stderr.write(
+            "MCP detenido: hay una operación interrumpida; repita el comando de despliegue.\n"
+        )
+        raise DeployError("La operación interrumpida requiere recuperación antes de iniciar.")
 
 
 def dispatch(system: System, args: argparse.Namespace) -> None:
@@ -1604,6 +1778,8 @@ def dispatch(system: System, args: argparse.Namespace) -> None:
         start_service(system)
     elif args.command == "uninstall":
         uninstall(system, args.yes)
+    elif args.command == "boot-guard":
+        boot_guard(system)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1617,6 +1793,7 @@ def parser() -> argparse.ArgumentParser:
         "status",
         "check",
         "clear-interrupted",
+        "boot-guard",
     ):
         commands.add_parser(name)
     p = commands.add_parser("install")
@@ -1668,7 +1845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with system.lock():
                 system.clear_marker()
             return 0
-        if mutating or args.command == "check":
+        if mutating or args.command in {"check", "boot-guard"}:
             require_root(system)
         if mutating:
             if args.command == "install":
@@ -1733,7 +1910,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         previous=previous,
                         was_active=system.active(),
                     )
-            if args.command == "uninstall":
+            if args.command == "uninstall" and args.yes:
                 system.mark("uninstall", previous="installed", was_active=system.active())
             dispatch(system, args)
             if mutating and args.command in {"install", "upgrade", "rollback", "uninstall"}:

@@ -126,6 +126,7 @@ Group=miautrix-itflow-mcp
 EnvironmentFile=-/etc/miautrix-itflow-mcp/server.env
 EnvironmentFile=-/etc/miautrix-itflow-mcp/network.env
 ExecStartPre=/usr/local/lib/miautrix-itflow-mcp/check-isolation.py
+ExecStartPre=+/usr/bin/python3 -I /opt/miautrix-itflow-mcp/current/mcp_deploy.py boot-guard
 ExecStart=/opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp run
 Restart=on-failure
 RestartSec=5
