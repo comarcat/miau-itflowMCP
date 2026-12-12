@@ -49,7 +49,7 @@ El estado real y único está en [docs/TASKS.md](docs/TASKS.md). Resumen al 2026
 |---|---|
 | Alcance de la definición v0.1 | cubierto; los 26 nombres de la sección 5 coinciden uno a uno con lo que expone el servidor |
 | Pruebas | 1075 en verde, 17 omitidas por ser propias de POSIX; ruff, formato y `mypy --strict` limpios |
-| Defectos | 43 registrados y cerrados en [docs/ERROR_LOG.md](docs/ERROR_LOG.md), ninguno llegó a producción |
+| Defectos | 44 registrados y cerrados en [docs/ERROR_LOG.md](docs/ERROR_LOG.md), ninguno llegó a producción |
 | Instalación | hecha el 2026-12-12 en el LXC de ITFlow: TLS en LAN, solo lectura, aislamiento verificado en el namespace real del servicio |
 | Pendiente | el UAT A01–A18 con evidencia, el respaldo de ITFlow antes de cualquier escritura, los smoke tests con Claude Code y Codex, el rollback en ese LXC y la aceptación del owner |
 

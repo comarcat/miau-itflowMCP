@@ -417,20 +417,27 @@ Compruebe dentro de Claude Code con `/mcp`: debe aparecer `itflow` conectado y c
 
 **Dónde:** PowerShell, en su PC.
 
+Codex lee el certificado de una variable de entorno y el token de otra. A diferencia de Claude
+Code, **Codex necesita que esas variables sean permanentes**, porque el proceso que abre la
+conexión no es la ventana donde usted las escribe. Definirlas con `$env:` solo sirve para esa
+ventana, y es la causa más común de que el MCP aparezca registrado pero falle el TLS.
+
 ```powershell
-$env:CODEX_CA_CERTIFICATE = "$env:USERPROFILE\certs\origin_ca_rsa_root.pem"
-$env:MIAUTRIX_MCP_HTTP_AUTH = "Bearer <el token de codex-reader>"
-codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp
+[Environment]::SetEnvironmentVariable("CODEX_CA_CERTIFICATE", "$env:USERPROFILE\certs\origin_ca_rsa_root.pem", "User")
+[Environment]::SetEnvironmentVariable("MIAUTRIX_MCP_TOKEN", "<el token de codex-reader>", "User")
+codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp --bearer-token-env-var MIAUTRIX_MCP_TOKEN
 ```
 
-Para Codex, `MIAUTRIX_MCP_HTTP_AUTH` lleva la palabra `Bearer` **incluida**. Y en
-`~/.codex/config.toml`:
+`--bearer-token-env-var` recibe el **nombre** de la variable, no el token, y Codex le pone el
+prefijo `Bearer` por su cuenta: la variable guarda el token pelado. Compruebe cómo quedó con
+`codex mcp get miautrix_itflow`.
 
-```toml
-[mcp_servers.miautrix_itflow]
-url = "https://mcp-flow.miautrix.tech:8765/mcp"
-env_http_headers = { Authorization = "MIAUTRIX_MCP_HTTP_AUTH" }
-```
+**Reinicie Codex por completo** después de esto. Un proceso que ya estaba corriendo no ve las
+variables nuevas, por mucho que estén bien puestas.
+
+> Una variable de usuario no es una caja fuerte: cualquier programa que corra con su cuenta puede
+> leerla, igual que podría leer el `config.toml`. La ventaja frente a escribir el token en el
+> archivo de configuración es que no viaja si usted comparte o respalda ese archivo.
 
 > **Hermes no es un cliente soportado en la versión 1.0.** Su cliente MCP usa el almacén de
 > certificados de Windows y no documenta una variable de confianza por proceso, así que no se puede
@@ -516,6 +523,8 @@ haría antes de hacerlo; úselo siempre primero.
 |---|---|
 | `curl` a `/healthz` no contesta nada | ¿Está activo el servicio? `status` en el contenedor. Si está parado, el journal dice por qué |
 | `curl` dice que no confía en el certificado | Falta `--cacert` apuntando a la raíz Origin, o el hash del archivo no es el correcto |
+| Codex dice que el servidor está registrado pero el TLS falló antes de responder | Al proceso de Codex le falta `CODEX_CA_CERTIFICATE`. Lo más probable es que la definiera con `$env:` en una ventana, en vez de como variable de usuario permanente. Póngala con `SetEnvironmentVariable(..., "User")` y **reinicie Codex** |
+| Codex conecta pero responde `401` | La variable del token está vacía, mal escrita o apunta a un `sha256` que no está en las identidades. Compruebe el nombre con `codex mcp get` y que la variable exista en el ámbito `User` |
 | El cliente responde `403` | Su dirección no está en `--allowed-sources`. Se arregla volviendo a ejecutar `configure-public-tls` con la lista correcta |
 | El cliente responde `401` | El token es incorrecto, o su `sha256` no está en el archivo de identidades |
 | `start` devuelve 1 pero `/healthz` responde | Hay una operación anterior sin terminar. `status` lo dice. Repita el comando que se interrumpió; no borre `interrupted.json` |
@@ -539,7 +548,7 @@ sección 13 cubre la recuperación de los casos raros.
 | [API-CONTRACT.md](API-CONTRACT.md) | Qué recibe y devuelve cada una de las 26 herramientas |
 | [SECURITY.md](SECURITY.md) | El modelo de seguridad y sus límites |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Cómo está construido por dentro |
-| [ERROR_LOG.md](ERROR_LOG.md) | Los 43 defectos encontrados en desarrollo y cómo se cerraron |
+| [ERROR_LOG.md](ERROR_LOG.md) | Los 44 defectos encontrados en desarrollo y despliegue y cómo se cerraron |
 | [RELEASE-NOTES.md](RELEASE-NOTES.md) | Qué trae la versión 1.0 |
 
 ---

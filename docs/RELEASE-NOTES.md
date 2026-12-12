@@ -50,7 +50,7 @@ está construido** y pasa a 1.1 y 1.2.
 |---|---|
 | Pruebas | 1075 pasadas, 17 omitidas por ser propias de POSIX |
 | Calidad | ruff, formato y `mypy --strict` limpios |
-| Defectos | 43 registrados y cerrados en [ERROR_LOG.md](ERROR_LOG.md); ninguno llegó a producción |
+| Defectos | 44 registrados y cerrados en [ERROR_LOG.md](ERROR_LOG.md); ninguno llegó a producción |
 | Instalación | LXC Debian 13.8 con Python 3.13.5, TLS en LAN, solo lectura |
 | Aislamiento | `verified in service namespace`, comprobado dentro del proceso del servicio |
 | Red | oyente solo en la IP configurada; 401 sin token; 403 desde origen no permitido con token válido |

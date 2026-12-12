@@ -178,9 +178,15 @@ claude mcp add --transport http itflow https://mcp-flow.miautrix.tech:8765/mcp
 Para Codex CLI, conecte el MCP desde la misma ventana PowerShell con el bundle específico:
 
 ```powershell
-$env:CODEX_CA_CERTIFICATE = "$env:USERPROFILE\certs\origin_ca_rsa_root.pem"
-codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp
+[Environment]::SetEnvironmentVariable("CODEX_CA_CERTIFICATE", "$env:USERPROFILE\certs\origin_ca_rsa_root.pem", "User")
+[Environment]::SetEnvironmentVariable("MIAUTRIX_MCP_TOKEN", "TOKEN_DEL_CLIENTE", "User")
+codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp --bearer-token-env-var MIAUTRIX_MCP_TOKEN
 ```
+
+Para Codex las dos variables tienen que estar en el ámbito `User` de Windows, no definidas con
+`$env:` en una ventana: el proceso que abre la conexión no hereda el entorno de esa ventana, y el
+síntoma es un fallo de negociación TLS con el servidor ya registrado y habilitado. Después de
+definirlas, reinicie Codex por completo (ERR-044).
 
 Codex toma el token desde `MCP_TOKEN` como se describe abajo. Hermes Agent no tiene actualmente una variable de confianza por proceso documentada para su cliente MCP principal; no importe la raíz al almacén global para compensarlo. Referencias oficiales: [Cloudflare Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/), [Claude Code CA](https://code.claude.com/docs/en/network-config#custom-ca-certificates), [Codex CA](https://learn.chatgpt.com/docs/config-file/environment-variables), [Hermes TLS](https://hermesagent.com/docs/user-guide/security). No desactive validación de certificados.
 
