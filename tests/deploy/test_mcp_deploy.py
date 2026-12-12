@@ -1028,3 +1028,29 @@ def test_tls_material_refuses_a_certificate_covering_neither_name_nor_address(
     system.run = run  # type: ignore[method-assign]
     with pytest.raises(DeployError, match="no cubre ni"):
         mcp_deploy.validate_tls_material(system, "10.0.0.5", "cert.pem", "key.pem")
+
+
+def test_step_by_step_guide_deployment_commands_parse_with_real_parsers() -> None:
+    """The owner-facing guide must never print a command the installer would reject."""
+    guide = (ROOT / "docs/GUIA-PASO-A-PASO.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", guide, flags=re.DOTALL)
+    assert blocks
+    deployment_commands = 0
+    server_commands = 0
+    for block in blocks:
+        for line in block.splitlines():
+            deploy_match = re.search(r"python3\s+-I\s+([^\s'\"]*mcp_deploy\.py)([^\n;&|]*)", line)
+            if deploy_match:
+                parser().parse_args(shlex.split(deploy_match.group(2).strip()))
+                deployment_commands += 1
+            server_match = re.search(
+                r"([^\s'\"]*/miautrix-itflow-mcp)\s+(new-token|check|run)(?:\s|$)",
+                line,
+            )
+            if server_match:
+                server_parser().parse_args([server_match.group(2)])
+                server_commands += 1
+    # The guide prints nine installer invocations in fenced blocks; the day-to-day
+    # table in section 11 uses inline code, which this contract deliberately skips.
+    assert deployment_commands >= 9
+    assert server_commands >= 1

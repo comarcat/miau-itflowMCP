@@ -164,6 +164,7 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [x] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura. Hecho el 2026-12-12 en 10.11.1.30: `preflight` pasa, aislamiento verificado en el namespace real, TLS en LAN sobre 10.11.1.30:8765, `MCP_READ_ONLY=true`, 26 herramientas, `itflow_health` con los seis endpoints de lectura disponibles
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
 - [ ] Smoke tests con Claude Code y Codex, con sus tokens. Hermes queda fuera de v0.1 (D-24) y Windmill solo si hay cliente disponible. El handshake MCP, `tools/list` y `itflow_health` ya se probaron contra el servidor real desde un cliente HTTP
+- [x] Documentación de la versión 1.0.0: guía paso a paso para no técnicos, README, PROJECT.md, notas de versión, changelog, registro de errores con los 43 defectos y sus arreglos, y la decisión D-26 sobre el número de versión
 - [ ] Probar rollback en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`
 
 ### 3.3 UAT (owner)

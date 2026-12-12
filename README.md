@@ -1,10 +1,21 @@
 # Miautrix ITFlow MCP
 
-Servidor MCP de Python para acceso acotado y auditado a ITFlow 26.12.9. La fase actual aporta el servidor, los transportes y `itflow_health`. La fase 2 añadirá proyectos, tickets, tareas y documentos.
+**Versión 1.0.0** — Servidor MCP de Python que da a agentes de IA acceso acotado y auditado a
+ITFlow 26.12.9. Expone las **26 herramientas** del contrato v0.1 sobre proyectos, tickets, tareas,
+notas, horas, aprobaciones y documentos, con identidades por cliente, roles, allowlists, modo solo
+lectura, idempotencia por `operation_id` y auditoría local en SQLite.
+
+Instalado y en marcha en el LXC de ITFlow desde el 2026-12-12, en modo solo lectura sobre TLS en
+LAN. El estado detallado está en [PROJECT.md](PROJECT.md) y las notas de versión en
+[docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md).
+
+> **¿Primera vez, o no sabe qué es un MCP?** Empiece por la
+> **[guía paso a paso](docs/GUIA-PASO-A-PASO.md)**: explica qué es esto, qué necesita, cómo se
+> instala y cómo se usa, sin dar nada por sabido. Este README es la referencia técnica.
 
 ## Requisitos y configuración
 
-Instale Python 3.12 o posterior y `uv`. Copie `.env.example` como referencia y `identities.example.toml` como archivo de identidades. El servidor no carga archivos `.env`; configure las variables en el entorno del proceso, en el servicio del sistema o en el cliente MCP.
+Instale Python 3.13 o posterior y `uv`. El paquete declara `>=3.12`, pero el instalador de despliegue exige 3.13 y Debian 13, y es la combinación probada. Copie `.env.example` como referencia y `identities.example.toml` como archivo de identidades. El servidor no carga archivos `.env`; configure las variables en el entorno del proceso, en el servicio del sistema o en el cliente MCP.
 
 Genere un token con `miautrix-itflow-mcp new-token`. Ponga solo el SHA-256 en el TOML de identidades y guarde el token en el gestor de secretos del cliente. Configure `ITFLOW_BASE_URL`, `ITFLOW_API_KEY_FILE`, `MCP_IDENTITIES_FILE`, `MCP_ALLOWED_CLIENT_IDS` y `MCP_DB_PATH`. Para stdio configure también `MCP_STDIO_IDENTITY`. `MCP_READ_ONLY=true` es el valor recomendado.
 
@@ -74,6 +85,8 @@ env_http_headers = { Authorization = "MIAUTRIX_MCP_HTTP_AUTH" }
 ```
 
 Para enlazar una dirección privada LAN, `MCP_BIND` debe ser una dirección específica RFC 1918 para IPv4 o ULA para IPv6. Defina ambas variables `MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`; la clave privada debe tener permisos `0600` en POSIX. Configure explícitamente `MCP_ALLOWED_HOSTS` con el nombre y puerto del certificado y sin comodines en el host. Para filtrar las conexiones por dirección de origen, configure `MCP_ALLOWED_SOURCES` con redes privadas estrictas. El servidor usa la dirección real del par TCP e ignora `X-Forwarded-For`. No use `0.0.0.0`, `::` ni direcciones públicas. Uvicorn requiere TLS 1.2 o posterior. El servidor no debe exponerse a Internet ni a través de Cloudflare.
+
+Este es el modo en que corre hoy en el LXC: `MCP_BIND=10.11.1.30`, `MCP_PORT=8765`, el par TLS en `/etc/miautrix-itflow-mcp/tls/current/`, `MCP_ALLOWED_HOSTS=mcp-flow.miautrix.tech` y `MCP_ALLOWED_SOURCES` con las dos direcciones aprobadas. El instalador lo configura entero con `configure-public-tls`; no edite esas variables a mano. El procedimiento completo está en [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
 ## Seguridad del contenido
 

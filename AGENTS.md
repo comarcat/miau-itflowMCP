@@ -9,7 +9,7 @@ Read before coding: `docs/ARCHITECTURE.md` (code contracts), `docs/API-CONTRACT.
 - Edit only the files your task owns (ARCHITECTURE.md, section 3). Contract modules are frozen. If a contract blocks you or looks wrong, ask the coordinator; do not work around it.
 - Never contact a real ITFlow server. Tests use fakes or `httpx.MockTransport`. The owner's only instance is production.
 - Never read, copy or create anything under `vault/`. Use obviously fake secrets in tests.
-- Do not edit `docs/TASKS.md`, `docs/CHANGELOG.md` or `docs/PROJECT_MANAGEMENT.md`. Put a proposed changelog line in your report.
+- Do not edit `docs/TASKS.md`, `CHANGELOG.md` or `docs/PROJECT_MANAGEMENT.md`. Put a proposed changelog line in your report.
 - Do not add dependencies; ask for them.
 - Commit to your own branch only. Do not push, do not rebase, do not switch branches, and never
   merge your branch into `main`: the coordinator does that.

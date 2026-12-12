@@ -1,61 +1,98 @@
-# Notas de versión — Miautrix ITFlow MCP 0.1.0.dev0
+# Notas de versión — Miautrix ITFlow MCP
 
-Fecha: 2026-12-12 · Commit: `b10adf3` · Licencia: AGPL-3.0-or-later
+## 1.0.0 — 2026-12-12
 
-## Qué es
+Licencia: AGPL-3.0-or-later · Primera versión instalada y en marcha.
 
-Un servidor MCP que da a Claude Code y Codex acceso auditado a ITFlow. Lee y, cuando se
-habilita explícitamente, escribe a través de la API de ITFlow, dejando una fila de auditoría
-por invocación. Nunca toca la base de datos de ITFlow: solo su API HTTP.
+### Qué es
 
-## Qué hace y qué no hace esta versión
+Un servidor MCP que da a Claude Code y Codex acceso acotado y auditado a ITFlow. Lee y, cuando se
+habilita explícitamente, escribe a través de la API HTTP de ITFlow, dejando una fila de auditoría
+por invocación. Nunca toca la base de datos de ITFlow.
 
-Está en `PROJECT.md`, y conviene leerlo antes de instalar. Lo esencial:
+Si no sabe qué es un MCP, o es su primera instalación, empiece por
+[GUIA-PASO-A-PASO.md](GUIA-PASO-A-PASO.md).
 
-- Arranca en **solo lectura**. Las escrituras requieren autorización del owner y scopes revisados.
-- **No aprueba gates humanos** ni los habilita por MCP.
-- **Hermes no es un cliente soportado** en v0.1 (D-24): su cliente valida contra el almacén de
-  Windows y confiar ahí la raíz de Cloudflare haría que cualquier programa del equipo aceptara
-  cualquier certificado emitido por Cloudflare, para cualquier nombre.
-- Una operación de escritura **nunca se reintenta**: si no se puede confirmar, queda
-  `outcome_unknown` y se informa, en vez de arriesgar un duplicado.
+### Sobre el número de versión
 
-## Artefactos
+La definición original llamaba «v0.1» a este alcance y reservaba «v1.0» para la estabilización
+posterior a v0.2 y v0.3. El owner decidió publicar este alcance como **1.0** porque está completo,
+probado e instalado. Lo que la definición ponía en v0.2 (dependencias DAG, operaciones reanudables,
+importación de planes con preview/diff) y v0.3 (reportes de portafolio, Windmill y Hermes) **no
+está construido** y pasa a 1.1 y 1.2.
 
-| `miautrix_itflow_mcp-0.1.0.dev0-py3-none-any.whl` | `41acf909790e51d08b62a5755d7fd6a186af483a432816ba7abfa78fe4741185` |
-| `miautrix_itflow_mcp-0.1.0.dev0.tar.gz` | `e77b9d6088fe1f7438233ab8b02493388a2fd9112f34ec2afb5c7847c3c4bc5d` |
-| `miautrix-itflow-mcp-0.1.0.dev0-source.zip` | `1add061671539ac827716a8af6cab1d5bc7e292b5173f950c44e69023752800d` |
+### Qué trae
 
-Verifique con `sha256sum -c SHA256SUMS` antes de instalar. El bundle de despliegue se arma
-aparte con `deploy/assemble-release.sh`, que incluye su propio `SHA256SUMS` de 39 archivos y un
-archivo `TARGET` con la versión de Python y la arquitectura previstas.
+- Las **26 herramientas** del contrato de la sección 5 de la definición, una por una.
+- Identidades por cliente con roles `reader`, `executor`, `orchestrator` y `owner`, allowlists de
+  cliente y proyecto, y modo `MCP_READ_ONLY`.
+- Idempotencia por `operation_id`, relectura de verificación después de cada escritura, y auditoría
+  local en SQLite.
+- Transportes stdio y Streamable HTTP, el segundo con token Bearer estático por cliente, filtro de
+  direcciones de origen, y TLS con el par rotado de forma atómica por generaciones.
+- Instalador idempotente con `preflight`, `install`, `upgrade`, `rollback`, `backup`,
+  `configure-public-tls` y `uninstall`, más unidad de systemd con aislamiento verificado desde
+  dentro del propio proceso.
 
-## Instalación
+### Qué no hace, a propósito
 
-Siga `docs/RUNBOOK.md` en orden. Dos cosas que el runbook explica y que conviene no improvisar:
+- **No aprueba gates humanos.** Ninguna herramienta los aprueba y ningún rol los habilita.
+- **No borra, no archiva, no toca finanzas, credenciales ni usuarios**, y no manda correo público.
+- **No reintenta una escritura.** Si no se puede confirmar, queda `outcome_unknown` y lo concilia
+  una persona, en vez de arriesgar un duplicado.
+- **Hermes no es un cliente soportado** (D-24): su cliente MCP valida contra el almacén de
+  certificados de Windows y no documenta una variable de confianza por proceso.
+- **No se expone a internet**, ni directamente ni a través del proxy de Cloudflare.
+
+### Estado verificado
+
+| | |
+|---|---|
+| Pruebas | 1075 pasadas, 17 omitidas por ser propias de POSIX |
+| Calidad | ruff, formato y `mypy --strict` limpios |
+| Defectos | 43 registrados y cerrados en [ERROR_LOG.md](ERROR_LOG.md); ninguno llegó a producción |
+| Instalación | LXC Debian 13.8 con Python 3.13.5, TLS en LAN, solo lectura |
+| Aislamiento | `verified in service namespace`, comprobado dentro del proceso del servicio |
+| Red | oyente solo en la IP configurada; 401 sin token; 403 desde origen no permitido con token válido |
+| ITFlow | `itflow_health` con los seis endpoints de lectura disponibles |
+
+### Artefactos
+
+Los hashes de esta versión están en `dist/release/SHA256SUMS`, junto a los tres archivos. Verifique
+con `sha256sum -c SHA256SUMS` antes de instalar. El bundle de despliegue se arma aparte con
+`deploy/assemble-release.sh`, que incluye su propio `SHA256SUMS` de 39 archivos y un archivo
+`TARGET` con la versión de Python y la arquitectura previstas.
+
+### Avisos de instalación
 
 - **Fije `MCP_DB_PATH` antes de `install`.** Moverlo después deja la base sin preparar (ERR-037).
-- **Ejecute `status` después de cada `upgrade`.** El resumen del comando describe el estado
-  leído tras la sonda de salud, pero `status` es el que consulta el estado del momento.
+- **Use `configure-public-tls`, no `set-network`,** para pasar a LAN con TLS.
+- **Ejecute `status` después de cada `upgrade`.**
+- **Haga snapshot en Proxmox** antes de instalar, actualizar o volver atrás.
 
-El plan de pruebas de aceptación está en `docs/UAT-CHECKLIST.md`, ordenado para ejecutarlo y
-marcarlo.
+### Pendiente
 
-## Cómo se construyó esta versión
+- Las pruebas de aceptación A01–A18 las ejecuta el owner, con [UAT-CHECKLIST.md](UAT-CHECKLIST.md).
+- El respaldo de ITFlow confirmado antes de habilitar cualquier escritura.
+- Los smoke tests con Claude Code y Codex usando sus tokens.
+- El rollback probado en el LXC del owner; en laboratorio son 20 ciclos verificados.
 
-Cada grupo de trabajo pasó por un autor y por al menos una revisión independiente que repetía
-las mediciones en vez de creerlas, en una distro desechable. El instalador necesitó doce rondas.
-Los defectos encontrados y cerrados están en `docs/ERROR_LOG.md` con su evidencia, y las
-decisiones de diseño en `docs/PROJECT_MANAGEMENT.md`.
+---
 
-Vale la pena saber qué clase de defectos aparecieron ahí, porque explica por qué se invirtió
-tanto: un instalador privilegiado que administraba el árbol TLS dentro de un directorio
-escribible por la cuenta del servicio (ERR-033); un `start` repetido que detenía un servicio
-sano (ERR-034); una reversión que podaba la generación TLS que acababa de restaurar, con el
-daño invisible hasta el siguiente reinicio (ERR-039); y un arnés de pruebas que aceptaba una
-aserción fallida, es decir, un instrumento de medición roto (ronda 12).
+## 0.1.0.dev0 — 2026-12-12
 
-## Pendiente conocido
+Primer paquete completo, nunca instalado; sustituido el mismo día por 1.0.0. El alcance funcional
+es el mismo: la diferencia es que 1.0.0 se instaló, se midió en el servidor real y corrigió los dos
+defectos que esa instalación encontró (ERR-042 y ERR-043).
 
-- La instalación en el servidor del owner no se ha ejecutado: espera su autorización presencial.
-- Las pruebas de aceptación A01–A18 las ejecuta el owner.
+### Cómo se construyó
+
+Cada grupo de trabajo pasó por un autor y por al menos una revisión independiente que repetía las
+mediciones en vez de creerlas, en una distro desechable. El instalador necesitó doce rondas.
+
+Vale la pena saber qué clase de defectos aparecieron, porque explica por qué se invirtió tanto: un
+instalador privilegiado que administraba el árbol TLS dentro de un directorio escribible por la
+cuenta del servicio (ERR-033); un `start` repetido que detenía un servicio sano (ERR-034); una
+reversión que podaba la generación TLS que acababa de restaurar, con el daño invisible hasta el
+siguiente reinicio (ERR-039); y un arnés de pruebas que aceptaba una aserción fallida, es decir, un
+instrumento de medición roto (ronda 12).

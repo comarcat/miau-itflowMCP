@@ -4,7 +4,21 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
-## [Sin publicar]
+## [1.0.0] — 2026-12-12
+
+Primera versión publicada e instalada. El alcance es el de la definición v0.1, completo: las
+26 herramientas, identidades y roles, idempotencia, auditoría, los dos transportes, el
+instalador idempotente y el despliegue TLS en LAN. Se publica como 1.0.0 y no como 0.1.0 por
+decisión del owner (D-26); lo que la definición ponía en v0.2 y v0.3 pasa a 1.1 y 1.2 y no
+está construido.
+
+Añadido en esta versión, además de todo lo que sigue:
+
+- `docs/GUIA-PASO-A-PASO.md`: la guía de instalación y uso para quien no sabe qué es un MCP,
+  con sus comandos verificados por una prueba de contrato contra el argparse real.
+- `CHANGELOG.md` pasa a la raíz del repositorio, donde lo pedía la sección 10 de la definición.
+- Se corrige la redacción de D-25: la clave privada del certificado queda `USER:USER 0600`, que
+  es lo que se programó y lo que se midió en el servidor, no `root:USER 0640`.
 
 ### Añadido
 - Lista de tareas, plan de gestión, changelog y registro de errores (0.0).
