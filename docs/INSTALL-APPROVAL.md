@@ -184,3 +184,20 @@ Defectos encontrados en esta instalación: **ERR-042** y **ERR-043**, los dos en
 2. **Los tokens de cliente están en `/root/mcp-tokens.txt` del LXC**, modo `0600`. Entréguelos por su gestor seguro, conéctelos en Claude Code y Codex, y borre el archivo.
 3. **No se creó snapshot de Proxmox** antes de instalar: eso solo lo puede hacer usted desde la consola. La vuelta atrás disponible es `uninstall` del propio instalador.
 4. Quedan el backup de ITFlow antes de cualquier escritura, el rollback en este LXC, A01–A18 y su aceptación.
+
+### Actualización a 1.0.0 — 2026-12-12
+
+Ejecutada sobre la misma instalación, con el camino documentado de `upgrade`.
+
+| Paso | Resultado |
+|---|---|
+| Respaldo previo | `database-1797078644.sqlite3`, esquema 3, con su SHA-256 |
+| `--dry-run upgrade` | `Sin cambios: se ejecutaría upgrade.` |
+| `upgrade` | `release-8111079bc0424d93; servicio=activo` |
+| `status` | activo, sano, aislamiento verificado, `rollback-target-backup=available` |
+| Versión que reporta el servidor | `1.0.0` en `serverInfo` y en `itflow_health` |
+| Herramientas y salud tras el upgrade | 26, `itflow_available: true`, `read_only: true` |
+
+Con esto el camino de `upgrade` queda probado en el LXC del owner, no solo en laboratorio. El
+`rollback` sigue probado solo en laboratorio (20 ciclos); el respaldo de destino está disponible
+por si hace falta.

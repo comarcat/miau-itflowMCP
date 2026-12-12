@@ -165,7 +165,8 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
 - [ ] Smoke tests con Claude Code y Codex, con sus tokens. Hermes queda fuera de v0.1 (D-24) y Windmill solo si hay cliente disponible. El handshake MCP, `tools/list` y `itflow_health` ya se probaron contra el servidor real desde un cliente HTTP
 - [x] Documentación de la versión 1.0.0: guía paso a paso para no técnicos, README, PROJECT.md, notas de versión, changelog, registro de errores con los 43 defectos y sus arreglos, y la decisión D-26 sobre el número de versión
-- [ ] Probar rollback en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`
+- [x] Publicar 1.0.0 y actualizar la instalación del LXC a esa versión. El `upgrade` queda probado en el servidor real: respaldo previo, `--dry-run`, upgrade, servicio activo y sano, y `serverInfo` reportando `1.0.0`
+- [ ] Probar `rollback` en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`. El respaldo de destino está disponible en el servidor
 
 ### 3.3 UAT (owner)
 - [ ] Ejecutar A01–A18 sobre el proyecto piloto con evidencia
