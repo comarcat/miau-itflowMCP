@@ -41,6 +41,12 @@ reservaba «v1.0» para la estabilización después de v0.2 y v0.3. El owner dec
 Lo que la definición ponía en v0.2 y v0.3 pasa a 1.1 y 1.2; no se ha construido nada de
 eso y no se insinúa lo contrario.
 
+**1.5 tendrá panel de administración web**, decidido por el owner el 2026-12-12 (D-28). La
+definición está en [docs/GUI-1.5.md](docs/GUI-1.5.md) y **no hay nada construido**: ni una
+línea. Administrará el MCP —identidades, tokens, alcances, modo de escritura— y nunca
+editará datos de ITFlow. Llega con techos que no puede levantar (D-31) y apagado por
+defecto (D-34). Nada de 1.5 empieza antes de que 1.0.x esté aceptado.
+
 ## Estado
 
 El estado real y único está en [docs/TASKS.md](docs/TASKS.md). Resumen al 2026-12-12:

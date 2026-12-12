@@ -4,6 +4,14 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [Sin publicar]
+
+### Documentación
+- `docs/GUI-1.5.md`: definición del **panel de administración de la versión 1.5**, aprobada por el
+  owner en sus tres ejes (administración completa, raíz del mismo hostname, formulario con sesión) y
+  **sin construir**. Trae el riesgo de esa combinación escrito sin adornos, los techos que el panel
+  no podrá levantar, 20 criterios de aceptación y cuatro preguntas abiertas. Decisiones D-28 a D-34.
+
 ## [1.0.1] — 2026-12-12
 
 Versión de corrección. No cambia ninguna herramienta, ningún endpoint ni ningún contrato: los dos

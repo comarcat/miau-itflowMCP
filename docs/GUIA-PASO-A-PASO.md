@@ -571,8 +571,9 @@ sección 13 cubre la recuperación de los casos raros.
 | [API-CONTRACT.md](API-CONTRACT.md) | Qué recibe y devuelve cada una de las 26 herramientas |
 | [SECURITY.md](SECURITY.md) | El modelo de seguridad y sus límites |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Cómo está construido por dentro |
-| [ERROR_LOG.md](ERROR_LOG.md) | Los 48 defectos encontrados en desarrollo, despliegue y conexión de clientes y cómo se cerraron |
-| [RELEASE-NOTES.md](RELEASE-NOTES.md) | Qué trae la versión 1.0 |
+| [ERROR_LOG.md](ERROR_LOG.md) | Los 50 defectos encontrados en desarrollo, despliegue y uso real, y cómo se cerraron |
+| [RELEASE-NOTES.md](RELEASE-NOTES.md) | Qué trae cada versión publicada |
+| [GUI-1.5.md](GUI-1.5.md) | La definición del panel de administración de la 1.5. **Nada de esto existe todavía** |
 
 ---
 

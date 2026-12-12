@@ -174,6 +174,13 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [ ] **Rotar la API key de ITFlow.** Su valor llegó al transcript. No se puede hacer desde el agente: ITFlow no expone ningún endpoint para crear claves, se emiten desde su interfaz web. El procedimiento está en `docs/INSTALL-APPROVAL.md`
 - [ ] Probar `rollback` en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`. El respaldo de destino está disponible en el servidor
 
+### 3.4 Versión 1.5 — panel de administración
+- [x] Definición aprobada en sus tres ejes por el owner el 2026-12-12, en `docs/GUI-1.5.md`, con D-28 a D-34
+- [ ] El owner responde las cuatro preguntas abiertas de la sección 12: multiusuario, dónde vive `admin_audit`, si el panel muestra contenido de tickets, y la numeración
+- [ ] Revisión independiente de la definición **antes** de escribir código. Un panel que puede habilitar escritura en producción merece el mismo trato que tuvo el instalador
+- [ ] Decidir si las mitigaciones de la sección 11 (Cloudflare Access, TOTP, cerradura dura en `server.env`) entran en 1.5 o después
+- [ ] Construir. **No empieza antes de que 1.0.x esté aceptado**
+
 ### 3.3 UAT (owner)
 - [ ] Ejecutar A01–A18 sobre el proyecto piloto con evidencia
 - [ ] Aceptación explícita y autorización de producción
