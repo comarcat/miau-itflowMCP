@@ -198,6 +198,8 @@ Si se interrumpe el comando, **repita exactamente el mismo comando, con las mism
 
 Mientras el registro de interrupción exista, el servicio **no arranca**, ni a mano ni al reiniciar el contenedor: la unidad se detiene antes de encender el MCP e imprime en el journal `MCP detenido: hay una operación interrumpida; repita el comando de despliegue.` Eso es correcto y es deliberado — preferimos un servicio detenido con una razón legible a uno que falla tres veces y se rinde sin decir por qué. `start` y `set-network` también se niegan y le piden repetir el comando interrumpido. **No borre `interrupted.json`.**
 
+**Desde el 2026-12-12 este no es el camino por el que entran los clientes.** Delante del listener de la LAN hay un túnel de Cloudflare (D-27) y los clientes usan `https://mcp-flow.miautrix.tech/mcp`, sin puerto y con certificado público. Lo de abajo describe la comprobación directa contra el listener, que sigue siendo válida para diagnosticar, y la confianza por proceso que ese camino exige. Para el camino real, y por qué se cambió, vea D-27 y S-15 de SECURITY.md.
+
 Desde un cliente autorizado, `https://mcp-flow.miautrix.tech:8765/healthz` debe presentar el certificado Origin validado con la raíz confiada por proceso y responder `{"status":"ok"}`. Confirme también que el MCP solo escucha en la IP configurada y no en `0.0.0.0` ni `::`; una solicitud sin token desde un origen permitido debe dar `401`, y desde una dirección no permitida debe dar `403` aunque el token sea válido.
 
 ### TLS de ITFlow en el propio LXC

@@ -29,21 +29,26 @@ de clientes y proyectos que puede tocar. Todo lo que hace queda registrado.
 ### Las tres piezas y cómo se hablan
 
 ```
-Su PC (Windows)                     Contenedor LXC 10.11.1.30
-┌───────────────────┐               ┌──────────────────────────────────┐
-│ Claude Code       │               │  Servidor MCP   :8765            │
-│ Codex             │──HTTPS LAN──▶ │        │                         │
-│                   │   con token   │        └─ HTTP loopback ──▶ ITFlow│
-└───────────────────┘               └──────────────────────────────────┘
+Su PC (Windows)        Cloudflare          Túnel (otro LXC)    LXC 10.11.1.30
+┌─────────────┐      ┌────────────┐       ┌──────────────┐    ┌─────────────────┐
+│ Claude Code │─────▶│ TLS público│──────▶│ cloudflared  │───▶│ MCP :8765 (TLS) │
+│ Codex       │ :443 │ + regla WAF│ túnel │ 172.16.101.14│LAN │   │             │
+└─────────────┘ token│  por IP    │       └──────────────┘    │   └─▶ ITFlow    │
+                     └────────────┘                           └─────────────────┘
 ```
 
-Tres cosas que vale entender de ese dibujo:
+Cuatro cosas que vale entender de ese dibujo:
 
 1. El servidor MCP vive **en el mismo contenedor que ITFlow**. Habla con ITFlow por dentro, sin
    salir a la red.
-2. Su PC habla con el servidor MCP **cifrado y con token**. Sin token no entra, y desde una
-   dirección no autorizada tampoco, aunque el token sea correcto.
-3. **Nada de esto se expone a Internet.** Es red privada.
+2. Sus clientes entran por `https://mcp-flow.miautrix.tech/mcp`, **sin puerto**, con un certificado
+   público de Cloudflare. Por eso **no hay nada que configurar** en el cliente: Windows ya confía
+   en ese certificado.
+3. Sin token no entra. Y Cloudflare solo admite la IP pública de su red.
+4. **Esto sí está expuesto a internet**, detrás de Cloudflare. Es un cambio deliberado (D-27) y
+   tiene un costo que conviene saber: **Cloudflare termina el TLS, así que ve en claro** el
+   contenido de tickets y proyectos y los tokens de sus clientes. Si eso no le sirve para algún
+   dato, ese dato no debe pasar por aquí.
 
 ---
 
@@ -402,14 +407,11 @@ Si alguna de esas tres da otro resultado, no siga: algo está mal configurado.
 **Dónde:** PowerShell, en su PC.
 
 ```powershell
-$env:NODE_EXTRA_CA_CERTS = "$env:USERPROFILE\certs\origin_ca_rsa_root.pem"
-$env:MIAUTRIX_MCP_HTTP_AUTH = "<el token de claude-reader>"
-claude mcp add --transport http itflow https://mcp-flow.miautrix.tech:8765/mcp --header "Authorization: Bearer $env:MIAUTRIX_MCP_HTTP_AUTH"
+claude mcp add --transport http --scope user itflow https://mcp-flow.miautrix.tech/mcp --header "Authorization: Bearer <el token de claude-reader>"
 ```
 
-Esas variables viven solo en esa ventana de PowerShell. Para que persistan, póngalas en su perfil
-de PowerShell o en las variables de entorno del usuario — pero entonces el token queda escrito en
-el perfil del usuario, así que piénselo.
+No hace falta `NODE_EXTRA_CA_CERTS` ni ninguna variable de confianza: el certificado lo emite
+Cloudflare y Windows ya lo valida. Fíjese en que la URL **no lleva puerto**: entra por el 443.
 
 Compruebe dentro de Claude Code con `/mcp`: debe aparecer `itflow` conectado y con 26 herramientas.
 
@@ -423,10 +425,14 @@ conexión no es la ventana donde usted las escribe. Definirlas con `$env:` solo 
 ventana, y es la causa más común de que el MCP aparezca registrado pero falle el TLS.
 
 ```powershell
-[Environment]::SetEnvironmentVariable("CODEX_CA_CERTIFICATE", "$env:USERPROFILE\certs\origin_ca_rsa_root.pem", "User")
 [Environment]::SetEnvironmentVariable("MIAUTRIX_MCP_TOKEN", "<el token de codex-reader>", "User")
-codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp --bearer-token-env-var MIAUTRIX_MCP_TOKEN
+codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech/mcp --bearer-token-env-var MIAUTRIX_MCP_TOKEN
 ```
+
+Tampoco aquí hace falta variable de confianza. **No intente usar `CODEX_CA_CERTIFICATE` con un
+certificado privado:** Codex en Windows delega la validación al motor de certificados del sistema,
+así que esa variable no se aplica a la conexión MCP y el handshake muere con `PartialChain`. Eso es
+exactamente lo que nos llevó al túnel (ERR-045).
 
 `--bearer-token-env-var` recibe el **nombre** de la variable, no el token, y Codex le pone el
 prefijo `Bearer` por su cuenta: la variable guarda el token pelado. Compruebe cómo quedó con
@@ -439,9 +445,10 @@ variables nuevas, por mucho que estén bien puestas.
 > leerla, igual que podría leer el `config.toml`. La ventaja frente a escribir el token en el
 > archivo de configuración es que no viaja si usted comparte o respalda ese archivo.
 
-> **Hermes no es un cliente soportado en la versión 1.0.** Su cliente MCP usa el almacén de
-> certificados de Windows y no documenta una variable de confianza por proceso, así que no se puede
-> limitar la raíz a ese programa. No importe la raíz al almacén global para compensarlo.
+> **Hermes sigue sin declararse cliente soportado en la versión 1.0** (D-24), pero la razón
+> original desapareció: con el certificado público de Cloudflare ya no hay ninguna raíz privada que
+> instalar. Es plausible que funcione igual que Claude Code. No se declara soportado porque no se ha
+> probado, no porque se sepa que falla.
 
 ---
 
@@ -523,6 +530,10 @@ haría antes de hacerlo; úselo siempre primero.
 |---|---|
 | `curl` a `/healthz` no contesta nada | ¿Está activo el servicio? `status` en el contenedor. Si está parado, el journal dice por qué |
 | `curl` dice que no confía en el certificado | Falta `--cacert` apuntando a la raíz Origin, o el hash del archivo no es el correcto |
+| El nombre resuelve a 10.11.1.30 y no a Cloudflare | Caché de su servidor DNS interno de cuando el registro era un `A`. El TTL baja solo; compruébelo con `Resolve-DnsName ... -Server <su DNS>` dos veces y mire si el TTL decrece. Mientras no expire, el cliente va directo al LXC y vuelve el error de certificado |
+| Cloudflare devuelve `502` | El túnel llegó pero no pudo hablar con el origen. Lo más probable: falta **Origin Server Name** = `mcp-flow.miautrix.tech` en la configuración del hostname. El certificado del origen solo cubre ese nombre, y conectar a la IP sin enviarlo rompe el handshake |
+| Cloudflare devuelve `403` y el journal del MCP no registra nada | La petición no llegó al MCP. O la regla de WAF bloqueó su IP, o la protección de bots rechazó el *user agent* del cliente: medido, `Python-urllib` da 403 mientras `curl` y `node` dan 200 (ERR-046) |
+| El MCP registra `Refused source address` con la IP del túnel | Falta la IP del conector en `MCP_ALLOWED_SOURCES`. Añádala con `configure-public-tls` |
 | Codex dice que el servidor está registrado pero el TLS falló antes de responder | Al proceso de Codex le falta `CODEX_CA_CERTIFICATE`. Lo más probable es que la definiera con `$env:` en una ventana, en vez de como variable de usuario permanente. Póngala con `SetEnvironmentVariable(..., "User")` y **reinicie Codex** |
 | Codex conecta pero responde `401` | La variable del token está vacía, mal escrita o apunta a un `sha256` que no está en las identidades. Compruebe el nombre con `codex mcp get` y que la variable exista en el ámbito `User` |
 | El cliente responde `403` | Su dirección no está en `--allowed-sources`. Se arregla volviendo a ejecutar `configure-public-tls` con la lista correcta |
@@ -548,7 +559,7 @@ sección 13 cubre la recuperación de los casos raros.
 | [API-CONTRACT.md](API-CONTRACT.md) | Qué recibe y devuelve cada una de las 26 herramientas |
 | [SECURITY.md](SECURITY.md) | El modelo de seguridad y sus límites |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Cómo está construido por dentro |
-| [ERROR_LOG.md](ERROR_LOG.md) | Los 44 defectos encontrados en desarrollo y despliegue y cómo se cerraron |
+| [ERROR_LOG.md](ERROR_LOG.md) | Los 46 defectos encontrados en desarrollo, despliegue y conexión de clientes y cómo se cerraron |
 | [RELEASE-NOTES.md](RELEASE-NOTES.md) | Qué trae la versión 1.0 |
 
 ---
