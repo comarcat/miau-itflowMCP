@@ -34,6 +34,12 @@ scp -r dist/miautrix-itflow-mcp-release admin@LXC_HOST:/home/admin/
 
 ## 3. Instalar (sin arrancar)
 
+> **No cambie `MCP_DB_PATH` después de instalar.** El esquema de la base se prepara durante
+> `install`. Si apunta la variable a un archivo distinto más tarde, `check` seguirá devolviendo 0
+> pero `start` fallará con 1 sin crear la base, y repetir `install` con el mismo bundle no la
+> preparará porque unidad y versión ya coinciden. Si necesita moverla, desinstale y vuelva a
+> instalar con la ruta definitiva (ERR-037).
+
 **Dónde:** sesión SSH del paso 1. Use el nombre real de la carpeta copiada. Primero confirme que las tres rutas del ejemplo coinciden con este servidor:
 
 ```bash
@@ -402,6 +408,30 @@ sudo journalctl -u miautrix-itflow-mcp.service -n 20 --no-pager
 ```
 
 `check` solo valida configuración y base; no contacta ITFlow. Use `itflow_health` desde el cliente MCP para comprobar su acceso. Si tras una interrupción aparece marcador, compare release, unit, proceso, modo de servicio y DB con la snapshot; la recuperación tras pérdida de energía es restaurar la snapshot del LXC según D-18. `clear-interrupted` solo borra el marcador después de esa revisión; no repara nada.
+
+### Si una rotación TLS se interrumpe y el servicio queda sin clave
+
+Síntoma: `configure-public-tls` devolvió 1, el servicio no arranca, y `status` no muestra un par
+TLS utilizable. Causa conocida: una interrupción durante la limpieza posterior a la confirmación
+puede dejar la generación confirmada eliminada (ERR-035).
+
+Recuperación: vuelva a ejecutar el mismo comando con los dos PEM del certificado de origen.
+
+```bash
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py configure-public-tls \n  --bind 10.11.1.30 --allowed-sources 172.16.101.31,10.11.1.91 \n  --cert /root/mcp-origin-fullchain.pem --key /root/mcp-origin-key.pem
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py start
+```
+
+Esto reconstruye una generación completa desde los PEM originales. No hay pérdida de datos: el
+certificado y la clave los tiene usted en el vault, y la base de auditoría no se toca.
+
+### `start` devuelve 1 aunque el servicio esté sano
+
+Si existe el registro de una operación interrumpida, `start` se niega antes de comprobar salud,
+incluso con la unidad activa y `/healthz` respondiendo (ERR-038). No es un fallo del servicio:
+revise `status`, resuelva la operación pendiente repitiendo **su** comando —no `start`— y, si ya
+revisó el estado, use `clear-interrupted`.
+
 
 Si una operación queda `unknown`, no la repita ni cambie `operation_id`. Use la lectura MCP disponible (`get_project`, `get_ticket` con `include_notes=true`, `list_tasks`, `get_approval_status`, `list_documents`) para buscar el `MCP-REF` de la auditoría local en la entidad ITFlow. Las tareas se buscan por nombre exacto; las respuestas internas se leen con `get_ticket` y `include_notes=true`. Si no se puede confirmar, deje el caso para conciliación humana: ausencia de referencia no demuestra que el POST no se aplicó. No ejecute SQL en ITFlow ni invente comandos CLI.
 
