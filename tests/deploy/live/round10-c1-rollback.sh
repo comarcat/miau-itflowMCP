@@ -45,7 +45,7 @@ openssl x509 -req -in "$WORK/server.csr" -CA /root/r10/tls/ca.crt \
   -extfile "$WORK/server.ext" -out "$WORK/server.crt" >/dev/null 2>&1
 
 set +e
-python3 -B -I - "$DEPLOYER" "$IP" "$WORK/server.crt" "$WORK/server.key" <<'PY'
+python3 -B -I - "$DEPLOYER" "$IP" "$WORK/server.crt" "$WORK/server.key" 2>"$WORK/python.stderr" <<'PY'
 import hashlib
 import importlib.util
 import sys
@@ -102,6 +102,14 @@ command_status=$?
 set -e
 [[ "$command_status" -ne 0 ]] || {
   echo "The injected configure-public-tls command unexpectedly returned 0." >&2
+  exit 1
+}
+[[ "$command_status" -eq 1 ]] || {
+  echo "The injected configure-public-tls failure returned unexpected status $command_status (expected 1)." >&2
+  exit 1
+}
+grep -F "injected first verification failure after healthy probe" "$WORK/python.stderr" >/dev/null || {
+  echo "The expected injected verification failure was not reported by the deployer." >&2
   exit 1
 }
 echo "C1 configure-public-tls command exit=$command_status (expected nonzero)"

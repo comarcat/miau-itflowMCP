@@ -1504,11 +1504,17 @@ def upgrade(system: System, bundle: Path, was_active: bool | None = None) -> Non
             raise DeployError(
                 "La versión coincide, pero link, unit, schema o estado del servicio no convergen."
             )
-        if was_active:
+        service_active = system.active()
+        if service_active != was_active:
+            raise DeployError(
+                "La versión coincide, pero el estado real del servicio no coincide "
+                "con la intención del upgrade."
+            )
+        if service_active:
             system.health(system.p.etc / "network.env")
         sys.stdout.write(
             f"Upgrade completado: {current.name}; "
-            f"servicio={'activo' if was_active else 'detenido'}.\n"
+            f"servicio={'activo' if service_active else 'detenido'}.\n"
         )
         return
     if was_active:
