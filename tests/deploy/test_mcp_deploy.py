@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -24,11 +25,18 @@ from deploy.mcp_deploy import (  # noqa: E402
     System,
     backup,
     boot_guard,
+    bundle_schema,
+    cleanup_tls_after_commit,
     isolation_paths,
+    migrate_database,
     parse_env,
     parser,
+    prune_tls_generations,
+    read_database_schema,
     release_unit,
+    remove_legacy_tls_files,
     service_check,
+    start_service,
     verify_bundle,
 )
 
@@ -77,30 +85,157 @@ def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
         parse_env(b"MCP_BIND=$(touch /tmp/no)\n")
 
 
-def test_boot_guard_denies_interrupted_start_but_allows_deployer_start(
+@pytest.mark.skipif(os.name == "nt", reason="deployment symlinks are POSIX paths")
+def test_boot_guard_checks_release_unit_and_database_not_interruption_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from deploy import mcp_deploy
 
     etc = tmp_path / "etc"
+    base = tmp_path / "opt"
+    release = base / "releases" / "release-0123456789abcdef"
+    release.mkdir(parents=True)
     etc.mkdir()
     (etc / "operation-interrupted").write_text("interrupted\n")
-    token = tmp_path / "start.pid"
-    monkeypatch.setattr(mcp_deploy, "START_TOKEN", token)
-    system = System(Paths(etc=etc, state=tmp_path / "state"))
-    monkeypatch.setattr(system, "fsync_dir", lambda path: None)
-
-    with pytest.raises(BootGuardDenied):
-        boot_guard(system)
-
-    nonce = "a" * 32
-    token.write_text(f"{os.getpid()}:{mcp_deploy.time.time_ns()}:{nonce}\n")
+    (base / "current").symlink_to(release)
+    paths = Paths(base=base, etc=etc, unit=tmp_path / "unit.service")
+    unit_bytes = b"expected unit"
+    paths.unit.write_bytes(unit_bytes)
+    (release / "unit.sha256").write_text(hashlib.sha256(unit_bytes).hexdigest() + "\n")
+    system = System(paths)
+    monkeypatch.setattr(mcp_deploy, "bundle_schema", lambda _: 4)
+    monkeypatch.setattr(mcp_deploy, "read_database_schema", lambda _path: 4)
+    monkeypatch.setenv("MCP_DB_PATH", "/var/lib/fake.sqlite")
     boot_guard(system)
-    assert (system.p.state / f"boot-guard-{nonce}").is_file()
 
-    token.write_text(f"{os.getpid()}:{mcp_deploy.time.time_ns() - 121_000_000_000}:{nonce}\n")
+    paths.unit.write_bytes(b"old unit")
     with pytest.raises(BootGuardDenied):
         boot_guard(system)
+    paths.unit.write_bytes(unit_bytes)
+    monkeypatch.setattr(mcp_deploy, "read_database_schema", lambda _path: 3)
+    with pytest.raises(BootGuardDenied, match="por detrás"):
+        boot_guard(system)
+
+
+def test_start_on_active_service_checks_health_without_restarting_or_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deploy import mcp_deploy
+
+    system = System(Paths(etc=tmp_path / "etc", state=tmp_path / "state"))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(mcp_deploy, "service_check", lambda _system: None)
+    monkeypatch.setattr(system, "active", lambda: True)
+    monkeypatch.setattr(system, "health", lambda _path: None)
+    monkeypatch.setattr(system, "run", lambda argv, **_kwargs: calls.append(list(argv)))
+    start_service(system)
+    assert calls == [["systemctl", "enable", mcp_deploy.SERVICE]]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="secure unlink uses POSIX directory descriptors")
+def test_secure_key_removal_overwrites_open_inode_before_unlink(tmp_path: Path) -> None:
+    key = tmp_path / "old-key.pem"
+    original = b"fake-private-key-material"
+    key.write_bytes(original)
+    descriptor = os.open(key, os.O_RDONLY)
+    try:
+        System.secure_remove_key(key)
+        assert not key.exists()
+        assert os.read(descriptor, len(original)) == b"\0" * len(original)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="secure unlink uses POSIX directory descriptors")
+def test_legacy_and_generation_keys_are_zeroed_through_open_descriptors(tmp_path: Path) -> None:
+    paths = Paths(state=tmp_path / "state", deploy=tmp_path / "deploy", etc=tmp_path / "etc")
+    paths.state.mkdir()
+    paths.deploy.mkdir()
+    paths.tls_root.mkdir(parents=True)
+    legacy = paths.state / "mcp-server-key.pem"
+    previous = paths.deploy / "tls-previous-key.pem"
+    generation = paths.tls_root / "gen-old"
+    generation.mkdir()
+    generation_key = generation / "server-key.pem"
+    originals = (
+        b"legacy fake private key",
+        b"previous fake private key",
+        b"generation fake private key",
+    )
+    legacy.write_bytes(originals[0])
+    previous.write_bytes(originals[1])
+    generation_key.write_bytes(originals[2])
+    descriptors = [os.open(path, os.O_RDONLY) for path in (legacy, previous, generation_key)]
+    try:
+        remove_legacy_tls_files(System(paths))
+        prune_tls_generations(System(paths), keep=None)
+        for descriptor, original in zip(descriptors, originals, strict=True):
+            assert os.read(descriptor, len(original)) == b"\0" * len(original)
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
+def test_tls_cleanup_failure_after_commit_is_reported_without_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deploy import mcp_deploy
+
+    system = System(
+        Paths(etc=tmp_path / "etc", state=tmp_path / "state", deploy=tmp_path / "deploy")
+    )
+    system.p.etc.mkdir()
+    system.p.state.mkdir()
+    system.p.deploy.mkdir()
+
+    def fail_prune(_system: System, _keep: str | None) -> None:
+        raise PermissionError("injected cleanup failure")
+
+    monkeypatch.setattr(mcp_deploy, "prune_tls_generations", fail_prune)
+    cleanup_tls_after_commit(system, "gen-current")
+    assert "posterior a la confirmación" in capsys.readouterr().err
+
+
+def test_deploy_migrates_schema_as_service_user_before_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deploy import mcp_deploy
+
+    release = tmp_path / "release"
+    release.mkdir()
+    system = System(Paths(state=tmp_path / "state"))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(system, "run", lambda argv, **_kwargs: calls.append(list(argv)))
+    monkeypatch.setattr(mcp_deploy, "database_path", lambda _system: "/state/operations.sqlite3")
+    monkeypatch.setattr(mcp_deploy, "database_helper", lambda *args: {"schema": 3})
+    monkeypatch.setattr(mcp_deploy, "bundle_schema", lambda _release: 3)
+    migrate_database(system, release)
+    assert len(calls) == 1
+    assert calls[0][:5] == [
+        "runuser",
+        "-u",
+        mcp_deploy.USER,
+        "--",
+        str(release / "venv/bin/python"),
+    ]
+    assert calls[0][-1] == "/state/operations.sqlite3"
+
+
+def test_bundle_schema_reads_migrations_from_installed_release(tmp_path: Path) -> None:
+    migrations = (
+        tmp_path / "venv/lib/python3.13/site-packages/miautrix_itflow_mcp/storage/migrations"
+    )
+    migrations.mkdir(parents=True)
+    (migrations / "001_initial.sql").write_text("SELECT 1;")
+    (migrations / "004_audit.sql").write_text("SELECT 1;")
+    assert bundle_schema(tmp_path) == 4
+
+
+def test_guard_reads_sqlite_schema_without_writing(tmp_path: Path) -> None:
+    database = tmp_path / "operations.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA user_version=4")
+    assert read_database_schema(database) == 4
 
 
 @pytest.mark.skipif(os.name == "nt", reason="server isolation paths are POSIX paths")
@@ -132,6 +267,7 @@ def test_isolation_paths_positive_control_and_release_unit_render(tmp_path: Path
     assert isolation_paths(System(paths), raw) == (str(config), str(uploads), str(sockets))
     rendered = release_unit(System(paths), release).decode()
     assert f"InaccessiblePaths={config} {uploads} {sockets}" in rendered
+    assert "# Miautrix release: release-0123456789abcdef" in rendered
     assert Paths(etc=tmp_path / "etc", state=tmp_path / "state").tls_root == tmp_path / "etc/tls"
     unit_template = (ROOT / "deploy/assemble-release.sh").read_text()
     assert "RestartPreventExitStatus=78" in unit_template

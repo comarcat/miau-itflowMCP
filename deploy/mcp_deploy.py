@@ -12,8 +12,8 @@ import json
 import os
 import platform
 import re
-import secrets
 import shutil
+import sqlite3
 import ssl
 import stat
 import subprocess
@@ -36,7 +36,6 @@ TLS_KEY = ETC / "tls/current/server-key.pem"
 PUBLIC_HOST = "mcp-flow.miautrix.tech"
 SERVICE = "miautrix-itflow-mcp.service"
 USER = "miautrix-itflow-mcp"
-START_TOKEN = Path("/run/miautrix-itflow-mcp-deploy-start.pid")
 
 
 class DeployError(RuntimeError):
@@ -44,7 +43,7 @@ class DeployError(RuntimeError):
 
 
 class BootGuardDenied(DeployError):
-    """An interrupted deployment intentionally prevented this service start."""
+    """The on-disk release, unit, and database schema do not agree."""
 
 
 @dataclass(frozen=True)
@@ -87,21 +86,6 @@ class System:
         input_data: bytes | None = None,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        authorize_start = (
-            len(argv) >= 3
-            and argv[0] == "systemctl"
-            and argv[1] in {"start", "restart"}
-            and argv[2] == SERVICE
-        )
-        start_nonce: str | None = None
-        if authorize_start:
-            start_nonce = secrets.token_hex(16)
-            self.write(
-                START_TOKEN,
-                f"{os.getpid()}:{time.time_ns()}:{start_nonce}\n".encode(),
-                0o640,
-            )
-            self.owner(START_TOKEN, "root", USER)
         try:
             result = subprocess.run(  # noqa: S603 -- fixed argument arrays, shell parsing is disabled.
                 list(argv),
@@ -111,20 +95,8 @@ class System:
                 check=False,
                 env=dict(env) if env is not None else None,
             )
-            if start_nonce is not None:
-                acknowledgement = self.p.state / f"boot-guard-{start_nonce}"
-                deadline = time.monotonic() + 5
-                while not acknowledgement.is_file() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                acknowledged = acknowledgement.is_file()
-                acknowledgement.unlink(missing_ok=True)
-                if result.returncode == 0 and not acknowledged:
-                    raise DeployError("El guard de inicio no confirmó la autorización.")
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise DeployError(f"No se pudo ejecutar {argv[0]}: {exc}") from exc
-        finally:
-            if authorize_start:
-                START_TOKEN.unlink(missing_ok=True)
         if check and result.returncode:
             detail = result.stderr.decode(errors="replace").strip()
             raise DeployError(f"Falló {argv[0]} ({result.returncode}): {detail}")
@@ -185,6 +157,44 @@ class System:
             path.unlink(missing_ok=True)
         elif path.exists():
             shutil.rmtree(path)
+
+    @staticmethod
+    def secure_remove_key(path: Path) -> None:
+        """Overwrite a key through its opened inode, then unlink via the same directory."""
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        directory_fd = os.open(path.parent, flags)
+        try:
+            try:
+                key_fd = os.open(
+                    path.name,
+                    os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=directory_fd,
+                )
+            except FileNotFoundError:
+                return
+            try:
+                info = os.fstat(key_fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise DeployError("No se eliminó una clave TLS que no era un archivo regular.")
+                offset = 0
+                zeroes = b"\0" * 65536
+                while offset < info.st_size:
+                    chunk = zeroes[: min(len(zeroes), info.st_size - offset)]
+                    if hasattr(os, "pwrite"):
+                        written = os.pwrite(key_fd, chunk, offset)
+                    else:
+                        os.lseek(key_fd, offset, os.SEEK_SET)
+                        written = os.write(key_fd, chunk)
+                    if written <= 0:
+                        raise OSError("short key overwrite")
+                    offset += written
+                os.fsync(key_fd)
+            finally:
+                os.close(key_fd)
+            os.unlink(path.name, dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
     @contextlib.contextmanager
     def lock(self) -> Iterator[None]:
@@ -432,17 +442,58 @@ def release_name(bundle: Path, digest: str) -> str:
 
 def bundle_schema(bundle: Path) -> int:
     wheels = list(bundle.glob("miautrix_itflow_mcp-*.whl"))
-    if len(wheels) != 1:
-        raise DeployError("El bundle no contiene un único wheel de la aplicación.")
-    with zipfile.ZipFile(wheels[0]) as archive:
-        versions = [
-            int(Path(name).name[:3])
-            for name in archive.namelist()
-            if re.fullmatch(r"miautrix_itflow_mcp/storage/migrations/[0-9]{3}_[^/]+\.sql", name)
+    if wheels:
+        if len(wheels) != 1:
+            raise DeployError("El bundle no contiene un único wheel de la aplicación.")
+        with zipfile.ZipFile(wheels[0]) as archive:
+            names = archive.namelist()
+    else:
+        package = bundle / "venv/lib"
+        names = [
+            path.as_posix().split("/site-packages/", maxsplit=1)[1]
+            for path in package.glob(
+                "python*/site-packages/miautrix_itflow_mcp/storage/migrations/*.sql"
+            )
         ]
+    versions = [
+        int(Path(name).name[:3])
+        for name in names
+        if re.fullmatch(r"miautrix_itflow_mcp/storage/migrations/[0-9]{3}_[^/]+\.sql", name)
+    ]
     if not versions:
         raise DeployError("El bundle no declara un esquema de base de datos.")
     return max(versions)
+
+
+def migrate_database(system: System, release: Path) -> None:
+    """Apply this release's SQLite migrations before its guarded service start."""
+    migration = "\n".join(
+        (
+            "import asyncio, sys",
+            "from miautrix_itflow_mcp.storage.database import Database",
+            "async def migrate():",
+            "    database = Database(sys.argv[1])",
+            "    await database.start()",
+            "    await database.close()",
+            "asyncio.run(migrate())",
+        )
+    )
+    system.run(
+        [
+            "runuser",
+            "-u",
+            USER,
+            "--",
+            str(release / "venv/bin/python"),
+            "-I",
+            "-c",
+            migration,
+            database_path(system),
+        ]
+    )
+    schema = database_helper(system, release, "schema", database_path(system)).get("schema")
+    if schema != bundle_schema(release):
+        raise DeployError("La base de datos no llegó al esquema esperado por la versión enlazada.")
 
 
 def activate(system: System, release: Path, *, start: bool = True) -> None:
@@ -459,7 +510,9 @@ def activate(system: System, release: Path, *, start: bool = True) -> None:
         record.update({"phase": "link-switched", "updated_at": system.now()})
         system.write(system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
     system.write(system.p.isolation, system.read(release / "check-isolation.py"), 0o755)
-    system.write(system.p.unit, release_unit(system, release))
+    rendered_unit = release_unit(system, release)
+    system.write(system.p.unit, rendered_unit)
+    record_unit_digest(system, release, rendered_unit)
     if record is not None:
         record.update({"phase": "unit-written", "updated_at": system.now()})
         system.write(system.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
@@ -471,6 +524,7 @@ def activate(system: System, release: Path, *, start: bool = True) -> None:
     if not start:
         return
     try:
+        migrate_database(system, release)
         if record is not None:
             record.update({"phase": "service-starting", "updated_at": system.now()})
             system.write(
@@ -528,7 +582,12 @@ def release_unit(system: System, release: Path) -> bytes:
         content = content.replace(token, value)
     if any(token in content for token in tokens):
         raise DeployError("Faltan rutas en la plantilla de aislamiento systemd.")
-    return content
+    return content + f"\n# Miautrix release: {release.name}\n".encode("ascii")
+
+
+def record_unit_digest(system: System, release: Path, rendered_unit: bytes) -> None:
+    digest = hashlib.sha256(rendered_unit).hexdigest().encode() + b"\n"
+    system.write(release / "unit.sha256", digest, 0o644)
 
 
 def preflight(system: System, paths: tuple[str, str, str] | None = None) -> None:
@@ -705,16 +764,22 @@ def install(system: System, bundle: Path) -> None:
     if not current.exists():
         system.replace_link(system.p.base / "current", dest)
         system.write(system.p.isolation, system.read(dest / "check-isolation.py"), 0o755)
-        system.write(system.p.unit, release_unit(system, dest))
+        rendered_unit = release_unit(system, dest)
+        system.write(system.p.unit, rendered_unit)
+        record_unit_digest(system, dest, rendered_unit)
         system.run(["systemd-analyze", "verify", str(system.p.unit)])
         system.run(["systemctl", "daemon-reload"])
     else:
         selected = current.resolve()
         if selected == dest and not system.p.unit.exists():
             system.write(system.p.isolation, system.read(dest / "check-isolation.py"), 0o755)
-            system.write(system.p.unit, release_unit(system, dest))
+            rendered_unit = release_unit(system, dest)
+            system.write(system.p.unit, rendered_unit)
+            record_unit_digest(system, dest, rendered_unit)
             system.run(["systemd-analyze", "verify", str(system.p.unit)])
             system.run(["systemctl", "daemon-reload"])
+    if current.is_symlink() and current.resolve() == dest and not system.active():
+        migrate_database(system, dest)
     sys.stdout.write(f"Instalación preparada en {dest}. Revise la configuración y ejecute start.\n")
 
 
@@ -846,7 +911,23 @@ def prune_tls_generations(system: System, keep: str | None) -> None:
         return
     for generation in system.p.tls_root.glob("gen-*"):
         if generation.name != keep:
+            system.secure_remove_key(generation / "server-key.pem")
             system.remove(generation)
+
+
+def cleanup_tls_after_commit(system: System, keep: str | None) -> None:
+    actions = (
+        lambda: system.remove(system.p.deploy / "tls-previous-network.env"),
+        lambda: remove_legacy_tls_files(system),
+        lambda: prune_tls_generations(system, keep),
+    )
+    for action in actions:
+        try:
+            action()
+        except Exception as cleanup_error:
+            sys.stderr.write(
+                f"No se completó una limpieza TLS posterior a la confirmación: {cleanup_error}\n"
+            )
 
 
 def configure_public_tls(system: System, args: argparse.Namespace) -> None:
@@ -890,7 +971,21 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
                 ensure_serving_certificate(system, network_file, system.p.tls_chain)
             except DeployError:
                 converged = False
+        elif system.recovered_was_active:
+            system.run(["systemctl", "start", SERVICE])
+            system.health(network_file)
+            ensure_serving_certificate(system, network_file, system.p.tls_chain)
+            converged = True
         if converged:
+            system.recovered_was_active = None
+            record = system.operation_record()
+            if record is not None and record.get("operation") == "configure-public-tls":
+                system.clear_marker()
+                try:
+                    keep = system.p.tls_current.resolve(strict=True).name
+                except OSError:
+                    keep = None
+                cleanup_tls_after_commit(system, keep)
             sys.stdout.write("TLS público ya está configurado; no se cambió nada.\n")
             return
 
@@ -940,10 +1035,10 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
             system.run(["systemctl", "restart", SERVICE])
             system.health(path)
             ensure_serving_certificate(system, path, system.p.tls_chain)
-        system.remove(previous_network)
-        remove_legacy_tls_files(system)
         system.clear_marker()
-        prune_tls_generations(system, new_generation.name)
+        # The new generation and service state are committed. Cleanup failures
+        # must never enter the rollback path and remove the confirmed release.
+        cleanup_tls_after_commit(system, new_generation.name)
     except BaseException as original_error:
         recovery_errors: list[str] = []
         try:
@@ -1136,8 +1231,7 @@ def remove_legacy_tls_files(system: System) -> None:
     legacy_key = system.p.state / "mcp-server-key.pem"
     previous_key = system.p.deploy / "tls-previous-key.pem"
     for key in (legacy_key, previous_key):
-        if key.is_file():
-            system.write(key, b"\0" * key.stat().st_size, 0o600)
+        system.secure_remove_key(key)
     for path in (
         system.p.etc / "mcp-fullchain.pem",
         system.p.state / "tls",
@@ -1183,7 +1277,11 @@ def ensure_serving_certificate(system: System, env_file: Path, cert: Path) -> No
 def remove_private_key(system: System) -> None:
     # Generation directories are root-owned and read-only to the service user;
     # root must remove the key before removing the generation tree.
-    system.p.tls_key.unlink(missing_ok=True)
+    try:
+        current_generation = system.p.tls_current.resolve(strict=True)
+    except FileNotFoundError:
+        return
+    system.secure_remove_key(current_generation / "server-key.pem")
 
 
 def validate_bind_address(
@@ -1679,9 +1777,8 @@ def recover_interrupted(system: System, command: str) -> None:
                     "No se pudo recuperar y verificar el servicio; ejecute el comando `start`: "
                     f"{exc}"
                 ) from exc
-        system.remove(previous_network)
-        system.clear_marker()
-        prune_tls_generations(system, generation_name if isinstance(generation_name, str) else None)
+        # Keep the durable intent until a later configure retry has verified
+        # the requested listener. This survives another interruption.
         return
     if operation == "set-network":
         saved_network = backup_value.get("network") if isinstance(backup_value, dict) else None
@@ -1724,21 +1821,27 @@ def recover_interrupted(system: System, command: str) -> None:
 
 
 def start_service(system: System) -> None:
+    was_active = system.active()
     try:
         service_check(system)
+        if was_active:
+            system.health(system.p.etc / "network.env")
+            system.run(["systemctl", "enable", SERVICE])
+            return
         reset_failed_if_needed(system)
         system.run(["systemctl", "start", SERVICE])
         system.health(system.p.etc / "network.env")
         system.run(["systemctl", "enable", SERVICE])
     except BaseException as exc:
-        stopped = False
-        try:
-            system.stop_and_drain(database_path(system))
-            stopped = True
-        except BaseException as stop_error:
-            sys.stderr.write(f"No se pudo detener el proceso tras fallar start: {stop_error}\n")
-        if stopped:
-            system.clear_marker()
+        if not was_active:
+            stopped = False
+            try:
+                system.stop_and_drain(database_path(system))
+                stopped = True
+            except BaseException as stop_error:
+                sys.stderr.write(f"No se pudo detener el proceso tras fallar start: {stop_error}\n")
+            if stopped:
+                system.clear_marker()
         journal = system.run(
             ["journalctl", "-u", SERVICE, "-n", "20", "--no-pager"], check=False
         ).stdout.decode(errors="replace")
@@ -1762,6 +1865,7 @@ def uninstall(system: System, yes: bool) -> None:
     system.remove(system.p.tls_chain)
     # Remove every generation and legacy recovery copy before deleting the
     # service identity. A failed unlink is a failed uninstall.
+    prune_tls_generations(system, keep=None)
     system.remove(system.p.tls_root)
     for path in (
         system.p.deploy / "tls-previous-fullchain.pem",
@@ -1770,7 +1874,10 @@ def uninstall(system: System, yes: bool) -> None:
         system.p.etc / "mcp-fullchain.pem",
         system.p.state / "mcp-server-key.pem",
     ):
-        system.remove(path)
+        if path.name in {"tls-previous-key.pem", "mcp-server-key.pem"}:
+            system.secure_remove_key(path)
+        else:
+            system.remove(path)
     if system.p.tls_root.exists() or any(
         path.exists()
         for path in (
@@ -1790,41 +1897,40 @@ def uninstall(system: System, yes: bool) -> None:
 
 
 def boot_guard(system: System) -> None:
-    interrupted = bool(system.read(system.p.etc / "operation-interrupted"))
-    authorized_pid = system.read(START_TOKEN).decode(errors="ignore").strip()
-    fields = authorized_pid.split(":", maxsplit=2)
-    authorized = False
-    nonce: str | None = None
-    authorization_failure = "missing"
-    if (
-        len(fields) == 3
-        and fields[0].isdigit()
-        and fields[1].isdigit()
-        and re.fullmatch(r"[0-9a-f]{32}", fields[2])
-    ):
-        age = (time.time_ns() - int(fields[1])) / 1_000_000_000
-        if 0 <= age <= 120:
-            try:
-                os.kill(int(fields[0]), 0)
-                authorized = True
-                nonce = fields[2]
-            except PermissionError:
-                authorized = True
-                nonce = fields[2]
-            except ProcessLookupError:
-                authorization_failure = "process-not-running"
-        else:
-            authorization_failure = "expired"
-    elif authorized_pid:
-        authorization_failure = "invalid"
-    if interrupted and not authorized:
+    current = system.p.base / "current"
+    try:
+        release = current.resolve(strict=True)
+    except OSError as exc:
+        raise BootGuardDenied("La versión enlazada no es válida.") from exc
+    if release.parent != system.p.base / "releases" or not release.is_dir():
+        raise BootGuardDenied("La versión enlazada no es válida.")
+    try:
+        unit_digest = (release / "unit.sha256").read_text(encoding="ascii").strip()
+        unit_matches = hashlib.sha256(system.p.unit.read_bytes()).hexdigest() == unit_digest
+    except OSError as exc:
+        raise BootGuardDenied("La unidad no coincide con la versión enlazada.") from exc
+    if not re.fullmatch(r"[0-9a-f]{64}", unit_digest) or not unit_matches:
+        raise BootGuardDenied("La unidad no coincide con la versión enlazada.")
+    try:
+        expected_schema = bundle_schema(release)
+        configured_database = os.environ.get("MCP_DB_PATH")
+        if not configured_database:
+            raise DeployError("MCP_DB_PATH no está configurado para el servicio.")
+        database_schema = read_database_schema(Path(configured_database))
+    except (DeployError, OSError, ValueError, sqlite3.Error) as exc:
+        raise BootGuardDenied("No se pudo comprobar el esquema de la base de datos.") from exc
+    if not isinstance(database_schema, int) or database_schema < expected_schema:
         raise BootGuardDenied(
-            "La operación interrumpida requiere recuperación antes de iniciar "
-            f"(start authorization: {authorization_failure})."
+            "La base de datos está por detrás del esquema de la versión enlazada."
         )
-    if nonce is not None:
-        acknowledgement = system.p.state / f"boot-guard-{nonce}"
-        system.write(acknowledgement, b"authorized\n", 0o600)
+
+
+def read_database_schema(database: Path) -> int | None:
+    with contextlib.closing(
+        sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    ) as connection:
+        row = connection.execute("PRAGMA user_version").fetchone()
+    return int(row[0]) if row is not None else None
 
 
 def guarded_run(system: System) -> None:
