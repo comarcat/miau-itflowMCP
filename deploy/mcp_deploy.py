@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import ssl
 import stat
@@ -31,7 +32,7 @@ STATE = Path("/var/lib/miautrix-itflow-mcp")
 DEPLOY = Path("/var/lib/miautrix-itflow-mcp-deploy")
 UNIT = Path("/etc/systemd/system/miautrix-itflow-mcp.service")
 ISOLATION = Path("/usr/local/lib/miautrix-itflow-mcp/check-isolation.py")
-TLS_KEY = STATE / "tls/current/server-key.pem"
+TLS_KEY = ETC / "tls/current/server-key.pem"
 PUBLIC_HOST = "mcp-flow.miautrix.tech"
 SERVICE = "miautrix-itflow-mcp.service"
 USER = "miautrix-itflow-mcp"
@@ -40,6 +41,10 @@ START_TOKEN = Path("/run/miautrix-itflow-mcp-deploy-start.pid")
 
 class DeployError(RuntimeError):
     pass
+
+
+class BootGuardDenied(DeployError):
+    """An interrupted deployment intentionally prevented this service start."""
 
 
 @dataclass(frozen=True)
@@ -53,7 +58,7 @@ class Paths:
 
     @property
     def tls_root(self) -> Path:
-        return self.state / "tls"
+        return self.etc / "tls"
 
     @property
     def tls_current(self) -> Path:
@@ -71,6 +76,7 @@ class Paths:
 class System:
     def __init__(self, paths: Paths = Paths()) -> None:
         self.p = paths
+        self.recovered_was_active: bool | None = None
 
     def run(
         self,
@@ -87,8 +93,15 @@ class System:
             and argv[1] in {"start", "restart"}
             and argv[2] == SERVICE
         )
+        start_nonce: str | None = None
         if authorize_start:
-            self.write(START_TOKEN, f"{os.getpid()}\n".encode(), 0o600)
+            start_nonce = secrets.token_hex(16)
+            self.write(
+                START_TOKEN,
+                f"{os.getpid()}:{time.time_ns()}:{start_nonce}\n".encode(),
+                0o640,
+            )
+            self.owner(START_TOKEN, "root", USER)
         try:
             result = subprocess.run(  # noqa: S603 -- fixed argument arrays, shell parsing is disabled.
                 list(argv),
@@ -98,6 +111,15 @@ class System:
                 check=False,
                 env=dict(env) if env is not None else None,
             )
+            if start_nonce is not None:
+                acknowledgement = self.p.state / f"boot-guard-{start_nonce}"
+                deadline = time.monotonic() + 5
+                while not acknowledgement.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                acknowledged = acknowledgement.is_file()
+                acknowledgement.unlink(missing_ok=True)
+                if result.returncode == 0 and not acknowledged:
+                    raise DeployError("El guard de inicio no confirmó la autorización.")
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise DeployError(f"No se pudo ejecutar {argv[0]}: {exc}") from exc
         finally:
@@ -184,6 +206,9 @@ class System:
     def marker(self) -> Path:
         return self.p.deploy / "interrupted.json"
 
+    def guard_marker(self) -> Path:
+        return self.p.etc / "operation-interrupted"
+
     def mark(
         self,
         operation: str,
@@ -203,6 +228,7 @@ class System:
             "backup": backup,
             "updated_at": self.now(),
         }
+        self.write(self.guard_marker(), b"interrupted\n", 0o644)
         self.write(self.marker(), json.dumps(record, sort_keys=True).encode() + b"\n", 0o600)
 
     def operation_record(self) -> dict[str, object] | None:
@@ -221,6 +247,7 @@ class System:
 
     def clear_marker(self) -> None:
         self.remove(self.marker())
+        self.remove(self.guard_marker())
 
     def mode(self, path: Path, value: int) -> None:
         if stat.S_IMODE(path.stat().st_mode) != value:
@@ -612,6 +639,9 @@ def install(system: System, bundle: Path) -> None:
         system.mode(path, mode)
     system.owner(system.p.etc, "root", USER)
     system.owner(system.p.state)
+    system.p.tls_root.mkdir(parents=True, exist_ok=True, mode=0o750)
+    system.owner(system.p.tls_root, "root", USER)
+    system.mode(system.p.tls_root, 0o750)
     if dest.exists():
         if (dest / "DIGEST").read_text().strip() != digest:
             raise DeployError("El nombre de versión ya existe con otro contenido.")
@@ -774,15 +804,17 @@ def prepare_tls_generation(system: System, cert_data: bytes, key_data: bytes) ->
     system.owner(system.p.tls_root, "root", USER)
     generation = system.p.tls_root / f"gen-{time.time_ns():x}"
     generation.mkdir(mode=0o770)
-    # mkdir applies umask 022, so explicitly grant the service group staging access.
-    system.mode(generation, 0o770)
+    # Keep the generation non-writable to the service account throughout creation.
+    system.mode(generation, 0o700)
     system.owner(generation, "root", USER)
     chain = generation / "fullchain.pem"
     key = generation / "server-key.pem"
     try:
         system.write(chain, cert_data, 0o640)
         system.owner(chain, "root", USER)
-        copy_private_key_to(system, key, key_data)
+        system.write(key, key_data, 0o640)
+        system.mode(key, 0o600)
+        system.owner(key, USER, USER)
         system.mode(generation, 0o750)
         system.fsync_dir(generation)
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(str(chain), str(key))
@@ -865,7 +897,10 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
     path = system.p.etc / "network.env"
     old_network = system.read(path)
     previous_network = system.p.deploy / "tls-previous-network.env"
-    was_active = system.active()
+    was_active = (
+        system.recovered_was_active if system.recovered_was_active is not None else system.active()
+    )
+    system.recovered_was_active = None
     content = "".join(f"{name}={value}\n" for name, value in requested.items()).encode()
     system.write(previous_network, old_network, 0o600)
     old_pair = tls_previous_pair(system, old_network)
@@ -906,8 +941,9 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
             system.health(path)
             ensure_serving_certificate(system, path, system.p.tls_chain)
         system.remove(previous_network)
-        prune_tls_generations(system, new_generation.name)
+        remove_legacy_tls_files(system)
         system.clear_marker()
+        prune_tls_generations(system, new_generation.name)
     except BaseException as original_error:
         recovery_errors: list[str] = []
         try:
@@ -931,12 +967,13 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
                 recovery_errors.append(f"No se recuperó el servicio anterior: {restart_error}")
         if recovery_errors:
             raise DeployError(
-                f"Falló la configuración TLS ({original_error}). La recuperación también falló: "
+                f"Falló la configuración TLS ({original_error}). La recuperación también falló; "
+                f"ejecute el comando `start`: "
                 f"{'; '.join(recovery_errors)}. Revise `status` y el journal del servicio."
             ) from original_error
         system.remove(previous_network)
-        prune_tls_generations(system, old_target)
         system.clear_marker()
+        prune_tls_generations(system, old_target)
         raise
 
 
@@ -1095,28 +1132,20 @@ def validate_public_certificate(system: System, cert: Path, key: Path) -> None:
         raise DeployError("El certificado no corresponde a la clave privada indicada.")
 
 
-def copy_private_key_to(system: System, target: Path, key_data: bytes) -> None:
-    if not key_data:
-        raise DeployError("La clave TLS está vacía.")
-    script = (
-        "import os,sys,tempfile\n"
-        "target=sys.argv[1]\n"
-        "fd,tmp=tempfile.mkstemp(prefix='.tls-key-',dir=os.path.dirname(target))\n"
-        "try:\n"
-        " with os.fdopen(fd,'wb') as stream:\n"
-        "  stream.write(sys.stdin.buffer.read()); stream.flush(); os.fsync(stream.fileno())\n"
-        " os.chmod(tmp,0o600)\n"
-        " os.replace(tmp,target)\n"
-        " dfd=os.open(os.path.dirname(target),os.O_RDONLY|getattr(os,'O_DIRECTORY',0))\n"
-        " try: os.fsync(dfd)\n"
-        " finally: os.close(dfd)\n"
-        "finally:\n"
-        " if os.path.exists(tmp): os.unlink(tmp)\n"
-    )
-    system.run(
-        ["runuser", "-u", USER, "--", "python3", "-I", "-c", script, str(target)],
-        input_data=key_data,
-    )
+def remove_legacy_tls_files(system: System) -> None:
+    legacy_key = system.p.state / "mcp-server-key.pem"
+    previous_key = system.p.deploy / "tls-previous-key.pem"
+    for key in (legacy_key, previous_key):
+        if key.is_file():
+            system.write(key, b"\0" * key.stat().st_size, 0o600)
+    for path in (
+        system.p.etc / "mcp-fullchain.pem",
+        system.p.state / "tls",
+        legacy_key,
+        system.p.deploy / "tls-previous-fullchain.pem",
+        previous_key,
+    ):
+        system.remove(path)
 
 
 def ensure_serving_certificate(system: System, env_file: Path, cert: Path) -> None:
@@ -1536,6 +1565,9 @@ def status(system: System) -> None:
         except (DeployError, ValueError):
             last_backup = "unavailable"
     sys.stdout.write(f"service={'active' if active else 'stopped'}\n")
+    sys.stdout.write(
+        f"tls-root={system.p.tls_root}\ntls-chain={system.p.tls_chain}\ntls-key={system.p.tls_key}\n"
+    )
     sys.stdout.write(f"unit={unit}\nhealth={health}\nisolation={isolation}\n")
     sys.stdout.write(f"last backup={last_backup}\n")
     network = parse_env(system.read(system.p.etc / "network.env"))
@@ -1554,7 +1586,7 @@ def status(system: System) -> None:
     sys.stdout.write(
         f"release={current.resolve() if current.exists() else 'none'}\nprocess={running}\n"
     )
-    marker = system.read(system.marker())
+    marker = system.read(system.marker()) or system.read(system.p.etc / "operation-interrupted")
     sys.stdout.write(f"interrupted={marker.decode().strip() if marker else 'no'}\n")
     rollback = system.read(system.p.deploy / "rollback.json")
     if rollback:
@@ -1610,16 +1642,21 @@ def recover_interrupted(system: System, command: str) -> None:
         if isinstance(generation_name, str) and re.fullmatch(r"gen-[0-9a-f]+", generation_name):
             generation = system.p.tls_root / generation_name
             if not generation.is_dir():
-                raise DeployError("No existe la generación TLS previa para recuperar.")
+                raise DeployError(
+                    "No existe la generación TLS previa para recuperar; revise el servicio con "
+                    "el comando `start`."
+                )
             system.replace_link(system.p.tls_current, generation)
         elif record.get("previous") == "loopback":
             system.remove(system.p.tls_current)
         else:
-            raise DeployError("No existe el par TLS previo para recuperar la operación.")
+            raise DeployError(
+                "No existe el par TLS previo para recuperar la operación; revise el servicio "
+                "con el comando `start`."
+            )
         if previous_network.is_file():
             system.write(network, system.read(previous_network), 0o600)
-        # A retry of configure-public-tls continues below with the operator's
-        # PEMs. Do not restart an expired previous certificate before that retry.
+        system.recovered_was_active = was_active if command == "configure-public-tls" else None
         if was_active and command != "configure-public-tls":
             system.mark(
                 "configure-public-tls",
@@ -1629,15 +1666,22 @@ def recover_interrupted(system: System, command: str) -> None:
                 backup=backup if isinstance(backup, dict) else None,
             )
             reset_failed_if_needed(system)
-            system.run(["systemctl", "restart", SERVICE])
-            system.health(network)
-            if parse_env(system.read(network)).get("MCP_TLS_CERT_FILE"):
-                ensure_serving_certificate(
-                    system, network, Path(parse_env(system.read(network))["MCP_TLS_CERT_FILE"])
-                )
+            try:
+                system.run(["systemctl", "start", SERVICE])
+                system.health(network)
+                restored_values = parse_env(system.read(network))
+                if restored_values.get("MCP_TLS_CERT_FILE"):
+                    ensure_serving_certificate(
+                        system, network, Path(restored_values["MCP_TLS_CERT_FILE"])
+                    )
+            except (DeployError, OSError) as exc:
+                raise DeployError(
+                    "No se pudo recuperar y verificar el servicio; ejecute el comando `start`: "
+                    f"{exc}"
+                ) from exc
         system.remove(previous_network)
-        prune_tls_generations(system, generation_name if isinstance(generation_name, str) else None)
         system.clear_marker()
+        prune_tls_generations(system, generation_name if isinstance(generation_name, str) else None)
         return
     if operation == "set-network":
         saved_network = backup_value.get("network") if isinstance(backup_value, dict) else None
@@ -1709,6 +1753,7 @@ def uninstall(system: System, yes: bool) -> None:
     if system.p.unit.exists():
         system.run(["systemctl", "disable", "--now", SERVICE])
     remove_private_key(system)
+    remove_legacy_tls_files(system)
     system.write(
         system.p.etc / "network.env",
         b"MCP_BIND=127.0.0.1\nMCP_PORT=8765\n",
@@ -1745,14 +1790,47 @@ def uninstall(system: System, yes: bool) -> None:
 
 
 def boot_guard(system: System) -> None:
-    record = system.operation_record()
+    interrupted = bool(system.read(system.p.etc / "operation-interrupted"))
     authorized_pid = system.read(START_TOKEN).decode(errors="ignore").strip()
-    authorized = authorized_pid.isdigit() and Path(f"/proc/{authorized_pid}").exists()
-    if record is not None and not authorized:
-        sys.stderr.write(
-            "MCP detenido: hay una operación interrumpida; repita el comando de despliegue.\n"
+    fields = authorized_pid.split(":", maxsplit=2)
+    authorized = False
+    nonce: str | None = None
+    authorization_failure = "missing"
+    if (
+        len(fields) == 3
+        and fields[0].isdigit()
+        and fields[1].isdigit()
+        and re.fullmatch(r"[0-9a-f]{32}", fields[2])
+    ):
+        age = (time.time_ns() - int(fields[1])) / 1_000_000_000
+        if 0 <= age <= 120:
+            try:
+                os.kill(int(fields[0]), 0)
+                authorized = True
+                nonce = fields[2]
+            except PermissionError:
+                authorized = True
+                nonce = fields[2]
+            except ProcessLookupError:
+                authorization_failure = "process-not-running"
+        else:
+            authorization_failure = "expired"
+    elif authorized_pid:
+        authorization_failure = "invalid"
+    if interrupted and not authorized:
+        raise BootGuardDenied(
+            "La operación interrumpida requiere recuperación antes de iniciar "
+            f"(start authorization: {authorization_failure})."
         )
-        raise DeployError("La operación interrumpida requiere recuperación antes de iniciar.")
+    if nonce is not None:
+        acknowledgement = system.p.state / f"boot-guard-{nonce}"
+        system.write(acknowledgement, b"authorized\n", 0o600)
+
+
+def guarded_run(system: System) -> None:
+    boot_guard(system)
+    executable = system.p.base / "current/venv/bin/miautrix-itflow-mcp"
+    os.execv(str(executable), [str(executable), "run"])  # noqa: S606 -- fixed in-tree executable.
 
 
 def dispatch(system: System, args: argparse.Namespace) -> None:
@@ -1780,6 +1858,8 @@ def dispatch(system: System, args: argparse.Namespace) -> None:
         uninstall(system, args.yes)
     elif args.command == "boot-guard":
         boot_guard(system)
+    elif args.command == "guarded-run":
+        guarded_run(system)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1794,6 +1874,7 @@ def parser() -> argparse.ArgumentParser:
         "check",
         "clear-interrupted",
         "boot-guard",
+        "guarded-run",
     ):
         commands.add_parser(name)
     p = commands.add_parser("install")
@@ -1845,7 +1926,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with system.lock():
                 system.clear_marker()
             return 0
-        if mutating or args.command in {"check", "boot-guard"}:
+        if mutating or args.command == "check":
             require_root(system)
         if mutating:
             if args.command == "install":
@@ -1916,6 +1997,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if mutating and args.command in {"install", "upgrade", "rollback", "uninstall"}:
                 system.clear_marker()
         return 0
+    except BootGuardDenied as exc:
+        sys.stderr.write(f"mcp_deploy: {exc}\n")
+        return 78
     except (DeployError, OSError, ValueError, KeyboardInterrupt) as exc:
         sys.stderr.write(f"mcp_deploy: {exc}\n")
         return 1

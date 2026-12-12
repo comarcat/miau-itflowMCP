@@ -18,10 +18,12 @@ sys.path.insert(0, str(ROOT))
 from deploy.database_helper import _HASH_CHUNK_SIZE, _sha256_file  # noqa: E402
 from deploy.database_helper import _parser as database_helper_parser  # noqa: E402
 from deploy.mcp_deploy import (  # noqa: E402
+    BootGuardDenied,
     DeployError,
     Paths,
     System,
     backup,
+    boot_guard,
     isolation_paths,
     parse_env,
     parser,
@@ -75,6 +77,32 @@ def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
         parse_env(b"MCP_BIND=$(touch /tmp/no)\n")
 
 
+def test_boot_guard_denies_interrupted_start_but_allows_deployer_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deploy import mcp_deploy
+
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "operation-interrupted").write_text("interrupted\n")
+    token = tmp_path / "start.pid"
+    monkeypatch.setattr(mcp_deploy, "START_TOKEN", token)
+    system = System(Paths(etc=etc, state=tmp_path / "state"))
+    monkeypatch.setattr(system, "fsync_dir", lambda path: None)
+
+    with pytest.raises(BootGuardDenied):
+        boot_guard(system)
+
+    nonce = "a" * 32
+    token.write_text(f"{os.getpid()}:{mcp_deploy.time.time_ns()}:{nonce}\n")
+    boot_guard(system)
+    assert (system.p.state / f"boot-guard-{nonce}").is_file()
+
+    token.write_text(f"{os.getpid()}:{mcp_deploy.time.time_ns() - 121_000_000_000}:{nonce}\n")
+    with pytest.raises(BootGuardDenied):
+        boot_guard(system)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="server isolation paths are POSIX paths")
 def test_isolation_paths_positive_control_and_release_unit_render(tmp_path: Path) -> None:
     config = tmp_path / "itflow/config.php"
@@ -104,6 +132,10 @@ def test_isolation_paths_positive_control_and_release_unit_render(tmp_path: Path
     assert isolation_paths(System(paths), raw) == (str(config), str(uploads), str(sockets))
     rendered = release_unit(System(paths), release).decode()
     assert f"InaccessiblePaths={config} {uploads} {sockets}" in rendered
+    assert Paths(etc=tmp_path / "etc", state=tmp_path / "state").tls_root == tmp_path / "etc/tls"
+    unit_template = (ROOT / "deploy/assemble-release.sh").read_text()
+    assert "RestartPreventExitStatus=78" in unit_template
+    assert "ExecStart=/usr/bin/python3 -I" in unit_template and "guarded-run" in unit_template
     config.unlink()
     with pytest.raises(DeployError):
         isolation_paths(System(paths), raw)
@@ -210,6 +242,7 @@ def test_cli_subcommands_and_arguments_parse() -> None:
         ["status"],
         ["backup"],
         ["check"],
+        ["guarded-run"],
         ["preflight"],
         ["uninstall", "--yes"],
         [

@@ -24,7 +24,7 @@ SERVICE_USER=miautrix-itflow-mcp
 BASE=/opt/miautrix-itflow-mcp
 ETC=/etc/miautrix-itflow-mcp
 STATE=/var/lib/miautrix-itflow-mcp
-TLS_CURRENT="$STATE/tls/current"
+TLS_CURRENT="$ETC/tls/current"
 DEPLOY_STATE=/var/lib/miautrix-itflow-mcp-deploy
 UNIT=/etc/systemd/system/miautrix-itflow-mcp.service
 FIXTURE=/var/www/itflow
@@ -166,7 +166,55 @@ PY
 python3 -I "$DEPLOYER" check
 echo "PASS service-user check rejects invalid configuration and accepts valid configuration"
 
+# H7: follow the disposable runbook sequence with a local test CA and no real DNS.
+LAN_CIDR="$(ip -4 -o addr show dev eth0 scope global | awk '{print $4; exit}')"
+[[ -n "$LAN_CIDR" ]] || { echo "No private test interface address is available." >&2; exit 1; }
+LAN_IP="${LAN_CIDR%/*}"
+ALLOWED_SOURCES="$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$LAN_CIDR")"
+mkdir -m 0700 "$WORK/h7-pki"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/h7-pki/root.key"
+chmod 0600 "$WORK/h7-pki/root.key"
+openssl req -x509 -new -key "$WORK/h7-pki/root.key" -sha256 -days 3 \
+  -subj "/CN=Miautrix H7 disposable root" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" -out "$WORK/h7-pki/root.crt"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/h7-pki/server.key"
+chmod 0600 "$WORK/h7-pki/server.key"
+printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+  'keyUsage=critical,digitalSignature,keyEncipherment' \
+  'extendedKeyUsage=serverAuth' \
+  'subjectAltName=DNS:mcp-flow.miautrix.tech' > "$WORK/h7-pki/server.ext"
+openssl req -new -key "$WORK/h7-pki/server.key" \
+  -subj '/CN=mcp-flow.miautrix.tech' -out "$WORK/h7-pki/server.csr"
+openssl x509 -req -in "$WORK/h7-pki/server.csr" \
+  -CA "$WORK/h7-pki/root.crt" -CAkey "$WORK/h7-pki/root.key" -CAcreateserial \
+  -days 3 -sha256 -extfile "$WORK/h7-pki/server.ext" -out "$WORK/h7-pki/server.crt"
+sed -i '/[[:space:]]mcp-flow\.miautrix\.tech\([[:space:]]\|$\)/d' /etc/hosts
+printf '%s mcp-flow.miautrix.tech # temporary MCP H7 test\n' "$LAN_IP" >> /etc/hosts
+python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
+  --allowed-sources "$ALLOWED_SOURCES" --cert "$WORK/h7-pki/server.crt" \
+  --key "$WORK/h7-pki/server.key" | tee "$WORK/h7-configure.out"
+echo 'H7 configure-public-tls: exit=0'
+python3 -I "$DEPLOYER" start | tee "$WORK/h7-start.out"
+echo 'H7 start: exit=0'
+h7_response="$(curl --cacert "$WORK/h7-pki/root.crt" --fail --silent --show-error \
+  --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
+  https://mcp-flow.miautrix.tech:8765/healthz)"
+printf 'H7 trusted HTTPS response: %s\n' "$h7_response"
+[[ "$h7_response" == '{"status":"ok"}' ]]
+if curl --silent --output /dev/null --max-time 5 \
+  --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
+  https://mcp-flow.miautrix.tech:8765/healthz; then
+  echo 'H7 curl without --cacert unexpectedly trusted the disposable CA.' >&2
+  exit 1
+fi
+echo 'H7 curl without --cacert: failed as expected'
+systemctl stop miautrix-itflow-mcp.service
+python3 -I "$DEPLOYER" clear-interrupted
+python3 -I "$DEPLOYER" set-network --loopback
 python3 -I "$DEPLOYER" start
+echo 'PASS H7 clean install, TLS before first start, trusted local health and unchanged system trust'
+
 systemctl is-active --quiet miautrix-itflow-mcp.service
 [[ "$(systemctl is-enabled miautrix-itflow-mcp.service)" == "enabled" ]]
 curl --fail --silent --show-error http://127.0.0.1:8765/healthz >/dev/null
@@ -515,8 +563,37 @@ python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
 curl --cacert "$WORK/pki/test-ca.crt" --fail --silent --show-error \
   --resolve "mcp-flow.miautrix.tech:8765:$LAN_IP" \
   https://mcp-flow.miautrix.tech:8765/healthz >/dev/null
-[[ "$(stat -c '%a:%U' "$TLS_CURRENT/server-key.pem")" == "600:$SERVICE_USER" ]]
-[[ "$(stat -c '%a:%G' "$TLS_CURRENT/fullchain.pem")" == "640:$SERVICE_USER" ]]
+[[ "$(stat -c '%a:%U:%G' "$TLS_CURRENT/server-key.pem")" == "600:$SERVICE_USER:$SERVICE_USER" ]]
+[[ "$(stat -c '%a:%U:%G' "$TLS_CURRENT/fullchain.pem")" == "640:root:$SERVICE_USER" ]]
+[[ "$(stat -c '%a:%U:%G' "$ETC/tls")" == "750:root:$SERVICE_USER" ]]
+tls_generation="$(readlink -f "$TLS_CURRENT")"
+[[ "$(stat -c '%a:%U:%G' "$tls_generation")" == "750:root:$SERVICE_USER" ]]
+stat -c '%a:%U:%G %n' /etc "$ETC" "$ETC/tls" "$tls_generation" \
+  "$TLS_CURRENT/fullchain.pem" "$TLS_CURRENT/server-key.pem" | tee "$WORK/tls-permissions.log"
+if runuser -u "$SERVICE_USER" -- test -w "$ETC"; then
+  echo "Service account can write the TLS parent directory." >&2
+  exit 1
+fi
+if runuser -u "$SERVICE_USER" -- test -w /etc; then
+  echo "Service account can write /etc." >&2
+  exit 1
+fi
+runuser -u "$SERVICE_USER" -- test -r "$TLS_CURRENT/server-key.pem"
+if runuser -u "$SERVICE_USER" -- mv "$ETC/tls" "$ETC/tls-rename-probe" 2>"$WORK/tls-rename.stderr"; then
+  echo "Service account renamed the TLS tree." >&2
+  exit 1
+fi
+if runuser -u "$SERVICE_USER" -- rm "$TLS_CURRENT/server-key.pem" 2>"$WORK/tls-unlink.stderr"; then
+  echo "Service account unlinked its TLS key." >&2
+  exit 1
+fi
+if runuser -u "$SERVICE_USER" -- sh -c 'printf replacement > "$(dirname "$1")/.key-replacement-probe" && mv "$(dirname "$1")/.key-replacement-probe" "$1"' sh "$TLS_CURRENT/server-key.pem" 2>"$WORK/tls-replace.stderr"; then
+  echo "Service account replaced its TLS key." >&2
+  exit 1
+fi
+[[ -d "$ETC/tls" && -f "$TLS_CURRENT/server-key.pem" ]]
+echo 'TLS write checks as service account: ETC=denied /etc=denied tls-rename=denied key-unlink=denied key-replacement=denied' \
+  | tee "$WORK/tls-write-check.log"
 grep -q '^MCP_ALLOWED_HOSTS=mcp-flow.miautrix.tech$' "$ETC/network.env"
 runuser -u "$SERVICE_USER" -- test ! -r "$WORK/pki/test-ca.key"
 
@@ -675,6 +752,33 @@ python3 -I "$DEPLOYER" configure-public-tls --bind "$LAN_IP" \
 [[ ! -e /var/lib/miautrix-itflow-mcp-deploy/interrupted.json ]]
 echo "PASS set-network TLS listener converted to public TLS on the retry"
 
+# H4: the boot guard's dedicated status must prevent systemd restart retries.
+systemctl stop miautrix-itflow-mcp.service
+systemctl reset-failed miautrix-itflow-mcp.service
+cat > /var/lib/miautrix-itflow-mcp-deploy/interrupted.json <<'JSON'
+{"operation":"set-network","previous":"network","was_active":false,"backup":{"network":""}}
+JSON
+printf 'interrupted\n' > "$ETC/operation-interrupted"
+chmod 0644 "$ETC/operation-interrupted"
+systemctl start miautrix-itflow-mcp.service > "$WORK/boot-guard-start.log" 2>&1 || true
+boot_state=activating
+for attempt in {1..20}; do
+  boot_state="$(systemctl show --property=ActiveState --value miautrix-itflow-mcp.service)"
+  [[ "$boot_state" == failed ]] && break
+  sleep 0.1
+done
+boot_restarts="$(systemctl show --property=NRestarts --value miautrix-itflow-mcp.service)"
+boot_result="$(systemctl show --property=Result --value miautrix-itflow-mcp.service)"
+[[ "$boot_state" == failed && "$boot_restarts" == 0 && "$boot_result" == exit-code ]]
+boot_denials="$(journalctl -u miautrix-itflow-mcp.service -n 12 --no-pager \
+  | grep -Fc 'La operación interrumpida requiere recuperación antes de iniciar')"
+[[ "$boot_denials" == 1 ]]
+echo "PASS boot-guard denied once: ActiveState=$boot_state NRestarts=$boot_restarts Result=$boot_result"
+python3 -I "$DEPLOYER" clear-interrupted
+python3 -I "$DEPLOYER" start
+systemctl is-active --quiet miautrix-itflow-mcp.service
+echo 'PASS service started after clearing the interrupted test marker'
+
 listeners="$(ss -lnt | awk '$4 ~ /:8765$/ { print $4 }')"
 if grep -Eq '^(0\\.0\\.0\\.0|\\*|\\[::\\]):8765$' <<< "$listeners"; then
   echo "The D-21 listener must not bind to a wildcard address." >&2
@@ -748,7 +852,7 @@ echo "PASS uninstall failed loudly and retained the account after an injected TL
 python3 -I "$DEPLOYER" uninstall --yes
 [[ ! -e "$BASE" && ! -e "$UNIT" ]]
 [[ -f "$ETC/server.env" && -f "$STATE/operations.sqlite3" && -d "$STATE/backups" ]]
-[[ ! -e "$TLS_CURRENT" && ! -e "$STATE/tls" ]]
+[[ ! -e "$TLS_CURRENT" && ! -e "$ETC/tls" && ! -e "$STATE/tls" ]]
 [[ ! -e /var/lib/miautrix-itflow-mcp-deploy/tls-previous-key.pem ]]
 echo "PASS uninstall stopped and removed the service while preserving configuration and backups"
 rm -rf -- "$ETC" "$STATE" /var/lib/miautrix-itflow-mcp-deploy /usr/local/lib/miautrix-itflow-mcp
