@@ -354,13 +354,23 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py sta
 **Debe aparecer:** release nueva, servicio activo, health e aislamiento correctos. El servicio detenido antes del upgrade queda detenido. Si el comando falla, revisa el resumen de recuperación y `status`; no cambies symlinks ni unit manualmente.
 
 > **No confíe solo en el código de salida del `upgrade`: ejecute `status` después, siempre.**
-> Está medido que `upgrade` puede devolver 0 dejando detenido un servicio que estaba activo
-> (ERR-040). `status` no lo oculta: dice `service=stopped` y `health=not checked`. Si eso ocurre,
-> un solo `start` lo recupera y no hay pérdida de datos.
+> `status` consulta el estado real; el resumen del `upgrade` puede citar una muestra anterior.
 >
-> El upgrade nominal interrumpe el oyente **entre 1,94 y 1,96 segundos**, medido con sondas cada
-> 100 ms por la revisión de la ronda 9. Si la interrupción dura mucho más, algo va mal.
-
+> Lo que está medido hoy, con el instalador de la ronda 10:
+>
+> | | |
+> |---|---|
+> | Interrupción del oyente en un upgrade nominal | **1,80 s**, sondas de 100 ms |
+> | Ciclos de upgrade y rollback con la unidad activa al final | 20 de 20 |
+> | Defecto abierto | al **repetir el mismo bundle**, el resumen puede anunciar `servicio=detenido` con el servicio en realidad activo y sirviendo (ERR-041) |
+>
+> Ese defecto abierto es un mensaje equivocado, no una caída: el servicio sigue arriba. Si lo
+> ve, confirme con `status`, que sí dice la verdad. Un `start` de más no hace daño.
+>
+> Antecedente, ya corregido y conservado aquí porque explica por qué existe esta advertencia:
+> hasta la ronda 9 el `upgrade` podía devolver 0 dejando **realmente** detenido un servicio que
+> estaba activo (ERR-040), y hasta la ronda 10 una reversión podía podar la generación TLS que
+> acababa de restaurar (ERR-039). Los dos están cerrados y verificados.
 
 Para volver a la versión anterior:
 
