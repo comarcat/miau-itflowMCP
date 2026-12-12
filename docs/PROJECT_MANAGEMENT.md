@@ -211,4 +211,30 @@ Requiere UAT aceptado, entregables de la sección 10 completos, errores crítico
 
 ### Lecciones aprendidas
 
-_Sin entradas._
+**L-01 · Las pruebas no probaban lo instalado.** ERR-051 sobrevivio a 1079 pruebas, a `mypy
+--strict`, a dos lanzamientos y a una instalacion en produccion, y murio en el primer minuto de
+uso real con escritura habilitada. No faltaban pruebas: faltaba que probaran el cableado que
+produccion usa. La suite construia un `OperationRunner` desnudo y produccion siempre envuelve con
+`C15Runner`, y un `cast(Any, ...)` le quitaba a mypy la unica oportunidad de verlo. El arreglo que
+importa no es el metodo que faltaba, es que el fixture ahora cablea como `__main__` y que una
+prueba compara el protocolo completo contra cada implementacion.
+
+**L-02 · Lo que parecia un defecto era configuracion, y lo que parecia configuracion era el
+defecto mas grave.** El listado vacio de clientes, que abrio toda esta tanda, era alcance mal
+puesto. Pero verificarlo descubrio ERR-049, ERR-050 y, al comprobar que el modo solo lectura
+bloquea una escritura, ERR-051. La investigacion valio mucho mas que su conclusion.
+
+**L-03 · Un silencio puede ser una garantia, y la respuesta correcta no es romperlo.** El primer
+arreglo de ERR-049 agrego un aviso al listado y cuatro pruebas de garantias compartidas lo
+rechazaron: la salida tiene que ser identica byte a byte exista o no una fila oculta. El
+diagnostico se movio a `itflow_health`, que informa el alcance propio del llamante sin que el
+listado insinue nada.
+
+**L-04 · Reachable y authorized son hechos distintos.** ERR-050: ITFlow respondia, luego el health
+decia sano, aunque hubiera rechazado cada lectura. Una clave vencida se leia como un ITFlow en
+buen estado. Importa pronto: la API key en uso expira el 2026-12-31.
+
+**L-05 · La atribucion en ITFlow no pasa por la identidad del MCP.** Medido en el log de ITFlow:
+toda escritura aparece como el usuario dueno de la API key, y el nombre de la identidad MCP vive
+solo en la auditoria del MCP. Son dos capas y hacen falta las dos. No es un defecto del servidor;
+es una capa que la definicion nunca describio.
