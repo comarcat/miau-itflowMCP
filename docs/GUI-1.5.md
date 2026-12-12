@@ -183,6 +183,43 @@ restablecer la contraseña y rotar las keys. Reglas que no se negocian:
 - Restablecer una contraseña **cierra todas las sesiones** de ese usuario.
 - Toda acción sobre un usuario va a `admin_audit`, con quién la hizo.
 
+## 7b. Una API key de ITFlow por identidad
+
+Añadido al alcance el 2026-12-12, por D-44.
+
+Hoy el servidor usa **una sola key de ITFlow para todo el proceso**: `client.py` la revela una vez
+y entra en las cabeceras por defecto del cliente httpx al construirlo, y los métodos del puerto
+`ITFlowApi` no reciben la identidad, así que no existe un punto donde elegir otra. La consecuencia
+está medida en ITFlow: toda escritura aparece como el usuario dueño de esa key. El log de ITFlow
+dice `via API (Code)` con `log_user_id = 1`, y `ticket_replies.ticket_reply_by` llevará ese mismo
+usuario en cada entrada de tiempo. **El nombre de la identidad MCP nunca llega a ITFlow**; vive
+solo en la tabla de auditoría del MCP. Son dos capas y hacen falta las dos: la auditoría del MCP
+dice qué agente llamó, el usuario de ITFlow dice qué aparece firmado dentro de ITFlow.
+
+ITFlow soporta la otra mitad de forma nativa: `users.user_service_account` marca una cuenta de
+servicio —no toma asiento del límite de agentes, no puede iniciar sesión en el navegador, y
+desaparece de los selectores y de los correos de alerta— y el formulario de API key emite la key
+«acting as» otro agente, sin iniciar sesión como él.
+
+Lo que 1.5 debe poder guardar: una key de ITFlow **opcional y cifrada por identidad**, con el mismo
+sobre y el mismo AAD que el resto de los secretos recuperables. `null` significa «usar la key del
+proceso», que mantiene el comportamiento actual exacto y hace fiel la migración, porque
+`identities.toml` no tiene ese campo y toda fila migrada empieza en `null`. La key del proceso
+sigue en `server.env` como valor por defecto.
+
+Tres cosas que esto arrastra y que aún no están resueltas:
+
+| Arrastre | Por qué importa |
+|---|---|
+| Un cliente httpx por key | La garantía de **no reintentar un POST** y los timeouts son hoy por cliente, no por llamada |
+| `itflow_health` pasa a ser por identidad | «ITFlow autorizó» y la fecha de expiración dejan de ser un hecho del proceso, y una identidad no debe aprender nada de la key de otra |
+| El rol de ITFlow de cada key | Una key por agente permite un rol más estrecho, que sería un segundo techo independiente de nuestra política. La key actual es **Administrador** y expira el **2026-12-31** |
+
+**Rechazado:** un proceso MCP por agente, que lo resolvería sin tocar código. `storage/database.py`
+toma un `fcntl.flock` exclusivo durante toda la vida del proceso, así que tres procesos no pueden
+compartir `operations.sqlite3`. Harían falta tres bases, y fragmentar la auditoría en tres ficheros
+para comprar atribución es un mal cambio.
+
 ## 8. Recargar, no reiniciar — y no volver atrás
 
 El owner pidió administración completa «desde el navegador», lo que incluiría reiniciar el servicio.

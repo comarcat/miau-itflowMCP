@@ -27,24 +27,24 @@ Ya cubierta por la suite automática; usted no la ejecuta a mano. Solo registre 
 Entrada: MCP instalado con `MCP_READ_ONLY=true`, allowlists revisadas, ITFlow 26.12.9.
 **Ninguna mutación en esta etapa.** Si algo intenta escribir, deténgase.
 
-- [ ] **A01 · Conexión y descubrimiento** — un cliente aprobado lista las herramientas y
+- [x] **A01 · Conexión y descubrimiento** — un cliente aprobado lista las herramientas y
   hace lecturas autorizadas; en la salida no aparece ningún secreto
   - Evidencia: `_________________________________________________`
-- [ ] **A12 · Seguridad de lectura** — acceso cruzado a otro cliente o proyecto rechazado,
+- [x] **A12 · Seguridad de lectura** — acceso cruzado a otro cliente o proyecto rechazado,
   y las herramientas prohibidas no están disponibles
   - Evidencia: `_________________________________________________`
-- [ ] **LAN-1 · TLS válido** — con la raíz Origin confiada **solo en el proceso cliente**,
+- [x] **LAN-1 · TLS válido** — con la raíz Origin confiada **solo en el proceso cliente**,
   `https://mcp-flow.miautrix.tech:8765/healthz` responde `{"status":"ok"}`
   - Evidencia: `_________________________________________________`
-- [ ] **LAN-1b · La raíz no quedó global** — el mismo `curl` **sin** `--cacert` falla con
+- [x] **LAN-1b · La raíz no quedó global** — el mismo `curl` **sin** `--cacert` falla con
   código 60. Que falle es la prueba de que no amplió la confianza del equipo
   - Evidencia: `_________________________________________________`
-- [ ] **LAN-2 · Sin token** — una solicitud a `/mcp` sin bearer devuelve **401**
+- [x] **LAN-2 · Sin token** — una solicitud a `/mcp` sin bearer devuelve **401**
   - Evidencia: `_________________________________________________`
-- [ ] **LAN-3 · Origen no permitido** — desde una IP fuera de `MCP_ALLOWED_SOURCES`, con
+- [x] **LAN-3 · Origen no permitido** — desde una IP fuera de `MCP_ALLOWED_SOURCES`, con
   token válido, devuelve **403**
   - Evidencia: `_________________________________________________`
-- [ ] **LAN-4 · Escucha acotada** — `sudo ss -lntp` muestra el puerto 8765 en la IP
+- [x] **LAN-4 · Escucha acotada** — `sudo ss -lntp` muestra el puerto 8765 en la IP
   explícita; **no** en `0.0.0.0` ni `[::]`
   - Evidencia: `_________________________________________________`
 
@@ -74,7 +74,7 @@ Nada de esta etapa lo hace el MCP. Es su respaldo y su autorización.
 Ventana autorizada, identidades limitadas al proyecto piloto, sin contactos. Verifique
 cada escritura **leyéndola en la UI de ITFlow**, no en la respuesta del MCP.
 
-- [ ] **A02 · Proyecto** — proyecto piloto visible en la UI, alcance y fechas correctos
+- [x] **A02 · Proyecto** — proyecto piloto visible en la UI, alcance y fechas correctos
   - ID en ITFlow: `__________` · Captura: `__________`
 - [ ] **A03 · WBS y tareas** — dos tickets vinculados y tareas en orden, visibles
   - IDs: `__________` · Captura: `__________`
