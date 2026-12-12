@@ -150,7 +150,7 @@ Cubre A08 y A18.
 - [x] Suite completa en verde sobre el árbol fusionado el 2026-12-12: 1071 pasadas, 17 omitidas; ruff, formato y mypy limpios
 - [x] Licencia AGPL-3.0-or-later (D-22), avisos de terceros verificados desde los metadatos instalados y sección de licencia en el README
 - [x] `PROJECT.md`, `LICENSE` y `THIRD-PARTY-NOTICES.md`
-- [ ] Entregables de la sección 10 que faltan: wheel, ZIP fuente, checksums, release notes
+- [x] Entregables de la sección 10: wheel, sdist, ZIP fuente, `SHA256SUMS` verificado y `docs/RELEASE-NOTES.md` (2026-12-12, `2e966ef`). Los binarios quedan en `dist/release/`, fuera de git
 
 ### 3.2 Instalación de pruebas
 No hay sandbox de ITFlow: se aplica D-08.
