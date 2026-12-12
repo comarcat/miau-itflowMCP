@@ -45,7 +45,8 @@ openssl x509 -req -in "$WORK/server.csr" -CA /root/r10/tls/ca.crt \
   -extfile "$WORK/server.ext" -out "$WORK/server.crt" >/dev/null 2>&1
 
 set +e
-python3 -B -I - "$DEPLOYER" "$IP" "$WORK/server.crt" "$WORK/server.key" 2>"$WORK/python.stderr" <<'PY'
+python3 -B -I - "$DEPLOYER" "$IP" "$WORK/server.crt" "$WORK/server.key" \
+  >"$WORK/python.stdout" 2>"$WORK/python.stderr" <<'PY'
 import hashlib
 import importlib.util
 import sys
@@ -95,6 +96,8 @@ assert hashlib.sha256((restored / "server-key.pem").read_bytes()).hexdigest() ==
 generations_after = {path.name for path in system.p.tls_root.iterdir() if path.is_dir()}
 assert generations_after <= generations_before | {restored.name}, "failed new generation was retained"
 assert restored.name not in generations_before, "rollback target should be a restored generation copy"
+if __import__("os").environ.get("R12_INJECT_ASSERTION_FAILURE") == "1":
+    raise AssertionError("injected harness assertion failure")
 print("C1 configure-public-tls propagated the first post-probe failure; previous TLS pair restored")
 raise SystemExit(command_status)
 PY
@@ -112,6 +115,11 @@ grep -F "injected first verification failure after healthy probe" "$WORK/python.
   echo "The expected injected verification failure was not reported by the deployer." >&2
   exit 1
 }
+grep -F "C1 configure-public-tls propagated the first post-probe failure; previous TLS pair restored" \
+  "$WORK/python.stdout" >/dev/null || {
+    echo "The Python verification assertions did not all complete successfully." >&2
+    exit 1
+  }
 echo "C1 configure-public-tls command exit=$command_status (expected nonzero)"
 
 systemctl restart "$SERVICE"

@@ -1512,6 +1512,12 @@ def upgrade(system: System, bundle: Path, was_active: bool | None = None) -> Non
             )
         if service_active:
             system.health(system.p.etc / "network.env")
+        service_active = system.active()
+        if service_active != was_active:
+            raise DeployError(
+                "Tras comprobar la salud, el estado real del servicio no coincide "
+                "con la intención del upgrade."
+            )
         sys.stdout.write(
             f"Upgrade completado: {current.name}; "
             f"servicio={'activo' if service_active else 'detenido'}.\n"
@@ -1574,8 +1580,14 @@ def upgrade(system: System, bundle: Path, was_active: bool | None = None) -> Non
             raise recovery_failure(system, f"Falló la actualización ({exc})", errors) from exc
         system.clear_marker()
         raise
+    service_active = system.active()
+    if service_active != was_active:
+        raise DeployError(
+            "Tras comprobar la salud, el estado real del servicio no coincide "
+            "con la intención del upgrade."
+        )
     sys.stdout.write(
-        f"Upgrade completado: {new.name}; servicio={'activo' if was_active else 'detenido'}.\n"
+        f"Upgrade completado: {new.name}; servicio={'activo' if service_active else 'detenido'}.\n"
     )
 
 

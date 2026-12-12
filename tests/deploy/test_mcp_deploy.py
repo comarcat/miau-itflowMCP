@@ -201,12 +201,54 @@ def test_same_bundle_upgrade_reports_actual_state_and_rejects_intent_mismatch(
         upgrade(system, bundle, was_active=False)
     assert not health_calls
 
-    monkeypatch.setattr(system, "active", lambda: True)
+    states = iter([True, True, True])
+    monkeypatch.setattr(system, "active", lambda: next(states))
     upgrade(system, bundle, was_active=True)
     assert health_calls == [etc / "network.env"]
     assert capsys.readouterr().out.strip() == (
         f"Upgrade completado: {release.name}; servicio=activo."
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="deployment symlinks are POSIX paths")
+def test_same_bundle_upgrade_rechecks_service_after_health_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deploy import mcp_deploy
+
+    base = tmp_path / "opt"
+    release = base / "releases" / "release-0123456789abcdef"
+    release.mkdir(parents=True)
+    (base / "current").symlink_to(release)
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    unit = tmp_path / "unit.service"
+    unit.write_bytes(b"unit")
+    system = System(Paths(base=base, etc=etc, unit=unit))
+    bundle = tmp_path / "bundle"
+    monkeypatch.setattr(mcp_deploy, "require_root", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "install", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(mcp_deploy, "verify_bundle", lambda _bundle: "digest")
+    monkeypatch.setattr(mcp_deploy, "release_name", lambda *_args: release.name)
+    monkeypatch.setattr(mcp_deploy, "bundle_schema", lambda _bundle: 4)
+    monkeypatch.setattr(mcp_deploy, "database_helper", lambda *_args: {"schema": 4})
+    monkeypatch.setattr(mcp_deploy, "release_unit", lambda *_args: b"unit")
+    monkeypatch.setattr(
+        system,
+        "run",
+        lambda argv, **_kwargs: subprocess.CompletedProcess(
+            argv, 0, str(unit).encode() if "FragmentPath" in argv[2] else b"no"
+        ),
+    )
+    states = iter([True, False])
+    monkeypatch.setattr(system, "active", lambda: next(states))
+    health_calls: list[Path] = []
+    monkeypatch.setattr(system, "health", lambda path: health_calls.append(path))
+
+    with pytest.raises(DeployError, match="Tras comprobar la salud"):
+        upgrade(system, bundle, was_active=True)
+    assert health_calls == [etc / "network.env"]
+    assert "Upgrade completado" not in capsys.readouterr().out
 
 
 def test_start_cli_does_not_recover_other_pending_operation_before_health_check(

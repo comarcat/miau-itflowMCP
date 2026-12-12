@@ -76,9 +76,9 @@ def transition(module, bundle: Path, *, start_after_schema: bool) -> tuple[int, 
     original_database_helper = module.database_helper
     triggered = False
 
-    def database_helper(system, release, mode, database):
+    def database_helper(system, release, mode, database, *args):
         nonlocal triggered
-        result = original_database_helper(system, release, mode, database)
+        result = original_database_helper(system, release, mode, database, *args)
         if mode == "schema" and not triggered:
             triggered = True
             run(["systemctl", "start" if start_after_schema else "stop", SERVICE])
