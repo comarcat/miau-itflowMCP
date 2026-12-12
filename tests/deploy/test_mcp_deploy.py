@@ -367,6 +367,77 @@ def test_tls_prune_interruption_after_deleting_old_generation_keeps_confirmed_li
     assert "limpieza TLS posterior a la confirmación" in capsys.readouterr().err
 
 
+@pytest.mark.skipif(os.name == "nt", reason="TLS generations use POSIX symlinks")
+def test_tls_health_failure_rolls_back_without_pruning_previous_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deploy import mcp_deploy
+
+    paths = Paths(etc=tmp_path / "etc", state=tmp_path / "state", deploy=tmp_path / "deploy")
+    paths.etc.mkdir()
+    paths.state.mkdir()
+    paths.deploy.mkdir()
+    system = System(paths)
+    old = paths.tls_root / "gen-old"
+    old.mkdir(parents=True)
+    (old / "fullchain.pem").write_bytes(b"old cert")
+    (old / "server-key.pem").write_bytes(b"old key")
+    paths.tls_current.symlink_to(old)
+    network = paths.etc / "network.env"
+    network.write_text(
+        f"MCP_BIND=10.1.2.3\nMCP_TLS_CERT_FILE={paths.tls_chain}\nMCP_TLS_KEY_FILE={paths.tls_key}\n"
+    )
+    cert, key = tmp_path / "cert", tmp_path / "key"
+    cert.write_bytes(b"new cert")
+    key.write_bytes(b"new key")
+
+    def prepare(_system: System, cert_data: bytes, key_data: bytes) -> Path:
+        generation = paths.tls_root / "gen-new"
+        generation.mkdir(parents=True)
+        (generation / "fullchain.pem").write_bytes(cert_data)
+        (generation / "server-key.pem").write_bytes(key_data)
+        return generation
+
+    monkeypatch.setattr(mcp_deploy, "require_root", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "validate_bind_address", lambda *_args: None)
+    monkeypatch.setattr(mcp_deploy, "validate_public_certificate", lambda *_args: None)
+    monkeypatch.setattr(mcp_deploy, "prepare_tls_generation", prepare)
+    monkeypatch.setattr(mcp_deploy, "tls_previous_pair", lambda *_args: (b"old cert", b"old key"))
+    monkeypatch.setattr(mcp_deploy, "service_check", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "reset_failed_if_needed", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "ensure_serving_certificate", lambda *_args: None)
+    monkeypatch.setattr(system, "user_exists", lambda: True)
+    monkeypatch.setattr(system, "active", lambda: True)
+    monkeypatch.setattr(system, "owner", lambda *_args: None)
+    monkeypatch.setattr(system, "mode", lambda *_args: None)
+    monkeypatch.setattr(
+        system, "run", lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0, b"", b"")
+    )
+    health = iter((DeployError("first verification failed"), None, None))
+    monkeypatch.setattr(
+        system,
+        "health",
+        lambda _path: (lambda result: (_ for _ in ()).throw(result) if result else None)(
+            next(health)
+        ),
+    )
+    prune_calls: list[str | None] = []
+    monkeypatch.setattr(
+        mcp_deploy, "prune_tls_generations", lambda _system, keep: prune_calls.append(keep)
+    )
+
+    with pytest.raises(DeployError, match="first verification failed"):
+        mcp_deploy.configure_public_tls(
+            system,
+            argparse.Namespace(bind="10.1.2.3", allowed_sources="10.1.0.0/16", cert=cert, key=key),
+        )
+
+    assert paths.tls_current.resolve(strict=True) == old
+    assert (old / "fullchain.pem").is_file()
+    assert not (paths.tls_root / "gen-new").exists()
+    assert not prune_calls
+
+
 def test_deploy_migrates_schema_as_service_user_before_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

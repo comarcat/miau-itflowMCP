@@ -669,7 +669,13 @@ def reset_failed_if_needed(system: System) -> None:
         system.run(["systemctl", "reset-failed", SERVICE])
 
 
-def install(system: System, bundle: Path) -> None:
+def install(
+    system: System,
+    bundle: Path,
+    *,
+    report_prepared: bool = True,
+    service_was_active: bool | None = None,
+) -> None:
     require_root(system)
     digest = verify_bundle(bundle)
     release = release_name(bundle, digest)
@@ -778,9 +784,13 @@ def install(system: System, bundle: Path) -> None:
             record_unit_digest(system, dest, rendered_unit)
             system.run(["systemd-analyze", "verify", str(system.p.unit)])
             system.run(["systemctl", "daemon-reload"])
-    if current.is_symlink() and current.resolve() == dest and not system.active():
+    active = system.active() if service_was_active is None else service_was_active
+    if current.is_symlink() and current.resolve() == dest and not active:
         migrate_database(system, dest)
-    sys.stdout.write(f"Instalación preparada en {dest}. Revise la configuración y ejecute start.\n")
+    if report_prepared:
+        sys.stdout.write(
+            f"Instalación preparada en {dest}. Revise la configuración y ejecute start.\n"
+        )
 
 
 def set_network(system: System, args: argparse.Namespace) -> None:
@@ -1071,6 +1081,7 @@ def configure_public_tls(system: System, args: argparse.Namespace) -> None:
             ) from original_error
         system.remove(previous_network)
         system.clear_marker()
+        raise original_error
     # After the listener has been verified the new generation is authoritative.
     # Marker removal and pruning are best-effort and cannot enter rollback.
     for action in (
@@ -1454,13 +1465,14 @@ def restore_database(system: System, release: Path, name: str, digest: str) -> N
     database_helper(system, release, "restore", database_path(system), name, digest)
 
 
-def upgrade(system: System, bundle: Path) -> None:
+def upgrade(system: System, bundle: Path, was_active: bool | None = None) -> None:
     require_root(system)
-    was_active = system.active()
+    if was_active is None:
+        was_active = system.active()
     current = (system.p.base / "current").resolve()
     if not current.is_dir():
         raise DeployError("No hay una instalación actual para actualizar.")
-    install(system, bundle)
+    install(system, bundle, report_prepared=False, service_was_active=was_active)
     new = system.p.base / "releases" / release_name(bundle, verify_bundle(bundle))
     if new == current:
         unit = (
@@ -1479,9 +1491,6 @@ def upgrade(system: System, bundle: Path) -> None:
             .strip()
         )
         schema = database_helper(system, current, "schema", database_path(system)).get("schema")
-        service_state = (
-            system.run(["systemctl", "is-active", SERVICE], check=False).stdout.decode().strip()
-        )
         expected_unit = release_unit(system, current)
         if (
             not (system.p.base / "current").is_symlink()
@@ -1491,13 +1500,16 @@ def upgrade(system: System, bundle: Path) -> None:
             or unit != str(system.p.unit)
             or loaded not in {"no", ""}
             or schema != bundle_schema(bundle)
-            or (was_active and service_state != "active")
-            or (not was_active and service_state == "active")
         ):
             raise DeployError(
                 "La versión coincide, pero link, unit, schema o estado del servicio no convergen."
             )
-        sys.stdout.write("La misma versión ya está activa.\n")
+        if was_active:
+            system.health(system.p.etc / "network.env")
+        sys.stdout.write(
+            f"Upgrade completado: {current.name}; "
+            f"servicio={'activo' if was_active else 'detenido'}.\n"
+        )
         return
     if was_active:
         system.stop_and_drain(database_path(system))
@@ -1556,6 +1568,9 @@ def upgrade(system: System, bundle: Path) -> None:
             raise recovery_failure(system, f"Falló la actualización ({exc})", errors) from exc
         system.clear_marker()
         raise
+    sys.stdout.write(
+        f"Upgrade completado: {new.name}; servicio={'activo' if was_active else 'detenido'}.\n"
+    )
 
 
 def rollback_plan(
@@ -1986,7 +2001,7 @@ def dispatch(system: System, args: argparse.Namespace) -> None:
     elif args.command == "install":
         install(system, args.bundle)
     elif args.command == "upgrade":
-        upgrade(system, args.bundle)
+        upgrade(system, args.bundle, args.was_active)
     elif args.command == "set-network":
         set_network(system, args)
     elif args.command == "configure-public-tls":
@@ -2134,12 +2149,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     and (system.p.etc / "server.env").is_file()
                     and (system.p.etc / "network.env").is_file()
                 )
+                if args.command == "upgrade":
+                    args.was_active = system.active()
                 if not same_release_no_install_mutation:
+                    was_active = args.was_active if args.command == "upgrade" else system.active()
                     system.mark(
                         args.command,
                         desired=target,
                         previous=previous,
-                        was_active=system.active(),
+                        was_active=was_active,
                     )
             if args.command == "uninstall" and args.yes:
                 system.mark("uninstall", previous="installed", was_active=system.active())
