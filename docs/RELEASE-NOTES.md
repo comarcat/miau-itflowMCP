@@ -58,7 +58,13 @@ está construido** y pasa a 1.1 y 1.2.
 
 ### Artefactos
 
-Los hashes de esta versión están en `dist/release/SHA256SUMS`, junto a los tres archivos. Verifique
+| Archivo | SHA-256 |
+|---|---|
+| `miautrix_itflow_mcp-1.0.0-py3-none-any.whl` | `829e99603c0c9f01eef330c20255b101211eb262cf7408f70b8e9b7408c0bd08` |
+| `miautrix_itflow_mcp-1.0.0.tar.gz` | `0da3b4cf0c627d4a77bc89db9b543ae2039c0da9b32808a9e097df8bcb0924b0` |
+| `miautrix-itflow-mcp-1.0.0-source.zip` | `1bba4b68a941030981b6ed6f240cbe2c3e690d7674fe03bb48bd42c16493204a` |
+
+Los tres están en `dist/release/`, fuera de git, con su `SHA256SUMS`. Verifique
 con `sha256sum -c SHA256SUMS` antes de instalar. El bundle de despliegue se arma aparte con
 `deploy/assemble-release.sh`, que incluye su propio `SHA256SUMS` de 39 archivos y un archivo
 `TARGET` con la versión de Python y la arquitectura previstas.
