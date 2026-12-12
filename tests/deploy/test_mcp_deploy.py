@@ -391,11 +391,15 @@ def test_tls_health_failure_rolls_back_without_pruning_previous_generation(
     cert.write_bytes(b"new cert")
     key.write_bytes(b"new key")
 
+    prepared_generations: list[Path] = []
+
     def prepare(_system: System, cert_data: bytes, key_data: bytes) -> Path:
-        generation = paths.tls_root / "gen-new"
+        name = "gen-previous-copy" if not prepared_generations else "gen-new"
+        generation = paths.tls_root / name
         generation.mkdir(parents=True)
         (generation / "fullchain.pem").write_bytes(cert_data)
         (generation / "server-key.pem").write_bytes(key_data)
+        prepared_generations.append(generation)
         return generation
 
     monkeypatch.setattr(mcp_deploy, "require_root", lambda _system: None)
@@ -432,8 +436,9 @@ def test_tls_health_failure_rolls_back_without_pruning_previous_generation(
             argparse.Namespace(bind="10.1.2.3", allowed_sources="10.1.0.0/16", cert=cert, key=key),
         )
 
-    assert paths.tls_current.resolve(strict=True) == old
-    assert (old / "fullchain.pem").is_file()
+    restored = paths.tls_current.resolve(strict=True)
+    assert restored == paths.tls_root / "gen-previous-copy"
+    assert (restored / "fullchain.pem").is_file()
     assert not (paths.tls_root / "gen-new").exists()
     assert not prune_calls
 
