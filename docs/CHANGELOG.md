@@ -47,3 +47,9 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 - `PROJECT.md`: entregable de la sección 10 de la definición. Índice del proyecto, qué hace y qué no hace v0.1, estado y mapa de documentos.
 - Hermes no se declara cliente soportado en v0.1: A16 se valida con Claude Code y Codex (D-24).
 - `docs/UAT-CHECKLIST.md`: el plan de UAT ordenado para que el owner lo ejecute y lo marque, con las casillas de G5 y G6 y un registro de fallos.
+- El instalador de despliegue queda aceptado tras revisión independiente: `deploy/mcp_deploy.py`, `deploy/assemble-release.sh`, el arnés de pruebas en vivo y `docs/RUNBOOK.md` (1.4c).
+- El árbol TLS del servicio vive en `/etc/miautrix-itflow-mcp/tls`, con padre de root, y no en el estado escribible por la cuenta del servicio (D-25, ERR-033).
+- Las rotaciones TLS son atómicas por generación y el symlink `current` se publica con un solo `os.replace`, así que nunca existe en disco un par desparejado (1.4c).
+- Se eliminó el acuse de arranque entre instalador y servicio: la guardia compara la unidad en disco con la versión enlazada y el esquema de la base con el que espera esa versión, y `start` es idempotente (ERR-034).
+- Una reversión nunca poda la generación que acaba de restaurar, y el resumen del `upgrade` describe el estado leído después de la sonda de salud, no una muestra anterior (ERR-039, ERR-040, ERR-041).
+- Las claves privadas se sobrescriben en su propio inodo antes de desvincularlas, y el instalador no sigue enlaces ni vuelve a resolver rutas en directorios que el servicio puede cambiar (ERR-036, O_NOFOLLOW y `fstat`).
