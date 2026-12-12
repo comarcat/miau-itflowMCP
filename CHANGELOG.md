@@ -35,7 +35,11 @@ la primera instalación, **ningún intento denegado se auditaba**.
 - `docs/GUI-1.5.md`: definición del **panel de administración de la versión 1.5**, aprobada por el
   owner en sus tres ejes (administración completa, raíz del mismo hostname, formulario con sesión) y
   **sin construir**. Trae el riesgo de esa combinación escrito sin adornos, los techos que el panel
-  no podrá levantar, 20 criterios de aceptación y cuatro preguntas abiertas. Decisiones D-28 a D-34.
+  no podrá levantar y los criterios de aceptación. Reescrita el mismo día con las respuestas del
+  owner a las cuatro preguntas abiertas, que añadieron alcance: usuarios del panel además de
+  identidades MCP, configuración de ITFlow editable entera, migración de TOML a SQLite sin rollback,
+  y cifrado en reposo de los secretos recuperables. 30 criterios G01–G30. Decisiones **D-28 a D-41**,
+  con D-30 sustituida y D-33 enmendada el mismo día.
 
 ## [1.0.1] — 2026-12-12
 

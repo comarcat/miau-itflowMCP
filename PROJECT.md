@@ -41,11 +41,18 @@ reservaba «v1.0» para la estabilización después de v0.2 y v0.3. El owner dec
 Lo que la definición ponía en v0.2 y v0.3 pasa a 1.1 y 1.2; no se ha construido nada de
 eso y no se insinúa lo contrario.
 
-**1.5 tendrá panel de administración web**, decidido por el owner el 2026-12-12 (D-28). La
-definición está en [docs/GUI-1.5.md](docs/GUI-1.5.md) y **no hay nada construido**: ni una
-línea. Administrará el MCP —identidades, tokens, alcances, modo de escritura— y nunca
-editará datos de ITFlow. Llega con techos que no puede levantar (D-31) y apagado por
-defecto (D-34). Nada de 1.5 empieza antes de que 1.0.x esté aceptado.
+**1.5 tendrá panel de administración web**, decidido por el owner el 2026-12-12 (D-28 a
+D-41). La definición completa está en [docs/GUI-1.5.md](docs/GUI-1.5.md) y **no hay nada
+construido**: ni una línea. Administrará identidades y tokens MCP, usuarios del panel,
+las redes admitidas y la configuración de ITFlow incluida su API key; **nunca** editará
+datos de ITFlow ni mostrará contenido de tickets (D-41). La configuración migra de TOML a
+SQLite, solo hacia delante y **sin rollback** (D-35, D-36), y los secretos recuperables se
+cifran en reposo (D-39). Llega apagado por defecto (D-34). Nada de 1.5 empieza antes de
+que 1.0.x esté aceptado.
+
+Sobre el resto de la numeración: 1.1 es lo siguiente de producto, y **1.2, 1.3 y 1.4
+probablemente no existirán**, porque lo que está saliendo son correcciones y esas van en
+1.0.x.
 
 ## Estado
 

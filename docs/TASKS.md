@@ -179,7 +179,9 @@ No hay sandbox de ITFlow: se aplica D-08.
 
 ### 3.4 Versión 1.5 — panel de administración
 - [x] Definición aprobada en sus tres ejes por el owner el 2026-12-12, en `docs/GUI-1.5.md`, con D-28 a D-34
-- [ ] El owner responde las cuatro preguntas abiertas de la sección 12: multiusuario, dónde vive `admin_audit`, si el panel muestra contenido de tickets, y la numeración
+- [x] El owner respondió las cuatro preguntas abiertas el 2026-12-12: multiusuario solo de administradores con `admin_audit`, misma base, sin contenido de tickets, y sin 1.2–1.4. Añadió la migración de TOML a SQLite, el cifrado en reposo y la configuración de ITFlow editable desde el panel
+- [x] Definición reescrita completa con esas respuestas, D-35 a D-41, y 30 criterios de aceptación G01–G30
+- [ ] Dos preguntas menores abiertas: recuperación de contraseña por correo (hoy no la hay, y pediría SMTP) y cuántos administradores crear al principio
 - [ ] Revisión independiente de la definición **antes** de escribir código. Un panel que puede habilitar escritura en producción merece el mismo trato que tuvo el instalador
 - [ ] Decidir si las mitigaciones de la sección 11 (Cloudflare Access, TOTP, cerradura dura en `server.env`) entran en 1.5 o después
 - [ ] Construir. **No empieza antes de que 1.0.x esté aceptado**
