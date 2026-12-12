@@ -231,3 +231,42 @@ el respaldo de ITFlow y el proyecto piloto. Las casillas las marca el owner en
 
 Los valores vigentes están solo en `/root/mcp-tokens.txt` del LXC, modo `0600`, y en la
 configuración de cada cliente. Ninguno de los dos vigentes pasó por el transcript.
+
+## Ampliación de alcance de lectura al cliente 1 — 2026-12-12
+
+**Aprobada por el owner** el 2026-12-12, con estas palabras: «si esta bien q sea solo lectura para
+las primeras pruebas entonces es aprobado el cambio al alcance instalalo». Es la primera ampliación
+de alcance sobre la instalación de producción.
+
+### Por qué
+
+Codex informó que el listado de clientes volvía vacío. La verificación en el LXC descartó un fallo
+de la llamada: la clave de API almacenada tiene el mismo hash que la del vault y `clients/read.php`
+responde **200** con `count: 1`, el cliente `client_id=1` («Miautrix.tech»). Lo que vaciaba la lista
+era el alcance, que solo admitía el cliente interno 0 en los dos filtros de `Policy.allows`. Queda
+registrado como ERR-049, junto con el defecto de diagnóstico que lo volvía indistinguible de «ITFlow
+no tiene clientes».
+
+### Qué se cambió
+
+| Archivo | Antes | Después |
+|---|---|---|
+| `/etc/miautrix-itflow-mcp/server.env` | `MCP_ALLOWED_CLIENT_IDS=0` | `MCP_ALLOWED_CLIENT_IDS=0,1` |
+| `/var/lib/miautrix-itflow-mcp/identities.toml` | `client_ids = [0]` en las dos identidades | `client_ids = [0, 1]` en las dos |
+
+Los dos archivos se respaldaron antes del cambio en `/root/server.env.bak-20261212-110332` y
+`/root/identities.toml.bak-20261212-110332`, modo `0600`. Nada más se tocó: `MCP_READ_ONLY` sigue en
+`true` y `MCP_ALLOWED_PROJECT_IDS` sigue vacío.
+
+### Qué se midió después
+
+| Comprobación | Resultado |
+|---|---|
+| `systemctl is-active` tras el reinicio | `active`, arranque 2026-12-12 11:03:40 EST |
+| `status` del instalador | `health=healthy`, `isolation=verified in service namespace`, `release-8111079bc0424d93` |
+| `list_clients` por TLS con el token real de `claude-reader` | `ok: true`, un elemento: `client_id: 1`, «Miautrix.tech», `warnings: []` |
+| `MCP_READ_ONLY` | `true` — ninguna escritura queda habilitada por este cambio |
+
+El efecto es exactamente que las dos identidades `reader` pueden **ver** el cliente 1 y lo que
+cuelgue de él. ITFlow todavía no tiene proyectos, tickets ni documentos: los tres endpoints
+responden «No resource (for this client and company) with the specified parameter(s)».

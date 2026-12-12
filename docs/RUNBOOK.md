@@ -198,7 +198,7 @@ Si se interrumpe el comando, **repita exactamente el mismo comando, con las mism
 
 Mientras el registro de interrupción exista, el servicio **no arranca**, ni a mano ni al reiniciar el contenedor: la unidad se detiene antes de encender el MCP e imprime en el journal `MCP detenido: hay una operación interrumpida; repita el comando de despliegue.` Eso es correcto y es deliberado — preferimos un servicio detenido con una razón legible a uno que falla tres veces y se rinde sin decir por qué. `start` y `set-network` también se niegan y le piden repetir el comando interrumpido. **No borre `interrupted.json`.**
 
-**Desde el 2026-12-12 este no es el camino por el que entran los clientes.** Delante del listener de la LAN hay un túnel de Cloudflare (D-27) y los clientes usan `https://mcp-flow.miautrix.tech/mcp`, sin puerto y con certificado público. Lo de abajo describe la comprobación directa contra el listener, que sigue siendo válida para diagnosticar, y la confianza por proceso que ese camino exige. Para el camino real, y por qué se cambió, vea D-27 y S-15 de SECURITY.md.
+**Desde el 2026-12-12 este no es el camino por el que entran los clientes.** Delante del listener de la LAN hay un túnel de Cloudflare (D-27) y los clientes usan `https://mcp-flow.miautrix.tech/mcp`, sin puerto y con certificado público. Lo de abajo describe la comprobación directa contra el listener, que sigue siendo válida para diagnosticar, y la confianza por proceso que ese camino exige. Para el camino real, y por qué se cambió, vea D-27 y S-16 de SECURITY.md.
 
 Desde un cliente autorizado, `https://mcp-flow.miautrix.tech:8765/healthz` debe presentar el certificado Origin validado con la raíz confiada por proceso y responder `{"status":"ok"}`. Confirme también que el MCP solo escucha en la IP configurada y no en `0.0.0.0` ni `::`; una solicitud sin token desde un origen permitido debe dar `401`, y desde una dirección no permitida debe dar `403` aunque el token sea válido.
 
@@ -245,7 +245,7 @@ Lista de variables de `ARCHITECTURE.md`, sección 7:
 | `ITFLOW_STATUS_MAP` | Mapeo explícito de estados semánticos. |
 | `MCP_IDENTITIES_FILE` | Archivo TOML de identidades. |
 | `MCP_STDIO_IDENTITY` | Identidad para stdio. |
-| `MCP_ALLOWED_CLIENT_IDS` | Allowlist de clientes global. |
+| `MCP_ALLOWED_CLIENT_IDS` | Allowlist de clientes global. Un cliente necesita estar **aquí y además** en `client_ids` de la identidad: `Policy.allows` exige los dos. Si falta en cualquiera de los dos, sus entidades desaparecen de los listados **sin aviso**, por diseño; `itflow_health` informa al llamante de su alcance efectivo. |
 | `MCP_ALLOWED_PROJECT_IDS` | Allowlist global de proyectos; vacío significa sin límite global adicional. |
 | `MCP_READ_ONLY` | `true` bloquea mutaciones; `false` solo con autorización y scopes revisados. |
 | `MCP_DB_PATH` | Archivo SQLite de auditoría y duplicados. |
@@ -477,6 +477,7 @@ Instalado y verificado en el LXC 10.11.1.30 el 2026-12-12. Lo medido ahi:
 | Sin token desde origen permitido | 401 |
 | Con token valido desde origen no permitido | 403 |
 | `itflow_health` por MCP | `itflow_available: true`, los seis endpoints de lectura disponibles |
+| `list_clients` por MCP con el token real (2026-12-12, tras ampliar el alcance al cliente 1) | `ok: true`, un elemento: `client_id: 1`, «Miautrix.tech» |
 | Herramientas expuestas | 26 |
 | Reinicio de la unidad | vuelve activa y responde 200 |
 

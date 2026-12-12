@@ -4,6 +4,23 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [Sin publicar]
+
+### Corregido
+- Un listado que el filtro de alcance vacía ya no es indistinguible de un ITFlow sin datos, y el
+  listado sigue sin insinuar nada: `itflow_health` publica `effective_client_ids`, el alcance de
+  cliente de la propia identidad cruzado con la allowlist global, y
+  `scope_narrowed_to_projects_or_tickets` (ERR-049). El listado permanece **byte a byte idéntico**
+  haya o no filas fuera de alcance, que es la garantía que las pruebas compartidas de lectura
+  exigen y que un primer intento de advertir en el propio listado violaba.
+- `itflow_health` separa «alcanzable» de «autorizada»: publica `reads_authorized` aparte de
+  `itflow_available`, y advierte cuando todos los endpoints comprobados responden `denied`, que es
+  lo que se vería con una clave de API inválida o caducada (ERR-050).
+
+### Operación
+- Alcance de lectura del LXC de producción ampliado al cliente 1, aprobado por el owner y anotado
+  con sus mediciones en `docs/INSTALL-APPROVAL.md`. `MCP_READ_ONLY` sigue en `true`.
+
 ## [1.0.0] — 2026-12-12
 
 Primera versión publicada e instalada. El alcance es el de la definición v0.1, completo: las
@@ -70,7 +87,7 @@ Añadido en esta versión, además de todo lo que sigue:
 - Primera instalación en el servidor del owner (LXC 10.11.1.30, Debian 13.8, Python 3.13.5): modo LAN con TLS sobre `10.11.1.30:8765`, `MCP_READ_ONLY=true`, aislamiento verificado dentro del namespace real del servicio y `itflow_health` con los seis endpoints de lectura disponibles.
 - `set-network --bind` ya no se cae cuando faltan los PEM y acepta un certificado cuyo SAN cubra el nombre público, no solo la IP: es lo que exige el certificado de origen de D-23 (ERR-042, ERR-043).
 - Las instrucciones de Codex pasan a `--bearer-token-env-var` y exigen que `CODEX_CA_CERTIFICATE` y la variable del token existan en el ámbito `User` de Windows, no definidas con `$env:` en una ventana: el proceso que abre la conexión no hereda ese entorno y el síntoma era un fallo de TLS con el servidor ya registrado (ERR-044).
-- El MCP se publica por un túnel de Cloudflare en `https://mcp-flow.miautrix.tech/mcp`, sin puerto y con certificado público: ningún cliente necesita configuración de confianza. Se revierte la regla de no exponerlo a internet y se abandona la confianza por proceso de D-23, porque Codex en Windows no puede aplicarla (D-27, ERR-045). El costo queda escrito en S-15 de SECURITY.md.
+- El MCP se publica por un túnel de Cloudflare en `https://mcp-flow.miautrix.tech/mcp`, sin puerto y con certificado público: ningún cliente necesita configuración de confianza. Se revierte la regla de no exponerlo a internet y se abandona la confianza por proceso de D-23, porque Codex en Windows no puede aplicarla (D-27, ERR-045). El costo queda escrito en S-16 de SECURITY.md.
 - Nuevo riesgo documentado: la protección de bots de Cloudflare rechaza clientes legítimos por su *user agent*; medido, `Python-urllib` recibe 403 y `curl` y `node` 200 (ERR-046).
 - El token de Codex se configura como cabecera en `config.toml` y no por variable de entorno: la instalación MSIX de Windows no recibe las variables de usuario nuevas, así que el proceso arrancaba sin el token (ERR-047).
 - Primeros clientes conectados contra el servidor real: Claude Code reporta `Connected` y Codex expone las 26 herramientas en sesión, con `itflow_health` confirmando ITFlow accesible en solo lectura. Es evidencia para A01 y para la mitad de lectura de A16.

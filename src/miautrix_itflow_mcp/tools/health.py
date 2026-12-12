@@ -22,6 +22,10 @@ _HEALTH_PROBE_CONCURRENCY = 3
 _COULD_NOT_REACH_ITFLOW = "Could not reach ITFlow."
 _ITFLOW_DENIAL = "ITFlow refused the request."
 _INTERMEDIARY_DENIAL = "An intermediary refused the request."
+_ALL_READS_DENIED = (
+    "Every read endpoint was refused; ITFlow answered but did not authorise any read. "
+    "Check the ITFlow API key and its expiry."
+)
 
 
 def _itflow_route(base_url: str) -> str:
@@ -39,7 +43,7 @@ class _Args(BaseModel):
 
 
 async def _health(app: AppContext, _args: _Args) -> ToolResult:
-    async def probe(_identity: Any) -> ReadOutcome:
+    async def probe(identity: Any) -> ReadOutcome:
         results: dict[str, str] = {}
         denial_reasons: dict[str, str] = {}
         probe_timed_out = False
@@ -106,21 +110,41 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
             for endpoint in ReadEndpoint:
                 results.setdefault(endpoint.value, "not_checked")
 
+        answered = any(value in {"available", "missing"} for value in results.values())
+        itflow_answered_denial = any(value == _ITFLOW_DENIAL for value in denial_reasons.values())
+        # Reachable and authorised are different facts, and conflating them is how a
+        # rejected key reads as a healthy ITFlow (ERR-050). A denial still proves
+        # something answered, so it keeps counting towards reachability, but it never
+        # counts towards reads working.
+        reads_authorised = answered
+        checked = [value for value in results.values() if value != "not_checked"]
+        all_denied = bool(checked) and all(value == "denied" for value in checked)
+        warnings: list[str] = []
+        if all_denied:
+            warnings.append(_ALL_READS_DENIED)
         return ReadOutcome.unscoped(
             "health",
             {
-                "itflow_available": any(
-                    value in {"available", "missing"} for value in results.values()
-                )
-                or any(value == _ITFLOW_DENIAL for value in denial_reasons.values()),
+                "itflow_available": answered or itflow_answered_denial,
+                "reads_authorized": reads_authorised,
                 "mcp_version": __version__,
                 "transport": app.settings.transport,
                 "itflow_route": _itflow_route(app.settings.itflow_base_url),
                 "read_only": app.settings.read_only,
                 "read_endpoints": results,
                 "read_endpoint_denial_reasons": denial_reasons,
+                # The caller's own effective client scope, so an empty listing is
+                # diagnosable without the listing itself hinting at what it filtered
+                # out (ERR-049). It is the intersection with the global allowlist, so it
+                # discloses only clients this caller may already read.
+                "effective_client_ids": sorted(
+                    set(identity.client_ids) & set(app.settings.allowed_client_ids)
+                ),
+                "scope_narrowed_to_projects_or_tickets": identity.project_ids is not None
+                or identity.ticket_ids is not None,
                 "probe_timed_out": probe_timed_out,
             },
+            warnings=tuple(warnings),
         )
 
     return await app.runner.read(ToolName.ITFLOW_HEALTH, probe)

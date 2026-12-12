@@ -1795,6 +1795,48 @@ async def test_A12_read_single_scope_and_listing_filter_are_runner_enforced(tmp_
 
 
 @pytest.mark.anyio
+async def test_listing_output_is_identical_whether_or_not_a_hidden_row_exists(tmp_path):
+    """ERR-049: the silence is the privacy guarantee, not an oversight.
+
+    A listing may not hint that the scope filter removed anything, not even by a
+    warning: an out-of-scope row must leave the response byte-identical. The
+    caller diagnoses an empty listing with its own scope, from ``itflow_health``.
+    """
+    runner, db = await make_runner(tmp_path, API())
+    visible_only = await runner.read(
+        ToolName.LIST_PROJECTS,
+        lambda identity: _outcome(
+            ReadOutcome.listing("projects", [ScopedItem(Scope(0), {"id": 1})])
+        ),
+    )
+    with_hidden = await runner.read(
+        ToolName.LIST_PROJECTS,
+        lambda identity: _outcome(
+            ReadOutcome.listing(
+                "projects",
+                [ScopedItem(Scope(0), {"id": 1}), ScopedItem(Scope(9), {"id": 2})],
+            )
+        ),
+    )
+    assert visible_only.model_dump_json() == with_hidden.model_dump_json()
+
+    all_hidden = await runner.read(
+        ToolName.LIST_PROJECTS,
+        lambda identity: _outcome(
+            ReadOutcome.listing("projects", [ScopedItem(Scope(9), {"id": 2})])
+        ),
+    )
+    nothing_at_all = await runner.read(
+        ToolName.LIST_PROJECTS,
+        lambda identity: _outcome(ReadOutcome.listing("projects", [])),
+    )
+    assert all_hidden.model_dump_json() == nothing_at_all.model_dump_json()
+    assert all_hidden.data == {"items": []} and not all_hidden.warnings
+    await runner.shutdown()
+    await db.close()
+
+
+@pytest.mark.anyio
 async def test_per_identity_call_limit_refuses_ninth_concurrent_call(tmp_path):
     runner, db = await make_runner(tmp_path, API())
     entered = 0

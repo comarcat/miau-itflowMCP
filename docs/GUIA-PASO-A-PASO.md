@@ -550,6 +550,8 @@ haría antes de hacerlo; úselo siempre primero.
 | El cliente responde `401` | El token es incorrecto, o su `sha256` no está en el archivo de identidades |
 | `start` devuelve 1 pero `/healthz` responde | Hay una operación anterior sin terminar. `status` lo dice. Repita el comando que se interrumpió; no borre `interrupted.json` |
 | El servicio no arranca y el journal habla de una operación interrumpida | Es deliberado: preferimos un servicio detenido con una razón legible. Repita el comando de despliegue que quedó a medias |
+| Un listado sale vacío y usted esperaba datos | El listado **nunca** dice si le ocultó algo: es a propósito, para que nadie deduzca lo que no puede ver. Ejecute `itflow_health` y mire `effective_client_ids`: ahí está el alcance real de su identidad. Si falta el cliente que busca, añádalo a `MCP_ALLOWED_CLIENT_IDS` en `server.env` **y** a `client_ids` de la identidad: hacen falta los dos. Reinicie el servicio (ERR-049) |
+| `itflow_health` dice `itflow_available: true` pero `reads_authorized: false` | ITFlow contesta pero no autoriza ninguna lectura: casi siempre la API key caducó o se revocó. La advertencia de la respuesta lo dice (ERR-050) |
 | `itflow_health` dice que ITFlow no está disponible | Normalmente la API key caducó o se revocó. Compruebe también que ITFlow responde en el propio contenedor |
 | Una operación quedó en `unknown` | **No la repita** ni cambie su `operation_id`. Busque la referencia `MCP-REF` en la entidad de ITFlow con las herramientas de lectura. Si no se puede confirmar, decídalo usted a mano |
 

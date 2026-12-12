@@ -116,6 +116,11 @@ class OperationRunner:
                 if outcome.parent is not None:
                     scope = outcome.parent
                     self.policy.authorize_scope(identity, tool, outcome.parent)
+                # A listing says nothing about what the scope filter removed, not even
+                # that it removed something: an out-of-scope entity must leave the output
+                # byte-identical, which is what the shared read guarantees assert. The
+                # caller diagnoses an empty listing with its own scope, which
+                # ``itflow_health`` reports.
                 result = ToolResult(
                     ok=True,
                     entity_type=outcome.entity_type,

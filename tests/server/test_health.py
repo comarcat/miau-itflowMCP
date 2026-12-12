@@ -54,7 +54,10 @@ class _Policy:
 
 def _app(api: _Api, *, read_only: bool = True) -> AppContext:
     settings = SimpleNamespace(
-        transport="stdio", read_only=read_only, itflow_base_url="http://127.0.0.1"
+        transport="stdio",
+        read_only=read_only,
+        itflow_base_url="http://127.0.0.1",
+        allowed_client_ids=frozenset({0, 4}),
     )
     return cast(
         AppContext,
@@ -99,6 +102,62 @@ async def test_health_uses_valid_read_probes_and_reports_missing_endpoint() -> N
     assert (ReadEndpoint.TICKET_REPLIES, {"ticket_id": 1, "limit": 1}) in api.calls
     assert all(not endpoint.value.endswith("create.php") for endpoint, _ in api.calls)
     assert "Fake upstream detail" not in str(payload)
+
+
+@pytest.mark.anyio
+async def test_health_separates_reachable_from_authorized_when_every_read_is_denied() -> None:
+    """ERR-050: a rejected API key must not read as a healthy ITFlow."""
+
+    class DeniedApi(_Api):
+        async def read(self, endpoint: ReadEndpoint, params=None):
+            self.calls.append((endpoint, dict(params or {})))
+            raise AppError(ErrorCode.UPSTREAM_DENIED, "ITFlow refused the request.")
+
+    class KeepWarnings(_Runner):
+        async def read(self, tool: ToolName, call):
+            identity = Identity("health-client", Role.READER, frozenset({0}))
+            outcome = await call(identity)
+            return ToolResult(
+                ok=True,
+                entity_type=outcome.entity_type,
+                data=outcome.data,
+                warnings=outcome.warnings,
+            )
+
+    api = DeniedApi()
+    app = _app(api)
+    object.__setattr__(app, "runner", KeepWarnings())
+    result = await health_module._health(app, health_module._Args())
+
+    # ITFlow answered, so it is reachable; it authorised nothing, so reads do not work.
+    assert result.data["itflow_available"] is True
+    assert result.data["reads_authorized"] is False
+    assert set(result.data["read_endpoints"].values()) == {"denied"}
+    assert any("did not authorise any read" in warning for warning in result.warnings)
+
+
+@pytest.mark.anyio
+async def test_health_reports_reads_authorized_when_an_endpoint_answers() -> None:
+    api = _Api()
+    async with Client(create_server(_app(api))) as client:
+        result = await client.call_tool("itflow_health", {})
+    payload = result.structured_content
+    assert payload["data"]["reads_authorized"] is True
+
+
+@pytest.mark.anyio
+async def test_health_reports_the_callers_own_effective_client_scope() -> None:
+    """ERR-049: where an empty listing is diagnosed, since the listing stays silent.
+
+    The identity may touch client 0 only; the global allowlist is {0, 4}. The caller
+    is told the intersection, so it learns nothing about client 4, which it cannot read.
+    """
+    async with Client(create_server(_app(_Api()))) as client:
+        result = await client.call_tool("itflow_health", {})
+    data = result.structured_content["data"]
+    assert data["effective_client_ids"] == [0]
+    assert data["scope_narrowed_to_projects_or_tickets"] is False
+    assert "4" not in str(data["effective_client_ids"])
 
 
 @pytest.mark.anyio
