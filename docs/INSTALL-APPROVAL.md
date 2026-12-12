@@ -98,10 +98,18 @@ Esta instalación **no** habilita escrituras. Para eso hace falta, por separado:
 Escriba aquí su decisión. Sin esto no ejecuto nada.
 
 ```
-Autorizo la instalación en modo solo lectura, opción ____ (A o B)
+Autorizo la instalación en modo solo lectura, opción B (publicada en la LAN)
 
-Fecha: ____________        Owner: ____________________
+Fecha: 2026-12-11        Owner: Cristobal Arboleda
 ```
+
+Autorización recibida del owner por escrito en la sesión de trabajo del 2026-12-11.
+
+**Condición que aplico yo, no el owner:** la opción B usa el camino del certificado TLS,
+que es donde vivían los tres defectos altos de la revisión de la ronda 5. No ejecuto hasta
+que la revisión de la ronda 6 confirme que están cerrados. Si trae hallazgos que afectan
+solo a la publicación en la LAN, se lo digo y decidimos entre esperar o instalar en
+loopback.
 
 Observaciones o condiciones:
 
