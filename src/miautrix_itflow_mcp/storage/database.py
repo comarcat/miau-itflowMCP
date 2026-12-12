@@ -113,6 +113,13 @@ class Database:
                         continue
                     connection.execute("BEGIN IMMEDIATE")
                     try:
+                        # Naive on purpose, and limited because of it: a trigger body, a
+                        # BEGIN/END block or a ';' inside a string literal would be split
+                        # into fragments that do not parse (ERR-052). ``executescript``
+                        # is not the way out, because it commits any pending transaction
+                        # first and would undo the BEGIN IMMEDIATE above, which is what
+                        # makes a migration atomic. A guard test keeps every migration
+                        # inside what this can handle.
                         for statement in source.read_text(encoding="utf-8").split(";"):
                             if statement.strip():
                                 connection.execute(statement)

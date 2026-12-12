@@ -595,3 +595,34 @@ async def test_reference_secret_persists_across_database_reopen(tmp_path) -> Non
     await reopened.start()
     assert await reopened.reference_secret() == secret
     await reopened.close()
+
+
+def test_every_migration_survives_the_naive_semicolon_split() -> None:
+    """The runner splits migration SQL on ``;`` and executes each fragment, which a
+    trigger body, a ``BEGIN``/``END`` block or a semicolon inside a string literal
+    silently breaks (ERR-052). ``executescript`` is not the escape hatch: it commits
+    any pending transaction first, which would undo the runner's explicit
+    ``BEGIN IMMEDIATE`` and with it the atomicity of a migration. So the constraint is
+    real, and this test is where someone writing the next migration learns it instead
+    of reading a wall of unrelated failures.
+    """
+    offenders: list[str] = []
+    for path in sorted(database_module.MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql")):
+        text = path.read_text(encoding="utf-8")
+        lowered = text.lower()
+        if "create trigger" in lowered or "begin" in lowered:
+            offenders.append(f"{path.name}: a trigger or BEGIN/END block cannot be split on ';'")
+        # A ';' inside a quoted literal is indistinguishable from a statement end.
+        in_literal = False
+        for character in text:
+            if character == "'":
+                in_literal = not in_literal
+            elif character == ";" and in_literal:
+                offenders.append(f"{path.name}: a ';' inside a string literal")
+                break
+        if in_literal:
+            offenders.append(f"{path.name}: an unterminated string literal")
+    assert offenders == [], (
+        "These migrations need the runner to parse SQL properly before they can ship: "
+        + "; ".join(offenders)
+    )
