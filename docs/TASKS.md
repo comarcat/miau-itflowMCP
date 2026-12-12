@@ -106,10 +106,10 @@ El tope del apagado con SQLite ocupado se corrigió en `9dde02b`. Faltan dos pru
 **Aceptación:** un MCP con errores de contrato falla contra el simulador. Revisado por Sonnet en tres rondas; commit `31401fb`.
 
 ### 1.4b Operación y UAT — Codex E
-- [ ] Instalador idempotente, unit systemd, actualización y rollback
-- [ ] Certificado para la LAN (D-16); el filtro de equipos lo aplica el MCP (D-17)
-- [ ] Runbook para el owner
-- [ ] `docs/UAT.md` con los casos A01–A18, en el orden de D-08
+- [x] Instalador idempotente, unit systemd, actualización y rollback (1.4c, `cf6db64`): aceptado tras doce rondas y doce revisiones independientes; `start` idempotente, rotaciones TLS atómicas, 20 ciclos de upgrade con rollback verificados
+- [x] Certificado para la LAN (D-16) y filtro de equipos aplicado por el MCP (D-17): resuelto con el certificado de origen de Cloudflare (D-23) y `--allowed-sources`
+- [x] Runbook para el owner: `docs/RUNBOOK.md`, con las recuperaciones de ERR-035 y ERR-038 y las mediciones de interrupción del upgrade
+- [x] `docs/UAT.md` con los casos A01–A18 en el orden de D-08, y `docs/UAT-CHECKLIST.md` para marcarlos
 
 **Aceptación:** scripts probados en Debian 13 de prueba y runbook revisado. Nada se ejecuta en el servidor del owner.
 
@@ -157,13 +157,14 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [x] Reconocimiento del LXC en solo lectura (2026-12-11): Debian 13, Python 3.13.5, systemd 257, MariaDB 11.8.6, 2 vCPU, 1,0 GiB RAM, 8,9 GB libres, puerto 8765 libre, ITFlow 26.12.9 en `/var/www/flow.miautrix.tech`
 - [x] 3.1c lado MCP: HTTP solo en loopback con `Host` validado (D-20) y oyente que exige certificado (D-21); `32df792`, aceptado tras dos rondas
 - [x] 3.1c lado instalador, primera versión con certbot: entregada en `6dbac9b` y revisada; tres fallos altos llevaron a cambiar el mecanismo (D-23)
-- [ ] 3.1c lado instalador, versión definitiva: `configure-public-tls --cert --key` con el certificado de origen de Cloudflare, aviso de caducidad en `status` y `check`, y confianza por proceso en los tres clientes (D-23)
+- [x] 3.1c lado instalador, versión definitiva (D-23): `configure-public-tls --cert --key`, aviso de caducidad en `status` y `check`, y confianza por proceso en los clientes soportados. Hermes queda fuera por D-24
 - [x] El owner creó el registro A en modo DNS only (2026-12-11)
-- [ ] El owner crea el certificado de origen en Cloudflare para `mcp-flow.miautrix.tech`, 730 días, y coloca los dos PEM en el contenedor (D-23). El token de Cloudflare ya no se necesita
+- [x] El owner creó el certificado de origen para `mcp-flow.miautrix.tech` y lo guardó en el vault el 2026-12-11. Caduca en 2041, no en 730 días: queda abierto si lo reemite a 2 años
+- [ ] Colocar los dos PEM en el contenedor: se hace durante la instalación. La clave privada se transfiere por tubería directa sobre SSH, sin imprimirse
 - [ ] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
 - [ ] Smoke tests con Claude Code y Codex. Hermes queda fuera de v0.1 (D-24) y Windmill solo si hay cliente disponible
-- [ ] Probar rollback
+- [ ] Probar rollback en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`
 
 ### 3.3 UAT (owner)
 - [ ] Ejecutar A01–A18 sobre el proyecto piloto con evidencia
