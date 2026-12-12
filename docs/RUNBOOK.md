@@ -1,6 +1,6 @@
 # Runbook de instalación y operación
 
-Este procedimiento es para el LXC Debian 13 que comparte ITFlow de producción. No ejecute ningún comando contra otro servidor. Confirme las rutas de ITFlow, la IP LAN y los equipos autorizados antes de cambiar configuración. El modo inicial es loopback y solo lectura. No se ha probado este procedimiento en un servidor real ni en el LXC no privilegiado del owner.
+Este procedimiento es para el LXC Debian 13 que comparte ITFlow de producción. No ejecute ningún comando contra otro servidor. Confirme las rutas de ITFlow, la IP LAN y los equipos autorizados antes de cambiar configuración. El modo inicial es loopback y solo lectura. Este procedimiento **se ejecutó completo en el LXC 10.11.1.30 el 2026-12-12**: `preflight` pasó, el aislamiento quedó verificado dentro del namespace real del servicio y el MCP responde por TLS en LAN. Lo que sigue sin probar ahí es la escritura productiva y la interacción real con Claude Code y Codex.
 
 ## 1. Snapshot y requisitos
 
@@ -50,7 +50,7 @@ sudo install -o root -g root -m 0600 /home/admin/miautrix-itflow-mcp-release/dep
 sudoedit /etc/miautrix-itflow-mcp/server.env
 ```
 
-Confirme `WEB_CONFIG_FILE`, `WEB_UPLOADS_DIR` y `MARIADB_SOCKET_DIR` con el administrador de ITFlow; por defecto son `/var/www/itflow/config.php`, `/var/www/itflow/uploads` y `/run/mysqld`. El instalador requiere que existan y prueba el aislamiento en el unit. No cambia ni lee el contenido de ITFlow, Apache/nginx, PHP o MariaDB. Para D-20, `ITFLOW_BASE_URL` queda en `http://127.0.0.1` y `ITFLOW_HOST_HEADER` en `flow.miautrix.tech`: el tráfico al servidor web de ITFlow permanece dentro del LXC por loopback.
+Confirme `WEB_CONFIG_FILE`, `WEB_UPLOADS_DIR` y `MARIADB_SOCKET_DIR` con el administrador de ITFlow; los valores del ejemplo son `/var/www/itflow/config.php`, `/var/www/itflow/uploads` y `/run/mysqld`, pero **en el LXC 10.11.1.30 ITFlow vive en `/var/www/flow.miautrix.tech`**, asi que los dos primeros son `/var/www/flow.miautrix.tech/config.php` y `/var/www/flow.miautrix.tech/uploads`. El tercero si es `/run/mysqld`. El instalador requiere que existan y prueba el aislamiento en el unit. No cambia ni lee el contenido de ITFlow, Apache/nginx, PHP o MariaDB. Para D-20, `ITFLOW_BASE_URL` queda en `http://127.0.0.1` y `ITFLOW_HOST_HEADER` en `flow.miautrix.tech`: el tráfico al servidor web de ITFlow permanece dentro del LXC por loopback.
 
 ```bash
 cd /home/admin/miautrix-itflow-mcp-release
@@ -166,7 +166,7 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py con
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py status
 ```
 
-El deployer comprueba nombre, clave, vigencia, IP local y puerto antes de cambiar archivos. El par instalado queda bajo `/var/lib/miautrix-itflow-mcp/tls/current/`: `fullchain.pem` en modo 0640 y `server-key.pem` en modo 0600, ambos propiedad del servicio. Elimine su copia transferida cuando el comando termine correctamente. `MCP_ALLOWED_SOURCES` filtra las conexiones entrantes; no se cambia firewall ni reglas de ITFlow. Anote en el calendario la fecha `not-after` que muestra `status`. Cloudflare no renueva ni avisa por este despliegue. Cuando se acerque la fecha, cree un nuevo certificado y reemplace ambos PEM con el mismo comando `configure-public-tls`; nunca reutilice una clave vencida ni cambie a HTTP. El certificado actual del owner vence el **2041-12-07**, así que el aviso de 30 días no va a sonar en mucho tiempo: la fecha en el calendario es la única protección real.
+El deployer comprueba nombre, clave, vigencia, IP local y puerto antes de cambiar archivos. El par instalado queda bajo `/etc/miautrix-itflow-mcp/tls/current/` (D-25, directorio padre de root): `fullchain.pem` en modo 0640 `root:servicio` y `server-key.pem` en modo 0600 del servicio. Elimine su copia transferida cuando el comando termine correctamente. `MCP_ALLOWED_SOURCES` filtra las conexiones entrantes; no se cambia firewall ni reglas de ITFlow. Anote en el calendario la fecha `not-after` que muestra `status`. Cloudflare no renueva ni avisa por este despliegue. Cuando se acerque la fecha, cree un nuevo certificado y reemplace ambos PEM con el mismo comando `configure-public-tls`; nunca reutilice una clave vencida ni cambie a HTTP. El certificado actual del owner vence el **2041-12-07**, así que el aviso de 30 días no va a sonar en mucho tiempo: la fecha en el calendario es la única protección real.
 
 Cada aplicación debe confiar en la raíz Origin solo para su propio proceso. En PowerShell, para Claude Code:
 
@@ -184,7 +184,9 @@ codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech:8765/mcp
 
 Codex toma el token desde `MCP_TOKEN` como se describe abajo. Hermes Agent no tiene actualmente una variable de confianza por proceso documentada para su cliente MCP principal; no importe la raíz al almacén global para compensarlo. Referencias oficiales: [Cloudflare Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/), [Claude Code CA](https://code.claude.com/docs/en/network-config#custom-ca-certificates), [Codex CA](https://learn.chatgpt.com/docs/config-file/environment-variables), [Hermes TLS](https://hermesagent.com/docs/user-guide/security). No desactive validación de certificados.
 
-El par TLS en uso vive en `/var/lib/miautrix-itflow-mcp/tls/current/fullchain.pem` y `/var/lib/miautrix-itflow-mcp/tls/current/server-key.pem`. `current` es un enlace a una generación `gen-...`: el deployer escribe el par nuevo completo en una generación aparte, comprueba que certificado y clave **cargan juntos**, y solo entonces mueve el enlace con una única operación atómica. Por eso un corte en cualquier instante deja la generación anterior completa o la nueva completa, nunca dos archivos que no se corresponden.
+El par TLS en uso vive en `/etc/miautrix-itflow-mcp/tls/current/fullchain.pem` y `/etc/miautrix-itflow-mcp/tls/current/server-key.pem`. `current` es un enlace a una generación `gen-...`: el deployer escribe el par nuevo completo en una generación aparte, comprueba que certificado y clave **cargan juntos**, y solo entonces mueve el enlace con una única operación atómica. Por eso un corte en cualquier instante deja la generación anterior completa o la nueva completa, nunca dos archivos que no se corresponden.
+
+Para pasar a LAN use siempre `configure-public-tls`, no `set-network --bind`: ese ultimo nacio para un certificado LAN con la IP en el SAN y, antes del arreglo de ERR-042 y ERR-043, se caia sin los dos PEM y rechazaba el certificado de origen de Cloudflare por no llevar la IP. Ya acepta un certificado que cubra el nombre publico, pero el camino probado en servidor real es `configure-public-tls`.
 
 Si se interrumpe el comando, **repita exactamente el mismo comando, con las mismas rutas de sus dos PEM**. El reintento recupera el estado anterior y después continúa con los archivos que usted indicó; no se queda a medias.
 
@@ -456,4 +458,18 @@ Si una operación queda `unknown`, no la repita ni cambie `operation_id`. Use la
 
 ### Pruebas pendientes en servidor real
 
-No se ha instalado en el servidor del owner. El live test se ejecutó contra systemd real en la distro desechable `miau-itflow-test`; no demuestra que un LXC Proxmox no privilegiado permita los mismos namespaces, ni prueba acceso real a ITFlow, escritura productiva o interacción real con Claude Code, Codex o Hermes.
+Instalado y verificado en el LXC 10.11.1.30 el 2026-12-12. Lo medido ahi:
+
+| Comprobacion | Resultado |
+|---|---|
+| `preflight`, namespaces de systemd en LXC no privilegiado | pasa, sin 226/NAMESPACE |
+| Aislamiento | `verified in service namespace` |
+| Oyente | solo `10.11.1.30:8765`, nunca `0.0.0.0` ni `::` |
+| TLS desde cliente con la raiz Origin por proceso | `/healthz` 200 |
+| Sin token desde origen permitido | 401 |
+| Con token valido desde origen no permitido | 403 |
+| `itflow_health` por MCP | `itflow_available: true`, los seis endpoints de lectura disponibles |
+| Herramientas expuestas | 26 |
+| Reinicio de la unidad | vuelve activa y responde 200 |
+
+Sigue sin probarse ahi: la escritura productiva, el rollback en este LXC, la interaccion real con Claude Code y Codex, y A01-A18 del checklist de UAT. Hermes queda fuera por D-24.

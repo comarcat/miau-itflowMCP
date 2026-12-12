@@ -971,3 +971,60 @@ def test_system_commands_use_argument_vectors_without_shell() -> None:
         )
         for call in calls
     )
+
+
+def _completed(argv: list[str], returncode: int = 0, stdout: bytes = b"") -> Any:
+    return subprocess.CompletedProcess(argv, returncode, stdout, b"")
+
+
+def test_tls_material_refuses_missing_pems_without_touching_openssl(tmp_path: Path) -> None:
+    """ERR-042: set-network --bind without PEMs must refuse, not raise TypeError."""
+    from deploy import mcp_deploy
+
+    system = System(Paths(etc=tmp_path / "etc", state=tmp_path / "state"))
+    calls: list[list[str]] = []
+    system.run = lambda argv, **_kwargs: calls.append(list(argv))  # type: ignore[method-assign]
+    for cert, key in ((None, None), ("cert.pem", None), (None, "key.pem")):
+        with pytest.raises(DeployError, match="certificado servidor y clave"):
+            mcp_deploy.validate_tls_material(system, "10.0.0.5", cert, key)
+    assert calls == []
+
+
+def test_tls_material_accepts_a_dns_only_certificate_for_the_public_host(
+    tmp_path: Path,
+) -> None:
+    """ERR-043: the D-23 origin certificate carries no IP SAN and must still pass."""
+    from deploy import mcp_deploy
+
+    system = System(Paths(etc=tmp_path / "etc", state=tmp_path / "state"))
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **_kwargs: Any) -> Any:
+        calls.append(list(argv))
+        if "-checkhost" in argv:
+            return _completed(argv)
+        if "-checkip" in argv:
+            return _completed(argv, returncode=1)
+        return _completed(argv, stdout=b"PUBKEY")
+
+    system.run = run  # type: ignore[method-assign]
+    mcp_deploy.validate_tls_material(system, "10.0.0.5", "cert.pem", "key.pem")
+    assert not any("-checkip" in call for call in calls)
+    assert any("-checkhost" in call for call in calls)
+
+
+def test_tls_material_refuses_a_certificate_covering_neither_name_nor_address(
+    tmp_path: Path,
+) -> None:
+    from deploy import mcp_deploy
+
+    system = System(Paths(etc=tmp_path / "etc", state=tmp_path / "state"))
+
+    def run(argv: list[str], **_kwargs: Any) -> Any:
+        if "-checkhost" in argv or "-checkip" in argv:
+            return _completed(argv, returncode=1)
+        return _completed(argv, stdout=b"PUBKEY")
+
+    system.run = run  # type: ignore[method-assign]
+    with pytest.raises(DeployError, match="no cubre ni"):
+        mcp_deploy.validate_tls_material(system, "10.0.0.5", "cert.pem", "key.pem")

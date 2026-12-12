@@ -153,3 +153,34 @@ generación completa, sin pérdida de datos.
 **Qué falta para ejecutar:** solo su visto bueno presencial. No instalo mientras usted duerme,
 aunque la autorización escrita exista: es una acción sobre su servidor que conviene hacer con
 usted despierto, y requiere su clave privada, que no he leído ni voy a leer.
+
+## Instalación ejecutada — 2026-12-12
+
+Ejecutada por el arquitecto con la orden presencial del owner («has push a github primero y de ahí procede a instalarlo»), sobre el LXC 10.11.1.30, siguiendo la opción B del runbook.
+
+| Paso | Resultado |
+|---|---|
+| Requisitos | Debian 13.8, Python 3.13.5 (coincide con los wheels `cp313` del bundle). Se instalaron `python3-venv` y `sqlite3`; `curl`, `openssl` e `iproute2` ya estaban |
+| Bundle | 10.4 MB, 39/39 hashes `OK` en origen y otra vez en destino |
+| `preflight` | pasa, incluida la prueba de namespaces de systemd en el LXC no privilegiado, que nunca se había podido hacer |
+| `install` | `release-49f52ec39457f758`, sin arrancar |
+| API key de ITFlow | 32 bytes, `0600` del usuario de servicio, transferida por stdin |
+| Identidades | `claude-reader` y `codex-reader`, ambas `reader` mientras el modo es solo lectura |
+| `check` y `start` | válido y activo; aislamiento `verified in service namespace` |
+| `configure-public-tls` | TLS en `10.11.1.30:8765`, certificado válido hasta 2041-12-07, fuentes `172.16.101.31,10.11.1.91` |
+| Pruebas de red | `/healthz` 200 desde origen permitido con la raíz Origin por proceso; 401 sin token; 403 con token válido desde origen no permitido; oyente solo en la IP configurada |
+| `itflow_health` | `itflow_available: true`, los seis endpoints de lectura disponibles, `read_only: true`, ruta `loopback` |
+| Herramientas | 26 expuestas |
+| Reinicio | la unidad vuelve activa y responde 200 |
+| Limpieza | la copia de la clave privada en `/root` se borró con `shred`; el par instalado solo vive en `/etc/miautrix-itflow-mcp/tls/current` |
+
+La clave privada del certificado nunca se leyó ni se imprimió: se transfirió por tubería directa sobre SSH y la correspondencia con el certificado se comprobó comparando hashes de clave pública en el servidor.
+
+Defectos encontrados en esta instalación: **ERR-042** y **ERR-043**, los dos en `set-network --bind`, los dos corregidos con pruebas de regresión. Ninguno afectó la instalación, que usa `configure-public-tls`.
+
+### Pendiente de usted
+
+1. **Rote la API key de ITFlow.** Su valor quedó escrito en el transcript de esta sesión al leerla del vault. Funciona y está bien guardada en el servidor, pero conviene emitir otra y revocar esta.
+2. **Los tokens de cliente están en `/root/mcp-tokens.txt` del LXC**, modo `0600`. Entréguelos por su gestor seguro, conéctelos en Claude Code y Codex, y borre el archivo.
+3. **No se creó snapshot de Proxmox** antes de instalar: eso solo lo puede hacer usted desde la consola. La vuelta atrás disponible es `uninstall` del propio instalador.
+4. Quedan el backup de ITFlow antes de cualquier escritura, el rollback en este LXC, A01–A18 y su aceptación.

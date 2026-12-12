@@ -160,10 +160,10 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [x] 3.1c lado instalador, versión definitiva (D-23): `configure-public-tls --cert --key`, aviso de caducidad en `status` y `check`, y confianza por proceso en los clientes soportados. Hermes queda fuera por D-24
 - [x] El owner creó el registro A en modo DNS only (2026-12-11)
 - [x] El owner creó el certificado de origen para `mcp-flow.miautrix.tech` y lo guardó en el vault el 2026-12-11. Caduca en 2041, no en 730 días: queda abierto si lo reemite a 2 años
-- [ ] Colocar los dos PEM en el contenedor: se hace durante la instalación. La clave privada se transfiere por tubería directa sobre SSH, sin imprimirse
-- [ ] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura
+- [x] Colocar los dos PEM en el contenedor. Hecho el 2026-12-12: la clave privada se transfirió por tubería directa sobre SSH, nunca se leyó ni se imprimió, se comprobó que el par coincide comparando hashes de clave pública, y la copia de `/root` se borró con `shred`
+- [x] Instalar el MCP en el mismo LXC de ITFlow (D-15), en modo solo lectura. Hecho el 2026-12-12 en 10.11.1.30: `preflight` pasa, aislamiento verificado en el namespace real, TLS en LAN sobre 10.11.1.30:8765, `MCP_READ_ONLY=true`, 26 herramientas, `itflow_health` con los seis endpoints de lectura disponibles
 - [ ] Backup de ITFlow confirmado por el owner antes de cualquier escritura
-- [ ] Smoke tests con Claude Code y Codex. Hermes queda fuera de v0.1 (D-24) y Windmill solo si hay cliente disponible
+- [ ] Smoke tests con Claude Code y Codex, con sus tokens. Hermes queda fuera de v0.1 (D-24) y Windmill solo si hay cliente disponible. El handshake MCP, `tools/list` y `itflow_health` ya se probaron contra el servidor real desde un cliente HTTP
 - [ ] Probar rollback en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`
 
 ### 3.3 UAT (owner)

@@ -1129,16 +1129,26 @@ def database_helper(
     return value
 
 
-def validate_tls_material(system: System, address: str, cert: str, key: str) -> None:
-    certificate = system.run(
-        ["openssl", "x509", "-in", cert, "-noout", "-checkip", address], check=False
-    )
-    if certificate.returncode:
-        detail = certificate.stderr.decode(errors="replace").strip()
-        raise DeployError(
-            "OpenSSL rechazó el certificado TLS para la IP MCP_BIND: "
-            f"{detail or 'la IP no aparece en el SAN.'}"
+def validate_tls_material(system: System, address: str, cert: str | None, key: str | None) -> None:
+    if not cert or not key:
+        raise DeployError("TLS exige certificado servidor y clave.")
+    # El certificado de origen que exige D-23 solo lleva SAN DNS, así que basta
+    # con que cubra el nombre público; un certificado LAN con SAN de IP también
+    # sirve. Exigir la IP dejaría inusable el par del owner (ERR-043).
+    covers_host = not system.run(
+        ["openssl", "x509", "-in", cert, "-noout", "-checkhost", PUBLIC_HOST], check=False
+    ).returncode
+    if not covers_host:
+        certificate = system.run(
+            ["openssl", "x509", "-in", cert, "-noout", "-checkip", address], check=False
         )
+        if certificate.returncode:
+            detail = certificate.stderr.decode(errors="replace").strip()
+            raise DeployError(
+                "El certificado TLS no cubre ni "
+                f"{PUBLIC_HOST} ni la IP MCP_BIND: "
+                f"{detail or 'ninguno de los dos aparece en el SAN.'}"
+            )
     public_certificate_key = system.run(
         ["openssl", "x509", "-in", cert, "-pubkey", "-noout"]
     ).stdout
