@@ -14,17 +14,23 @@ import signal
 import sqlite3
 import ssl
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
     asynccontextmanager,
     contextmanager,
 )
+from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from .config import ConfigError, Settings, load_settings
+from .config import (
+    ConfigError,
+    Settings,
+    SettingsSnapshot,
+    load_settings,
+)
 from .errors import AppError, ErrorCode
 from .ports import AppContext
 from .storage.database import MIGRATIONS_DIR
@@ -53,6 +59,92 @@ def _bind_is_loopback(bind: str) -> bool:
         return ipaddress.ip_address(_bind_literal(bind)).is_loopback
     except ValueError:
         return False
+
+
+def _environment_for_settings(settings: Settings, environment: Mapping[str, str]) -> dict[str, str]:
+    """Materialize already-validated boot-owned values for database revalidation."""
+    values = dict(environment)
+    values.update(
+        {
+            "ITFLOW_BASE_URL": settings.itflow_base_url,
+            "ITFLOW_HOST_HEADER": settings.itflow_host_header,
+            "ITFLOW_TIMEOUT_SECONDS": str(settings.itflow_timeout_seconds),
+            "MCP_IDENTITIES_FILE": str(settings.identities_file),
+            "MCP_STDIO_IDENTITY": settings.stdio_identity or "",
+            "MCP_ALLOWED_CLIENT_IDS": ",".join(map(str, sorted(settings.allowed_client_ids))),
+            "MCP_READ_ONLY": str(settings.read_only).lower(),
+            "MCP_DB_PATH": str(settings.db_path),
+            "MCP_TRANSPORT": settings.transport,
+            "MCP_BIND": settings.bind,
+            "MCP_PORT": str(settings.port),
+            "MCP_ALLOWED_HOSTS": ",".join(settings.allowed_hosts),
+            "MCP_ALLOWED_ORIGINS": ",".join(settings.allowed_origins),
+            "MCP_ALLOWED_SOURCES": ",".join(map(str, settings.allowed_sources)),
+            "MCP_GUI_ENABLED": str(settings.gui_enabled).lower(),
+        }
+    )
+    if settings.allowed_project_ids is not None:
+        values["MCP_ALLOWED_PROJECT_IDS"] = ",".join(map(str, sorted(settings.allowed_project_ids)))
+    else:
+        values.pop("MCP_ALLOWED_PROJECT_IDS", None)
+    if settings.itflow_ca_file is not None:
+        values["ITFLOW_CA_FILE"] = str(settings.itflow_ca_file)
+    if settings.itflow_approver_user_id is not None:
+        values["ITFLOW_APPROVER_USER_ID"] = str(settings.itflow_approver_user_id)
+    if settings.itflow_status_map:
+        values["ITFLOW_STATUS_MAP"] = ",".join(
+            f"{name}={status}" for name, status in settings.itflow_status_map.items()
+        )
+    if settings.tls_cert_file is not None and settings.tls_key_file is not None:
+        values["MCP_TLS_CERT_FILE"] = str(settings.tls_cert_file)
+        values["MCP_TLS_KEY_FILE"] = str(settings.tls_key_file)
+    return values
+
+
+def _settings_from_database() -> Settings:
+    """Load process-owned settings after the identity file has been migrated."""
+    return load_settings(os.environ)
+
+
+def _environment_for_bootstrap(
+    environment: Mapping[str, str], settings: Mapping[str, object], api_key: str
+) -> dict[str, str]:
+    values = {key: value.strip() for key, value in environment.items()}
+    values.pop("ITFLOW_API_KEY_FILE", None)
+    values["ITFLOW_API_KEY"] = api_key
+    for env_name, db_name in (
+        ("ITFLOW_BASE_URL", "itflow_base_url"),
+        ("ITFLOW_HOST_HEADER", "itflow_host_header"),
+    ):
+        value = settings.get(db_name)
+        if isinstance(value, str):
+            values[env_name] = value
+    return values
+
+
+def _file_checks(environment: Mapping[str, str]) -> dict[str, bool]:
+    checks: dict[str, bool] = {}
+    if value := environment.get("ITFLOW_CA_FILE"):
+        checks["ITFLOW_CA_FILE"] = Path(value).is_file()
+    if value := environment.get("MCP_DB_PATH"):
+        checks["MCP_DB_PATH"] = Path(value).resolve().parent.is_dir()
+    if value := environment.get("MCP_TLS_CERT_FILE"):
+        try:
+            Path(value).read_bytes()
+            checks["MCP_TLS_CERT_FILE"] = True
+        except OSError:
+            checks["MCP_TLS_CERT_FILE"] = False
+    if value := environment.get("MCP_TLS_KEY_FILE"):
+        try:
+            path = Path(value)
+            checks["MCP_TLS_KEY_FILE:permissions"] = not (
+                os.name == "posix" and path.stat().st_mode & 0o077
+            )
+            path.read_bytes()
+            checks["MCP_TLS_KEY_FILE"] = True
+        except OSError:
+            checks["MCP_TLS_KEY_FILE"] = False
+    return checks
 
 
 def _handled_signals() -> tuple[signal.Signals, ...]:
@@ -292,6 +384,7 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
     from .runner import OperationRunner
     from .server import current_identity_name
     from .storage import Database
+    from .storage.admin import AdminStorage, secret_key_from_environment
 
     database = Database(settings.db_path)
     async with AsyncExitStack() as stack:
@@ -306,20 +399,57 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
             raise
         stack.push_async_callback(database.close)
 
-        api = HttpxITFlowApi(settings)
+        active_settings = settings
+        admin: AdminStorage | None = None
+        identities_file = getattr(settings, "identities_file", None)
+        identities_file_exists = isinstance(identities_file, Path) and identities_file.is_file()
+        try:
+            import_state = await database.admin_read(
+                lambda db: db.execute(
+                    "SELECT key FROM mcp_settings WHERE key IN "
+                    "('legacy_import_complete','legacy_import_staged') "
+                    "ORDER BY CASE key WHEN 'legacy_import_complete' THEN 0 ELSE 1 END LIMIT 1"
+                ).fetchone()
+            )
+        except sqlite3.Error:
+            import_state = None
+        if identities_file_exists or import_state is not None:
+            secret_key = secret_key_from_environment(os.environ.get("MCP_SECRET_KEY"))
+            admin = AdminStorage(database, secret_key)
+            if identities_file_exists and isinstance(identities_file, Path):
+                api_key_path = os.environ.get("ITFLOW_API_KEY_FILE")
+                await admin.import_legacy(
+                    settings,
+                    identities_file,
+                    Path(api_key_path) if api_key_path else None,
+                )
+            elif import_state is not None and import_state[0] == "legacy_import_staged":
+                if not isinstance(identities_file, Path):
+                    raise ConfigError(["MCP_IDENTITIES_FILE: required for import recovery."])
+                await admin.resume_import(identities_file, None)
+            active_settings = await admin.runtime_settings(
+                settings, _environment_for_settings(settings, os.environ)
+            )
+        snapshot = SettingsSnapshot(active_settings)
+        if admin is not None:
+            admin.snapshot = snapshot
+            admin.boot_settings = settings
+            admin.boot_environment = _environment_for_settings(settings, os.environ)
+
+        api = HttpxITFlowApi(active_settings)
         stack.push_async_callback(api.aclose)
 
         identities = (
-            StdioIdentityProvider(settings)
-            if settings.transport == "stdio"
-            else HttpIdentityProvider(settings, current_identity_name)
+            StdioIdentityProvider(snapshot)
+            if active_settings.transport == "stdio"
+            else HttpIdentityProvider(snapshot, current_identity_name)
         )
-        policy = DefaultPolicy(settings, database)
+        policy = DefaultPolicy(snapshot, database)
         operation_runner = OperationRunner(identities, policy, api, database)
         stack.push_async_callback(operation_runner.shutdown)
 
         yield AppContext(
-            settings=settings,
+            settings=active_settings,
             api=api,
             policy=policy,
             runner=C15Runner(operation_runner, api),
@@ -349,7 +479,9 @@ def _run(
                 if settings.transport == "stdio":
                     await _run_stdio(mcp, lambda: _exit_stdio_after_signal(stack))
                 else:
-                    server = _create_http_server(mcp, settings, tls_context=tls_context)
+                    server = _create_http_server(
+                        mcp, getattr(app, "settings", settings), tls_context=tls_context
+                    )
                     with _shutdown_signal_handlers(
                         lambda sig, frame: _stop_server_on_signal(server, sig, frame)
                     ):
@@ -373,8 +505,26 @@ def main() -> int:
     try:
         settings = load_settings()
     except ConfigError as exc:
-        sys.stderr.write(f"{exc}\n")
-        return 2
+        database_path = os.environ.get("MCP_DB_PATH")
+        identities_path = os.environ.get("MCP_IDENTITIES_FILE")
+        migrated_sources = bool(
+            database_path
+            and Path(database_path).is_file()
+            and identities_path
+            and Path(f"{identities_path}.migrated").is_file()
+        )
+        if not migrated_sources:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+        try:
+            settings = _settings_from_database()
+        except (ConfigError, RuntimeError, sqlite3.Error) as database_error:
+            # Do not print exception strings that might contain configured material.
+            logger.error(
+                "Database configuration could not be loaded safely (%s).",
+                type(database_error).__name__,
+            )
+            return 2
     if args.command == "check":
         try:
             _check_state(settings)

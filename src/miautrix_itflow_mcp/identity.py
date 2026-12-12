@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Callable
 
-from .config import Settings, hash_token
+from .config import Settings, SettingsSnapshot, hash_token
 from .errors import AppError, ErrorCode
 from .models import Identity
 
@@ -34,25 +34,38 @@ class TokenAuthenticator:
 class StdioIdentityProvider:
     """Return the fixed identity selected for stdio transport."""
 
-    def __init__(self, settings: Settings) -> None:
-        self._identity = settings.identity_named(settings.stdio_identity or "")
+    def __init__(self, settings: Settings | SettingsSnapshot) -> None:
+        self._settings = settings
 
     def current(self) -> Identity:
-        if self._identity is None:
+        settings = (
+            self._settings.current()
+            if isinstance(self._settings, SettingsSnapshot)
+            else self._settings
+        )
+        identity = settings.identity_named(settings.stdio_identity or "")
+        if identity is None:
             raise AppError(ErrorCode.UNAUTHENTICATED, "Authentication is unavailable.")
-        return self._identity
+        return identity
 
 
 class HttpIdentityProvider:
     """Resolve the current request's authenticated identity name."""
 
-    def __init__(self, settings: Settings, identity_name: Callable[[], str | None]) -> None:
+    def __init__(
+        self, settings: Settings | SettingsSnapshot, identity_name: Callable[[], str | None]
+    ) -> None:
         self._settings = settings
         self._identity_name = identity_name
 
     def current(self) -> Identity:
         name = self._identity_name()
-        identity = self._settings.identity_named(name or "")
+        settings = (
+            self._settings.current()
+            if isinstance(self._settings, SettingsSnapshot)
+            else self._settings
+        )
+        identity = settings.identity_named(name or "")
         if identity is None:
             raise AppError(ErrorCode.UNAUTHENTICATED, "Authentication is invalid.")
         return identity

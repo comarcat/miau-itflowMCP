@@ -21,7 +21,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
-from .config import Settings
+from .config import Settings, SettingsSnapshot
 from .ports import AppContext
 
 logger = logging.getLogger(__name__)
@@ -52,12 +52,17 @@ def current_identity_name() -> str | None:
 class StaticTokenVerifier(TokenVerifier):
     """Verify configured static Bearer tokens without OAuth discovery metadata."""
 
-    def __init__(self, settings: Settings) -> None:
-        self._credentials = settings.credentials
+    def __init__(self, settings: Settings | SettingsSnapshot) -> None:
+        self._settings = settings
 
     async def verify_token(self, token: str) -> AccessToken | None:
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        for credential in self._credentials:
+        settings = (
+            self._settings.current()
+            if isinstance(self._settings, SettingsSnapshot)
+            else self._settings
+        )
+        for credential in settings.credentials:
             if hmac.compare_digest(digest, credential.token_sha256):
                 return AccessToken(token=token, client_id=credential.identity_name, scopes=[])
         return None

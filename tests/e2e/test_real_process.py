@@ -57,6 +57,7 @@ def _env(
             "ITFLOW_BASE_URL": itflow_url,
             "ITFLOW_HOST_HEADER": "flow.miautrix.tech",
             "ITFLOW_API_KEY": API_KEY,
+            "MCP_SECRET_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             "ITFLOW_TIMEOUT_SECONDS": "60",
             "MCP_IDENTITIES_FILE": str(identities),
             "MCP_STDIO_IDENTITY": "reader",

@@ -32,6 +32,9 @@ class _Resources:
                 if owner.fail_on == "db:close":
                     raise RuntimeError("db close failure")
 
+            async def admin_read(self, _callback: Any) -> None:
+                return None
+
             def is_created_by_mcp(self, _project_id: int) -> bool:
                 return False
 

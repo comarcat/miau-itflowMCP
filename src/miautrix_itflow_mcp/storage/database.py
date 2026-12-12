@@ -344,6 +344,30 @@ class Database:
             raise RuntimeError("Database is not started.")
         return self._connection
 
+    async def admin_read[T](self, callback: Callable[[sqlite3.Connection], T]) -> T:
+        """Run a short administration read through the runner's shared connection."""
+        return await asyncio.to_thread(self._admin_read, callback)
+
+    def _admin_read[T](self, callback: Callable[[sqlite3.Connection], T]) -> T:
+        with self._guard:
+            return callback(self._db())
+
+    async def admin_write[T](self, callback: Callable[[sqlite3.Connection], T]) -> T:
+        """Run one short, serialized administration transaction on the shared connection."""
+        return await asyncio.to_thread(self._admin_write, callback)
+
+    def _admin_write[T](self, callback: Callable[[sqlite3.Connection], T]) -> T:
+        with self._guard:
+            db = self._db()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                result = callback(db)
+                db.execute("COMMIT")
+                return result
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
     async def lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._lookup, identity, op_id)
 
