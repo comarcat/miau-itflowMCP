@@ -76,24 +76,20 @@ Para Claude Code, defina `MIAUTRIX_MCP_HTTP_AUTH` en el entorno y use un `.mcp.j
 }
 ```
 
-Para Codex, use `--bearer-token-env-var`, que recibe el **nombre** de una variable y hace que Codex
-añada el prefijo `Bearer`; la variable guarda el token pelado:
-
-```powershell
-codex mcp add itflow --url http://127.0.0.1:8765/mcp --bearer-token-env-var MIAUTRIX_MCP_TOKEN
-```
-
-Queda en `~/.codex/config.toml` así:
+Para Codex, `--bearer-token-env-var` existe pero **no sirve en Windows**: la instalación MSIX no
+recibe las variables de usuario, así que el proceso arranca sin la variable por mucho que esté
+guardada en el perfil (ERR-044, ERR-047). Ponga la cabecera en `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.itflow]
 url = "http://127.0.0.1:8765/mcp"
-bearer_token_env_var = "MIAUTRIX_MCP_TOKEN"
+
+[mcp_servers.itflow.http_headers]
+Authorization = "Bearer EL_TOKEN"
 ```
 
-Codex abre la conexión desde un proceso que no hereda las variables de la ventana donde las
-escribió: `MIAUTRIX_MCP_TOKEN` y `CODEX_CA_CERTIFICATE` deben existir en el ámbito `User` de
-Windows, no solo como `$env:`, y Codex hay que reiniciarlo para que las vea (ERR-044).
+El prefijo `Bearer` va incluido. Codex enmascara el valor al mostrarlo con `codex mcp get`, pero el
+archivo lo guarda en claro: revise quién puede leerlo.
 
 Para enlazar una dirección privada LAN, `MCP_BIND` debe ser una dirección específica RFC 1918 para IPv4 o ULA para IPv6. Defina ambas variables `MCP_TLS_CERT_FILE` y `MCP_TLS_KEY_FILE`; la clave privada debe tener permisos `0600` en POSIX. Configure explícitamente `MCP_ALLOWED_HOSTS` con el nombre y puerto del certificado y sin comodines en el host. Para filtrar las conexiones por dirección de origen, configure `MCP_ALLOWED_SOURCES` con redes privadas estrictas. El servidor usa la dirección real del par TCP e ignora `X-Forwarded-For`. No use `0.0.0.0`, `::` ni direcciones públicas. Uvicorn requiere TLS 1.2 o posterior. El servidor no debe exponerse a Internet ni a través de Cloudflare.
 

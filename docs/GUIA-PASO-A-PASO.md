@@ -419,31 +419,40 @@ Compruebe dentro de Claude Code con `/mcp`: debe aparecer `itflow` conectado y c
 
 **Dónde:** PowerShell, en su PC.
 
-Codex lee el certificado de una variable de entorno y el token de otra. A diferencia de Claude
-Code, **Codex necesita que esas variables sean permanentes**, porque el proceso que abre la
-conexión no es la ventana donde usted las escribe. Definirlas con `$env:` solo sirve para esa
-ventana, y es la causa más común de que el MCP aparezca registrado pero falle el TLS.
+**No use variables de entorno para el token de Codex.** Codex en Windows se instala como app de
+la Store (MSIX) y su proceso no recibe las variables de usuario nuevas: el síntoma es que Codex
+arranca y dice que *no tiene* la variable, aunque usted la vea guardada en su perfil. Reiniciar
+Codex no basta; haría falta cerrar la sesión de Windows entera, y aun así depende de qué proceso
+lo lance (ERR-047).
+
+Lo que sí funciona es poner la cabecera en su propia configuración. Registre el servidor y añada la
+cabecera:
 
 ```powershell
-[Environment]::SetEnvironmentVariable("MIAUTRIX_MCP_TOKEN", "<el token de codex-reader>", "User")
-codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech/mcp --bearer-token-env-var MIAUTRIX_MCP_TOKEN
+codex mcp add miautrix_itflow --url https://mcp-flow.miautrix.tech/mcp
 ```
 
-Tampoco aquí hace falta variable de confianza. **No intente usar `CODEX_CA_CERTIFICATE` con un
-certificado privado:** Codex en Windows delega la validación al motor de certificados del sistema,
-así que esa variable no se aplica a la conexión MCP y el handshake muere con `PartialChain`. Eso es
-exactamente lo que nos llevó al túnel (ERR-045).
+Y luego, al final de `~/.codex/config.toml`:
 
-`--bearer-token-env-var` recibe el **nombre** de la variable, no el token, y Codex le pone el
-prefijo `Bearer` por su cuenta: la variable guarda el token pelado. Compruebe cómo quedó con
-`codex mcp get miautrix_itflow`.
+```toml
+[mcp_servers.miautrix_itflow.http_headers]
+Authorization = "Bearer EL_TOKEN_DE_CODEX_READER"
+```
 
-**Reinicie Codex por completo** después de esto. Un proceso que ya estaba corriendo no ve las
-variables nuevas, por mucho que estén bien puestas.
+El prefijo `Bearer` va **incluido** en el valor. Compruebe cómo quedó con
+`codex mcp get miautrix_itflow`: debe mostrar `http_headers: Authorization=*****`.
 
-> Una variable de usuario no es una caja fuerte: cualquier programa que corra con su cuenta puede
-> leerla, igual que podría leer el `config.toml`. La ventaja frente a escribir el token en el
-> archivo de configuración es que no viaja si usted comparte o respalda ese archivo.
+No hace falta ninguna variable de confianza para el certificado. **No intente usar
+`CODEX_CA_CERTIFICATE` con un certificado privado:** Codex en Windows delega la validación al motor
+de certificados del sistema, así que esa variable no se aplica a la conexión MCP y el handshake
+muere con `PartialChain`. Eso es exactamente lo que nos llevó al túnel (ERR-045).
+
+**Reinicie Codex** después de editar el archivo, que se lee al arrancar.
+
+> El token queda en texto plano en `config.toml`. Conviene saber quién puede leer ese archivo: en
+> este equipo, además de usted y los administradores, el grupo `CodexSandboxUsers` tiene permiso de
+> lectura. Por eso la identidad de Codex es `reader` y no algo con escritura. Compruebe los permisos
+> con `(Get-Acl "$env:USERPROFILE\.codex\config.toml").Access`.
 
 > **Hermes sigue sin declararse cliente soportado en la versión 1.0** (D-24), pero la razón
 > original desapareció: con el certificado público de Cloudflare ya no hay ninguna raíz privada que
@@ -535,7 +544,8 @@ haría antes de hacerlo; úselo siempre primero.
 | Cloudflare devuelve `403` y el journal del MCP no registra nada | La petición no llegó al MCP. O la regla de WAF bloqueó su IP, o la protección de bots rechazó el *user agent* del cliente: medido, `Python-urllib` da 403 mientras `curl` y `node` dan 200 (ERR-046) |
 | El MCP registra `Refused source address` con la IP del túnel | Falta la IP del conector en `MCP_ALLOWED_SOURCES`. Añádala con `configure-public-tls` |
 | Codex dice que el servidor está registrado pero el TLS falló antes de responder | Al proceso de Codex le falta `CODEX_CA_CERTIFICATE`. Lo más probable es que la definiera con `$env:` en una ventana, en vez de como variable de usuario permanente. Póngala con `SetEnvironmentVariable(..., "User")` y **reinicie Codex** |
-| Codex conecta pero responde `401` | La variable del token está vacía, mal escrita o apunta a un `sha256` que no está en las identidades. Compruebe el nombre con `codex mcp get` y que la variable exista en el ámbito `User` |
+| Codex dice que el proceso no tiene la variable del token, aunque esté guardada en su perfil | Es MSIX: no recibe variables de usuario nuevas. Ponga la cabecera en `config.toml` como arriba, en vez de usar `--bearer-token-env-var` (ERR-047) |
+| Codex conecta pero responde `401` | La cabecera falta, le falta el prefijo `Bearer`, o su `sha256` no está en las identidades. Compruebe con `codex mcp get miautrix_itflow` que aparece `http_headers: Authorization=*****` |
 | El cliente responde `403` | Su dirección no está en `--allowed-sources`. Se arregla volviendo a ejecutar `configure-public-tls` con la lista correcta |
 | El cliente responde `401` | El token es incorrecto, o su `sha256` no está en el archivo de identidades |
 | `start` devuelve 1 pero `/healthz` responde | Hay una operación anterior sin terminar. `status` lo dice. Repita el comando que se interrumpió; no borre `interrupted.json` |
@@ -559,7 +569,7 @@ sección 13 cubre la recuperación de los casos raros.
 | [API-CONTRACT.md](API-CONTRACT.md) | Qué recibe y devuelve cada una de las 26 herramientas |
 | [SECURITY.md](SECURITY.md) | El modelo de seguridad y sus límites |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Cómo está construido por dentro |
-| [ERROR_LOG.md](ERROR_LOG.md) | Los 46 defectos encontrados en desarrollo, despliegue y conexión de clientes y cómo se cerraron |
+| [ERROR_LOG.md](ERROR_LOG.md) | Los 48 defectos encontrados en desarrollo, despliegue y conexión de clientes y cómo se cerraron |
 | [RELEASE-NOTES.md](RELEASE-NOTES.md) | Qué trae la versión 1.0 |
 
 ---
