@@ -345,3 +345,71 @@ crear claves de API: se emiten desde su interfaz web, por una persona. El proced
 clave nueva en ITFlow, escribirla en el archivo que apunta `ITFLOW_API_KEY_FILE` sin eco en pantalla,
 reiniciar el servicio, comprobar con `itflow_health` que `reads_authorized` sigue en `true`, y
 **entonces** revocar la anterior en ITFlow. Importa porque el valor actual llegó al transcript.
+
+## Identidad `orchestrator` y upgrade a 1.0.2 — 2026-12-12
+
+### La identidad
+
+Creada a petición del owner: «ayudame a crear un token de orchestrator». Se eligió `orchestrator` y
+no `executor` porque un `executor` **no puede actualizar un proyecto**; solo añade notas, horas,
+bloqueos, peticiones de aprobación y completa tareas. Los roles son acumulativos
+(`reader 0 < executor 1 < orchestrator 2 < owner 3`), así que `orchestrator` incluye las cinco de
+`executor` más proyectos, tareas, plantillas, paquetes de trabajo y documentos.
+
+| Campo | Valor |
+|---|---|
+| `name` | `claude-orchestrator` |
+| `role` | `orchestrator` |
+| `client_ids` | `[1]` |
+| `project_ids` | `[]` |
+
+`project_ids = []` no es un descuido: una lista vacía **restringe** a nada explícito, y
+`Policy.allows` deja pasar además los proyectos que el propio MCP creó, para los roles
+`orchestrator` y `owner`. El efecto es que esta identidad puede crear proyectos del cliente 1 y
+administrar **solo los que ella misma cree**, sin alcanzar ninguno que el owner cree a mano. Cuando
+el owner dé el `project_id` del proyecto piloto, se añade a esa lista: una línea, una recarga,
+**sin token nuevo**.
+
+Validada con `check` antes de reiniciar: «Configuration is valid; ITFlow was not contacted». El
+token quedó en `/root/mcp-tokens.txt` (`0600`) y su valor no pasó por el transcript.
+
+### Lo que esa prueba descubrió: ERR-051
+
+Al comprobar que el modo solo lectura bloquea una escritura con el token nuevo, la escritura **se
+bloqueó** pero el rechazo **no apareció en la auditoría**. El journal mostró
+`AttributeError: 'C15Runner' object has no attribute 'audit_refusal'`.
+
+En 1.0.0 y 1.0.1, **ningún intento denegado quedaba registrado**, en producción, desde la primera
+instalación. Está en ERR-051 con las tres capas del arreglo. La más importante: las 1079 pruebas
+construían un `OperationRunner` desnudo, un cableado que producción nunca usa.
+
+### Upgrade a 1.0.2
+
+| Artefacto | SHA256 |
+|---|---|
+| `miautrix_itflow_mcp-1.0.2-py3-none-any.whl` | `b6675a346654100e596a8a332c9dc7bd50075c1f71227beb8ef1c9eef6524d3a` |
+| `release-1.0.2.tar.gz` | `65b7fac7c55964504048f6e60f8e8d1d0089208ccf6689530b1c1734d9ea1395` |
+
+Hash idéntico en origen y destino. Respaldo previo `database-1797111966.sqlite3`, esquema 3.
+
+| Comprobación | Resultado |
+|---|---|
+| `upgrade` | código 0, `release-b05132f9f56b22fd`, servicio activo |
+| `status` | `health=healthy`, aislamiento verificado, `interrupted=no`, rollback disponible |
+| `itflow_health` por el túnel | `mcp_version: 1.0.2`, `reads_authorized: true`, `effective_client_ids: [0, 1]` |
+| Escritura con modo solo lectura | `ok: false`, `error.code = "forbidden"`, `retryable: false` — antes era un error opaco |
+| Fila de auditoría del rechazo | `claude-orchestrator \| create_project \| denied \| forbidden` — **antes no existía ninguna** |
+| `projects_created` y `operations` | 0 y 0: nada se escribió ni se reservó |
+| Sesión de Claude Code | siguió conectada durante el upgrade |
+
+Suite al publicar: **1081 pruebas pasan**, 17 omitidas; ruff, formato y `mypy --strict` limpios.
+
+### Lo que falta para escribir de verdad
+
+Sigue siendo del owner, y nada de esto lo hace el agente por su cuenta:
+
+1. El **`project_id`** del proyecto piloto, para acotar la identidad.
+2. El **respaldo de ITFlow** confirmado.
+3. Decir explícitamente que se habilite la escritura: `MCP_READ_ONLY=false`.
+
+Hasta entonces el modo sigue en `true` y, como se midió arriba, una escritura se rechaza y se audita.

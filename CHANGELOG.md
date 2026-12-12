@@ -22,6 +22,14 @@ la primera instalación, **ningún intento denegado se auditaba**.
   contra un `OperationRunner` desnudo, un cableado que producción nunca usa. Esa divergencia es la
   razón de fondo por la que el defecto llegó al servidor.
 
+### Operación
+- 1.0.2 instalada en el LXC de producción (`release-b05132f9f56b22fd`), con respaldo previo. Medido
+  ahí: una escritura en modo solo lectura devuelve `forbidden` y **deja fila de auditoría**, que es
+  lo que no ocurría. Nada se escribió ni se reservó.
+- Identidad `claude-orchestrator` creada a petición del owner: `client_ids = [1]`,
+  `project_ids = []`, de modo que solo alcanza los proyectos que el propio MCP cree. Su token está
+  en `/root/mcp-tokens.txt`. La escritura sigue deshabilitada.
+
 
 ### Documentación
 - `docs/GUI-1.5.md`: definición del **panel de administración de la versión 1.5**, aprobada por el

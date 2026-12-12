@@ -172,6 +172,9 @@ No hay sandbox de ITFlow: se aplica D-08.
 - [x] Rotar el token Bearer de `codex-reader`, a petición del owner el 2026-12-12. El nuevo está en `/root/mcp-tokens.txt` (`0600`); el anterior devuelve 401, comprobado. Su valor nunca pasó por el transcript
 - [ ] **El owner pega el token nuevo de `codex-reader`** en `~/.codex/config.toml`, bajo `[mcp_servers.miautrix_itflow.http_headers]`. Hasta entonces Codex dará 401
 - [ ] **Rotar la API key de ITFlow.** Su valor llegó al transcript. No se puede hacer desde el agente: ITFlow no expone ningún endpoint para crear claves, se emiten desde su interfaz web. El procedimiento está en `docs/INSTALL-APPROVAL.md`
+- [x] Publicar **1.0.2** e instalarla. Hecho el 2026-12-12: arreglo de ERR-051, el defecto más grave del proyecto. Medido en el servidor: una escritura en modo solo lectura devuelve `forbidden` y deja fila de auditoría `denied|forbidden`, que antes no existía
+- [x] Crear la identidad `claude-orchestrator` (`client_ids = [1]`, `project_ids = []`), a petición del owner el 2026-12-12. Token en `/root/mcp-tokens.txt`, sin pasar por el transcript
+- [ ] **El owner da el `project_id` del proyecto piloto**, para añadirlo a `project_ids` de esa identidad: una línea y una recarga, sin token nuevo
 - [ ] Probar `rollback` en el LXC del owner. En laboratorio está verificado: 20 ciclos de upgrade con rollback, más `rollback --preview` y `--yes`. El respaldo de destino está disponible en el servidor
 
 ### 3.4 Versión 1.5 — panel de administración
