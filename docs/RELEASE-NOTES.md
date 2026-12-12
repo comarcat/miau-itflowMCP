@@ -1,5 +1,47 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.0.1 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Versión de corrección sobre 1.0.0, instalada el mismo día.
+
+Las **26 herramientas, los endpoints y los contratos son los mismos**. No hay cambio de
+comportamiento en ninguna lectura ni escritura, ni migración de base de datos, ni nada que tocar en
+los clientes: quien ya esté conectado sigue conectado después del `upgrade`.
+
+### Por qué existe
+
+Al leer datos reales por primera vez, el listado de clientes volvió vacío y nada en la respuesta
+decía por qué. La causa era de configuración —el alcance solo admitía el cliente interno 0— pero
+destapó dos huecos de **diagnóstico** en el producto, los dos corregidos aquí.
+
+### Qué cambia
+
+- **ERR-049.** Un listado vacío ya se puede diagnosticar, y el listado sigue sin insinuar nada.
+  `itflow_health` informa a cada llamante de **su propio** alcance efectivo: `effective_client_ids`,
+  la intersección del alcance de su identidad con la allowlist global, y
+  `scope_narrowed_to_projects_or_tickets`. El listado permanece **idéntico byte a byte** haya o no
+  filas fuera de alcance, porque lo contrario le diría a un ejecutor acotado que existe algo que no
+  puede ver. Un primer intento de advertir dentro del propio listado violaba esa garantía y lo
+  rechazaron las pruebas compartidas de lectura; queda escrito en S-17 de
+  [SECURITY.md](SECURITY.md) para que no vuelva a intentarse.
+- **ERR-050.** `itflow_health` separa alcanzable de autorizada. Publica `reads_authorized` aparte de
+  `itflow_available`, y advierte cuando **todos** los endpoints comprobados responden `denied`,
+  señalando la API key y su caducidad. Antes, una clave inválida o caducada se leía como un ITFlow
+  sano, porque un rechazo de ITFlow prueba que ITFlow contesta.
+
+### Qué comprobar después del upgrade
+
+| Comprobación | Esperado |
+|---|---|
+| `status` del instalador | `health=healthy`, release nueva, `isolation=verified in service namespace` |
+| `serverInfo.version` por MCP | `1.0.1` |
+| `itflow_health` | `reads_authorized: true` y `effective_client_ids` con su alcance real |
+| Herramientas expuestas | 26, las mismas |
+
+El `rollback` a 1.0.0 es seguro: no hay cambio de esquema que deshacer.
+
+---
+
 ## 1.0.0 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Primera versión instalada y en marcha.

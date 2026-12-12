@@ -4,7 +4,12 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
-## [Sin publicar]
+## [1.0.1] — 2026-12-12
+
+Versión de corrección. No cambia ninguna herramienta, ningún endpoint ni ningún contrato: los dos
+arreglos son de **diagnóstico**, que es justo lo que faltaba cuando el owner leyó datos reales por
+primera vez. Nada de lo que 1.0.0 hacía deja de hacerse, y el alcance sigue siendo el de la
+definición v0.1.
 
 ### Corregido
 - Un listado que el filtro de alcance vacía ya no es indistinguible de un ITFlow sin datos, y el
