@@ -261,6 +261,41 @@ es lo que garantiza que nunca guarda algo que impediría arrancar.
 Un cambio a la vez, con un cerrojo en proceso: dos pestañas no se pisan, y la segunda recibe un
 conflicto explícito en vez de mezclar.
 
+## 9b. Lo que deja de funcionar como antes, y hay que escribir en el runbook
+
+Después de que la importación corra —y corre **siempre**, por D-35, incluso con el panel
+apagado— dos variables de `server.env` dejan de tener efecto:
+
+| Variable | Qué pasa después de migrar |
+|---|---|
+| `ITFLOW_BASE_URL` | el valor efectivo viene de la base, por D-40 |
+| `ITFLOW_HOST_HEADER` | igual |
+
+El servidor **no avisa**: lee la base y el fichero queda ahí, con un valor que ya no manda. Quien
+depure un reapuntado fallido va a editar `server.env`, reiniciar, y ver que nada cambia. Es la
+clase de trampa que se descubre de madrugada y por alguien que no estuvo en esta conversación.
+
+Tres obligaciones que salen de esto, y ninguna es de la ronda 1:
+
+1. El **runbook** tiene que decir dónde vive cada valor **después** de migrar, no solo antes. La
+   sección de instalación de hoy describe un mundo donde `server.env` es la única verdad.
+2. El instalador debería **comentar o anotar** esas dos líneas en `server.env` al migrar, en vez
+   de dejarlas con aspecto de activas. No borrarlas: la semilla de arranque de D-45 las necesita.
+3. `itflow_health` ya reporta la fuente activa de la key por D-45. Que haga lo mismo con la
+   dirección y el Host cuesta casi nada y cierra la pregunta «¿de dónde salió este valor?» sin
+   entrar a la base.
+
+Los techos de red **no** tienen este problema, y conviene decir por qué: `MCP_READ_ONLY`, las
+listas de clientes y proyectos y `MCP_ALLOWED_SOURCES` siguen leyéndose del entorno en cada
+arranque, y lo guardado solo puede ser un subconjunto. Medido en el código de la ronda 1: el
+cargador rechaza con `ConfigError` si lo guardado excede el entorno, y para las redes exige
+`subnet_of` contra el techo.
+
+Y un detalle del despliegue real que el runbook tampoco dice: la configuración de red **no está en
+`server.env`**. Vive en un segundo fichero, `/etc/miautrix-itflow-mcp/network.env`, que la unidad
+carga después y que por tanto gana. Validar solo `server.env` valida una configuración que el
+servicio no usa.
+
 ## 10. Autenticación y sesión
 
 | Aspecto | Decisión | Por qué |
