@@ -201,3 +201,33 @@ Ejecutada sobre la misma instalación, con el camino documentado de `upgrade`.
 Con esto el camino de `upgrade` queda probado en el LXC del owner, no solo en laboratorio. El
 `rollback` sigue probado solo en laboratorio (20 ciclos); el respaldo de destino está disponible
 por si hace falta.
+
+### Clientes conectados — 2026-12-12
+
+Publicado por el túnel de Cloudflare (D-27), ambos clientes conectan con la confianza por defecto
+de Windows, sin ninguna variable de certificado.
+
+| Cliente | Evidencia |
+|---|---|
+| Claude Code | `claude mcp list` reporta `itflow: https://mcp-flow.miautrix.tech/mcp (HTTP) - ✔ Connected` |
+| Codex | expone las **26** herramientas en sesión; `itflow_health` confirma ITFlow accesible y modo solo lectura |
+| Servidor | `serverInfo.version = 1.0.0`; `initialize` 200 por SSE a través de Cloudflare |
+
+El catálogo incluye las herramientas de mutación y el modo solo lectura las bloquea: es el
+comportamiento previsto, no una omisión.
+
+**Esto da evidencia real para A01** (conexión y descubrimiento: `tools/list` y lectura funcionan,
+sin secretos en las respuestas) **y para la mitad de lectura de A16** (clientes MCP: Claude Code y
+Codex). La mitad de escritura de A16 y el resto de A02–A15, A17 y A18 siguen pendientes y requieren
+el respaldo de ITFlow y el proyecto piloto. Las casillas las marca el owner en
+`docs/UAT-CHECKLIST.md`; aquí solo queda anotada la medición.
+
+### Tokens vigentes
+
+| Identidad | Rol | Dónde vive el token del cliente |
+|---|---|---|
+| `claude-reader` | reader | `.claude.json` del perfil de Claude Code. Rotado dos veces el 2026-12-12 por fugas al transcript (ERR-048); los anteriores devuelven 401 |
+| `codex-reader` | reader | `~/.codex/config.toml`, en `http_headers` (ERR-047). Legible también por `CodexSandboxUsers` |
+
+Los valores vigentes están solo en `/root/mcp-tokens.txt` del LXC, modo `0600`, y en la
+configuración de cada cliente. Ninguno de los dos vigentes pasó por el transcript.
