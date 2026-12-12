@@ -445,3 +445,39 @@ MCP cree (`projects_created`). El alcance por cliente sigue siendo `[1]`.
 Lo que **no** cambió: los techos de cliente (`MCP_ALLOWED_CLIENT_IDS=0,1`), los roles, ni los
 gates humanos. `request_approval` sigue siendo obligatorio donde la política lo exige, y la
 instrucción del owner de no aprobar gates humanos por cuenta del agente sigue vigente.
+
+## 2026-12-12 — Primera escritura productiva, y la identidad `claude-pm`
+
+La primera escritura la hizo el owner desde su cliente, con `claude-orchestrator`:
+
+| Dato | Valor |
+|---|---|
+| Operación | `create_project`, `operation_id = miau-itflowMCP-create-20261212` |
+| Resultado | `ok: true`, `verification: verified` |
+| Proyecto | `project_id = 1`, `PRJ-1`, `miau-itflowMCP`, cliente 1 |
+| Referencia MCP | `MCP-REF:49e7361b91d4734f` en la descripción |
+| Fila de auditoría | 18, `claude-orchestrator | create_project | succeeded` |
+
+### La segunda escritura falló, y eso confirmó ERR-051 en producción
+
+Al intentar abrir el primer paquete de trabajo desde la sesión del arquitecto, el servidor
+respondió `forbidden` y **lo auditó** (fila 21, `claude-reader | create_work_package | denied |
+forbidden`). Es la primera vez que un rechazo queda registrado con escritura habilitada: la
+causa era simplemente que esa sesión usaba un token de rol `reader`.
+
+### Identidad nueva
+
+| Paso | Resultado |
+|---|---|
+| Respaldos | `/root/identities.toml.bak-pm-1797117422`, `/root/mcp-tokens.txt.bak-pm-1797117422` |
+| Identidad | `claude-pm`, `role = "orchestrator"`, `client_ids = [1]`, `project_ids = []` |
+| `token_sha256` | `5440f26f79a54ad9d65bde31593302996a982093d9b9a44c3df516418699d5a8` |
+| Token en claro | solo en `/root/mcp-tokens.txt` (0600) del LXC; nunca en el repo ni en el transcript |
+| `check` con el entorno del servicio | `Configuration is valid; ITFlow was not contacted` |
+| Reinicio | `active`, arranque limpio en el journal |
+| Identidades totales | 4 |
+
+El cliente del arquitecto (`mcpServers.itflow` en su perfil) ya apunta al token nuevo, con
+respaldo del fichero anterior. **No toma efecto hasta reiniciar esa sesión**: la conexión MCP se
+establece al arrancar, y se midió que sigue presentando el token anterior
+(`effective_client_ids: [0, 1]`, propio de `claude-reader`, en vez de `[1]`).
