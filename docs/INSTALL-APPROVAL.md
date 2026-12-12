@@ -413,3 +413,35 @@ Sigue siendo del owner, y nada de esto lo hace el agente por su cuenta:
 3. Decir explícitamente que se habilite la escritura: `MCP_READ_ONLY=false`.
 
 Hasta entonces el modo sigue en `true` y, como se midió arriba, una escritura se rechaza y se audita.
+
+## 2026-12-12 — Escritura habilitada (`MCP_READ_ONLY=false`)
+
+El owner la autorizó explícitamente: *"habilita escritura, el respaldo de ITFlow ya esta hecho,
+elimine el snapshot anterior xq todo esta bien, cree uno antes de los cambios y de nuestra
+operacion de pruebas de escritura"*. Es la primera vez que el servidor puede escribir en ITFlow.
+
+Condiciones que el owner declaró cumplidas antes del cambio:
+
+| Condición | Estado declarado |
+|---|---|
+| Respaldo de ITFlow | hecho |
+| Snapshot de Proxmox | creado antes del cambio (el anterior se eliminó) |
+| Autorización explícita | sí, en el mensaje citado |
+
+De la lista "lo que falta para escribir de verdad", el punto 1 (el `project_id` del proyecto
+piloto) **sigue pendiente**: la escritura se habilitó sin acotar la identidad a un proyecto,
+porque `claude-orchestrator` tiene `project_ids = []` y alcanza solo los proyectos que el propio
+MCP cree (`projects_created`). El alcance por cliente sigue siendo `[1]`.
+
+| Paso | Resultado |
+|---|---|
+| Respaldo de `server.env` | `/root/server.env.bak-rw-<ts>` |
+| `MCP_READ_ONLY` | `true` → `false` |
+| `miautrix-itflow-mcp check` | `Configuration is valid; ITFlow was not contacted` |
+| Reinicio del servicio | `service=active`, `health=healthy` |
+| Aislamiento | `verified in service namespace`, `interrupted=no` |
+| `itflow_health` por el túnel | `read_only: false`, `mcp_version: 1.0.2`, `reads_authorized: true`, `effective_client_ids: [0, 1]`, seis endpoints `available` |
+
+Lo que **no** cambió: los techos de cliente (`MCP_ALLOWED_CLIENT_IDS=0,1`), los roles, ni los
+gates humanos. `request_approval` sigue siendo obligatorio donde la política lo exige, y la
+instrucción del owner de no aprobar gates humanos por cuenta del agente sigue vigente.
