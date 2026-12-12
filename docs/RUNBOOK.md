@@ -353,6 +353,15 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py sta
 
 **Debe aparecer:** release nueva, servicio activo, health e aislamiento correctos. El servicio detenido antes del upgrade queda detenido. Si el comando falla, revisa el resumen de recuperación y `status`; no cambies symlinks ni unit manualmente.
 
+> **No confíe solo en el código de salida del `upgrade`: ejecute `status` después, siempre.**
+> Está medido que `upgrade` puede devolver 0 dejando detenido un servicio que estaba activo
+> (ERR-040). `status` no lo oculta: dice `service=stopped` y `health=not checked`. Si eso ocurre,
+> un solo `start` lo recupera y no hay pérdida de datos.
+>
+> El upgrade nominal interrumpe el oyente **entre 1,94 y 1,96 segundos**, medido con sondas cada
+> 100 ms por la revisión de la ronda 9. Si la interrupción dura mucho más, algo va mal.
+
+
 Para volver a la versión anterior:
 
 ```bash
