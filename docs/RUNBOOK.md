@@ -418,7 +418,7 @@ puede dejar la generación confirmada eliminada (ERR-035).
 Recuperación: vuelva a ejecutar el mismo comando con los dos PEM del certificado de origen.
 
 ```bash
-sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py configure-public-tls \n  --bind 10.11.1.30 --allowed-sources 172.16.101.31,10.11.1.91 \n  --cert /root/mcp-origin-fullchain.pem --key /root/mcp-origin-key.pem
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py configure-public-tls --bind 10.11.1.30 --allowed-sources 172.16.101.31,10.11.1.91 --cert /root/mcp-origin-fullchain.pem --key /root/mcp-origin-key.pem
 sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py start
 ```
 
