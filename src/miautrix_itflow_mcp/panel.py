@@ -9,6 +9,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+import ssl
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,9 +17,12 @@ from importlib.resources import files
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
+import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
+
+from .config import ConfigError, validate_identity_mapping
 
 if TYPE_CHECKING:
     from .storage.admin import AdminStorage
@@ -102,6 +106,7 @@ class Panel:
         self._sessions: dict[str, _Session] = {}
         self._failures: dict[tuple[str, str], tuple[int, float]] = {}
         self._lock = asyncio.Lock()
+        self._configuration_lock = asyncio.Lock()
 
     def _sign(self, session_id: str) -> str:
         signature = hmac.digest(self.admin.secret_key, session_id.encode(), "sha256")
@@ -401,7 +406,8 @@ class Panel:
         history = await self.admin.database.admin_read(
             lambda db: db.execute(
                 "SELECT action,actor,detail_json,timestamp FROM admin_audit "
-                "WHERE action IN ('admin.created','admin.password_reset') ORDER BY id DESC"
+                "WHERE action IN ('admin.created','admin.password_reset') "
+                "ORDER BY id DESC LIMIT 1000"
             ).fetchall()
         )
         history_by_user: dict[str, dict[str, str]] = {}
@@ -670,6 +676,269 @@ class Panel:
         )
         return JSONResponse(page)
 
+    async def identities(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=request.method == "POST")
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        source = request.client.host if request.client else "unknown"
+        if request.method == "GET":
+            rows = await self.admin.database.admin_read(
+                lambda db: [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT name,role,client_ids_json,project_ids_json,ticket_ids_json,enabled "
+                        "FROM identities ORDER BY name"
+                    ).fetchall()
+                ]
+            )
+            return JSONResponse(
+                {
+                    "identities": [
+                        {
+                            "name": row["name"],
+                            "role": row["role"],
+                            "client_ids": json.loads(row["client_ids_json"]),
+                            "project_ids": json.loads(row["project_ids_json"])
+                            if row["project_ids_json"]
+                            else None,
+                            "ticket_ids": json.loads(row["ticket_ids_json"])
+                            if row["ticket_ids_json"]
+                            else None,
+                            "enabled": bool(row["enabled"]),
+                        }
+                        for row in rows
+                    ]
+                }
+            )
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            try:
+                body = await request.json()
+                name, role = body["name"], body["role"]
+                clients, projects, tickets = (
+                    body["client_ids"],
+                    body.get("project_ids"),
+                    body.get("ticket_ids"),
+                )
+                if not isinstance(name, str) or not isinstance(role, str):
+                    raise ValueError
+                mapping = {
+                    "identity": [
+                        {
+                            "name": name,
+                            "role": role,
+                            "token_sha256": "0" * 64,
+                            "client_ids": clients,
+                            **({} if projects is None else {"project_ids": projects}),
+                            **({} if tickets is None else {"ticket_ids": tickets}),
+                        }
+                    ]
+                }
+                _identities, _credentials, problems = validate_identity_mapping(mapping)
+                if problems:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            try:
+                token = await self.admin.create_identity(
+                    name, role, clients, projects, tickets, session.username, source
+                )
+            except sqlite3.IntegrityError:
+                return JSONResponse({"error": "conflict"}, status_code=409)
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"name": name, "token": token}, status_code=201)
+
+    async def identity_action(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            source = request.client.host if request.client else "unknown"
+            changed = await self.admin.revoke_identity(
+                request.path_params["name"], session.username, source
+            )
+            if not changed:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"ok": True})
+
+    async def identity_api_key(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            try:
+                body = await request.json()
+                value = body.get("api_key")
+                if value is not None and not isinstance(value, str):
+                    raise ValueError
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            name = request.path_params["name"]
+            exists = await self.admin.database.admin_read(
+                lambda db: db.execute(
+                    "SELECT 1 FROM identities WHERE name=? AND enabled=1", (name,)
+                ).fetchone()
+            )
+            if exists is None:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            source = request.client.host if request.client else "unknown"
+            timestamp = datetime.now(UTC).isoformat()
+            if value is None:
+                await self.admin.database.admin_write(
+                    lambda db: (
+                        db.execute(
+                            "DELETE FROM mcp_secrets WHERE key=?",
+                            (f"identity:{name}:itflow_api_key",),
+                        ),
+                        db.execute(
+                            "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                            "VALUES(?,?,?,?,?)",
+                            (
+                                timestamp,
+                                session.username,
+                                "identity.api_key_reset",
+                                source,
+                                json.dumps({"name": name}, separators=(",", ":")),
+                            ),
+                        ),
+                    )
+                )
+            else:
+                await self.admin.store_identity_api_key(
+                    name, value, actor=session.username, source=source
+                )
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"ok": True})
+
+    @staticmethod
+    def _settings_match(actual: Any, expected: Any) -> bool:
+        from dataclasses import fields
+
+        return all(
+            (
+                hmac.compare_digest(
+                    actual.itflow_api_key.reveal(), expected.itflow_api_key.reveal()
+                )
+                if item.name == "itflow_api_key"
+                else getattr(actual, item.name) == getattr(expected, item.name)
+            )
+            for item in fields(expected)
+        )
+
+    @classmethod
+    def _runtime_matches(cls, snapshot: Any, expected: Any, expected_keys: dict[str, str]) -> bool:
+        compare_keys = getattr(snapshot, "identity_api_keys_match", None)
+        return (
+            cls._settings_match(snapshot.current(), expected)
+            and callable(compare_keys)
+            and compare_keys(expected_keys)
+        )
+
+    async def settings(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=request.method == "PATCH")
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if request.method == "GET":
+            values = await self.admin.load_settings_mapping()
+            visible = {
+                key: values[key]
+                for key in (
+                    "read_only",
+                    "allowed_client_ids",
+                    "allowed_project_ids",
+                    "allowed_sources",
+                    "itflow_base_url",
+                    "itflow_host_header",
+                )
+                if key in values
+            }
+            return JSONResponse({"settings": visible})
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            try:
+                proposal = await request.json()
+                if not isinstance(proposal, dict):
+                    raise ValueError
+                proposal.pop("csrf_token", None)
+                values, api_key, expected = await self.admin.validate_settings_proposal(proposal)
+            except (ValueError, json.JSONDecodeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            except ConfigError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            source = request.client.host if request.client else "unknown"
+            await self.admin.save_settings_proposal(values, api_key, session.username, source)
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None:
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            if not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"ok": True})
+
     def routes(self) -> list[Route]:
         return [
             Route("/", self.root, methods=["GET"]),
@@ -679,6 +948,10 @@ class Panel:
             Route("/logout", self.logout_page, methods=["GET"]),
             Route("/api", self.api_not_found, methods=["GET", "POST", "PATCH", "DELETE"]),
             Route("/api/users", self.users, methods=["GET"]),
+            Route("/api/identities", self.identities, methods=["GET", "POST"]),
+            Route("/api/identities/{name:str}/revoke", self.identity_action, methods=["POST"]),
+            Route("/api/identities/{name:str}/api-key", self.identity_api_key, methods=["PATCH"]),
+            Route("/api/settings", self.settings, methods=["GET", "PATCH"]),
             Route("/api/session", self.session_info, methods=["GET"]),
             Route("/api/users/{username:str}", self.user_action, methods=["DELETE"]),
             Route(

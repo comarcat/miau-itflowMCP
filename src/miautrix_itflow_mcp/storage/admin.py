@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import secrets
 import sqlite3
 import tomllib
 from collections.abc import Mapping
@@ -328,6 +329,9 @@ class AdminStorage:
         self,
         boot_settings: Settings,
         boot_environment: Mapping[str, str],
+        *,
+        settings_override: Mapping[str, object] | None = None,
+        api_key_override: str | None = None,
     ) -> tuple[Settings, dict[str, str]]:
         """Read, validate and decrypt one consistent set of values for a runtime generation."""
 
@@ -352,8 +356,9 @@ class AdminStorage:
             ).fetchall()
             secret_rows = db.execute(
                 "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
-                "FROM mcp_secrets WHERE identity_name IS NOT NULL "
-                "AND key LIKE 'identity:%:itflow_api_key' ORDER BY identity_name"
+                "FROM mcp_secrets WHERE (identity_name IS NOT NULL "
+                "AND key LIKE 'identity:%:itflow_api_key') OR key='itflow_api_key' "
+                "ORDER BY identity_name"
             ).fetchall()
             return complete, settings_rows, identity_rows, secret_rows
 
@@ -363,6 +368,8 @@ class AdminStorage:
         if complete is None:
             raise ConfigError(["MCP_IDENTITIES_FILE: one-way import is incomplete."])
         stored = {str(key): json.loads(value) for key, value in settings_rows}
+        if settings_override is not None:
+            stored.update(settings_override)
         identity_data: Mapping[str, object] = {
             "identity": [
                 {
@@ -376,7 +383,7 @@ class AdminStorage:
                 for row in identity_rows
             ]
         }
-        api_key = boot_settings.itflow_api_key.reveal()
+        api_key = api_key_override or boot_settings.itflow_api_key.reveal()
         values = {key: value.strip() for key, value in boot_environment.items()}
         values.pop("ITFLOW_API_KEY_FILE", None)
         values["ITFLOW_API_KEY"] = api_key
@@ -451,6 +458,14 @@ class AdminStorage:
         identity_api_keys: dict[str, str] = {}
         for row in secret_rows:
             key, identity_name = row[0], row[1]
+            if key == "itflow_api_key" and identity_name is None and api_key_override is None:
+                api_key = decrypt_secret(
+                    self.secret_key,
+                    "itflow_api_key",
+                    "primary",
+                    (row[2], row[3], row[4], row[5], row[6]),
+                )
+                continue
             if (
                 not isinstance(identity_name, str)
                 or key != f"identity:{identity_name}:itflow_api_key"
@@ -462,6 +477,12 @@ class AdminStorage:
                 identity_name,
                 (row[2], row[3], row[4], row[5], row[6]),
             )
+        if api_key != settings.itflow_api_key.reveal():
+            from dataclasses import replace
+
+            from ..config import Secret
+
+            settings = replace(settings, itflow_api_key=Secret(api_key))
         return settings, identity_api_keys
 
     async def runtime_settings(
@@ -580,7 +601,13 @@ class AdminStorage:
         return result
 
     async def store_identity_api_key(
-        self, identity_name: str, value: str, expires_at: str | None = None
+        self,
+        identity_name: str,
+        value: str,
+        expires_at: str | None = None,
+        *,
+        actor: str | None = None,
+        source: str | None = None,
     ) -> None:
         """Store an encrypted per-identity key; callers must not hold the transaction over I/O."""
         envelope = encrypt_secret(self.secret_key, "itflow_api_key", identity_name, value)
@@ -594,5 +621,218 @@ class AdminStorage:
                 "nonce=excluded.nonce,ciphertext=excluded.ciphertext",
                 (f"identity:{identity_name}:itflow_api_key", identity_name, expires_at, *envelope),
             )
+            if actor is not None and source is not None:
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        datetime.now(UTC).isoformat(),
+                        actor,
+                        "identity.api_key_rotated",
+                        source,
+                        json.dumps({"name": identity_name}, separators=(",", ":")),
+                    ),
+                )
 
         await self.database.admin_write(write)
+
+    async def validate_settings_proposal(
+        self, proposal: Mapping[str, object]
+    ) -> tuple[dict[str, object], str | None, Settings]:
+        """Validate editable settings with the startup loader and its environment ceilings."""
+        if self.boot_settings is None or self.boot_environment is None:
+            raise RuntimeError("Administration reload is not attached to a running server.")
+        allowed = {
+            "read_only",
+            "allowed_client_ids",
+            "allowed_project_ids",
+            "allowed_sources",
+            "itflow_base_url",
+            "itflow_host_header",
+        }
+        if set(proposal) - {*allowed, "itflow_api_key"}:
+            raise ConfigError(["Settings request contains unsupported fields."])
+        values = await self.load_settings_mapping()
+        for key, value in proposal.items():
+            if key == "itflow_api_key":
+                if value is not None and (not isinstance(value, str) or not value):
+                    raise ConfigError(["ITFLOW_API_KEY: invalid value."])
+                continue
+            valid_type = (
+                isinstance(value, bool)
+                if key == "read_only"
+                else isinstance(value, str)
+                if key in {"itflow_base_url", "itflow_host_header"}
+                else (value is None or isinstance(value, list))
+                if key == "allowed_project_ids"
+                else isinstance(value, list)
+            )
+            if (
+                not valid_type
+                or (
+                    isinstance(value, list)
+                    and key in {"allowed_client_ids", "allowed_project_ids"}
+                    and any(not isinstance(item, int) or isinstance(item, bool) for item in value)
+                )
+                or (
+                    key == "allowed_sources"
+                    and isinstance(value, list)
+                    and any(not isinstance(item, str) for item in value)
+                )
+            ):
+                raise ConfigError([f"{key}: invalid value."])
+            values[key] = value
+        if self.boot_settings.read_only and values.get("read_only") is False:
+            raise ConfigError(["MCP_READ_ONLY: server.env requires read-only mode."])
+        current = await self.load_settings_mapping()
+        url_changed = values.get("itflow_base_url") != current.get("itflow_base_url")
+        supplied_key = proposal.get("itflow_api_key")
+        if url_changed and (not isinstance(supplied_key, str) or not supplied_key):
+            raise ConfigError(["ITFLOW_API_KEY: required when changing ITFLOW_BASE_URL."])
+        settings, _ = await self.runtime_generation(
+            self.boot_settings,
+            self.boot_environment,
+            settings_override=values,
+            api_key_override=supplied_key if isinstance(supplied_key, str) else None,
+        )
+        return values, supplied_key if isinstance(supplied_key, str) else None, settings
+
+    async def save_settings_proposal(
+        self, values: Mapping[str, object], api_key: str | None, actor: str, source: str
+    ) -> None:
+        """Commit settings, an optional encrypted API key, and audit as one transaction."""
+        envelope = (
+            encrypt_secret(self.secret_key, "itflow_api_key", "primary", api_key)
+            if api_key is not None
+            else None
+        )
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> None:
+            for key, value in values.items():
+                db.execute(
+                    "INSERT INTO mcp_settings(key,value_json) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                    (key, json.dumps(value, separators=(",", ":"))),
+                )
+            if envelope is not None:
+                db.execute(
+                    "INSERT INTO mcp_secrets(key,identity_name,algorithm,version,key_id,nonce,"
+                    "ciphertext) VALUES('itflow_api_key',NULL,?,?,?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET algorithm=excluded.algorithm,"
+                    "version=excluded.version,key_id=excluded.key_id,nonce=excluded.nonce,"
+                    "ciphertext=excluded.ciphertext",
+                    envelope,
+                )
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "settings.updated",
+                    source,
+                    json.dumps({"fields": sorted(values)}, separators=(",", ":")),
+                ),
+            )
+
+        await self.database.admin_write(write)
+
+    async def rotate_secret_key(self, new_master: bytes) -> int:
+        """Re-encrypt every recoverable secret atomically and adopt the new key."""
+
+        def rotate(db: sqlite3.Connection) -> int:
+            rows = db.execute(
+                "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
+                "FROM mcp_secrets"
+            ).fetchall()
+            replacements: list[tuple[tuple[str, int, str, bytes, bytes], str]] = []
+            for row in rows:
+                stored_key, identity_name = row[0], row[1]
+                secret_type = stored_key.rsplit(":", 1)[-1] if identity_name else stored_key
+                row_key = str(identity_name) if identity_name else "primary"
+                clear = decrypt_secret(self.secret_key, secret_type, row_key, tuple(row[2:]))
+                replacements.append(
+                    (encrypt_secret(new_master, secret_type, row_key, clear), stored_key)
+                )
+            for envelope, stored_key in replacements:
+                db.execute(
+                    "UPDATE mcp_secrets SET algorithm=?,version=?,key_id=?,nonce=?,ciphertext=? "
+                    "WHERE key=?",
+                    (*envelope, stored_key),
+                )
+            return len(replacements)
+
+        count = await self.database.admin_write(rotate)
+        self.secret_key = new_master
+        return count
+
+    async def create_identity(
+        self,
+        name: str,
+        role: str,
+        client_ids: list[int],
+        project_ids: list[int] | None,
+        ticket_ids: list[int] | None,
+        actor: str,
+        source: str,
+    ) -> str:
+        """Create an identity and atomically store only its token fingerprint."""
+        from ..config import hash_token
+
+        token = secrets.token_urlsafe(32)
+        digest = hash_token(token)
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO identities(name,role,token_sha256,client_ids_json,project_ids_json,"
+                "ticket_ids_json) VALUES(?,?,?,?,?,?)",
+                (
+                    name,
+                    role,
+                    digest,
+                    json.dumps(client_ids),
+                    None if project_ids is None else json.dumps(project_ids),
+                    None if ticket_ids is None else json.dumps(ticket_ids),
+                ),
+            )
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "identity.created",
+                    source,
+                    json.dumps({"name": name, "role": role}, separators=(",", ":")),
+                ),
+            )
+
+        await self.database.admin_write(write)
+        return token
+
+    async def revoke_identity(self, name: str, actor: str, source: str) -> bool:
+        """Disable an identity and write a redacted audit event atomically."""
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> bool:
+            cursor = db.execute(
+                "UPDATE identities SET enabled=0 WHERE name=? AND enabled=1", (name,)
+            )
+            if cursor.rowcount != 1:
+                return False
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "identity.revoked",
+                    source,
+                    json.dumps({"name": name}, separators=(",", ":")),
+                ),
+            )
+            return True
+
+        return await self.database.admin_write(write)

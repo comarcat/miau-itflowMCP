@@ -345,7 +345,10 @@ def _stop_server_on_signal(server: Any, sig: int, _frame: FrameType | None) -> N
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="miautrix-itflow-mcp")
     parser.add_argument(
-        "command", nargs="?", choices=("run", "check", "new-token", "admin-create"), default="run"
+        "command",
+        nargs="?",
+        choices=("run", "check", "new-token", "admin-create", "rotate-secret-key"),
+        default="run",
     )
     parser.add_argument("username", nargs="?")
     parser.add_argument("email", nargs="?")
@@ -401,6 +404,28 @@ def _create_admin_from_stdin(username: str, email: str) -> None:
 
     database = Database(path)
     asyncio.run(create())
+
+
+def _rotate_secret_key_from_environment(new_value: str) -> int:
+    """Rotate encrypted administration secrets without printing either key."""
+    from .storage import Database
+    from .storage.admin import AdminStorage, secret_key_from_environment
+
+    database_path = os.environ.get("MCP_DB_PATH")
+    if not database_path:
+        raise ConfigError(["MCP_DB_PATH: required."])
+    old_key = secret_key_from_environment(os.environ.get("MCP_SECRET_KEY"))
+    new_key = secret_key_from_environment(new_value)
+    database = Database(Path(database_path))
+
+    async def rotate() -> int:
+        await database.start()
+        try:
+            return await AdminStorage(database, old_key).rotate_secret_key(new_key)
+        finally:
+            await database.close()
+
+    return asyncio.run(rotate())
 
 
 def _check_state(settings: Settings) -> None:
@@ -619,6 +644,17 @@ def main() -> int:
             )
             return 2
         sys.stdout.write("Administrator created.\n")
+        return 0
+    if args.command == "rotate-secret-key":
+        if not args.username:
+            sys.stderr.write("Usage: miautrix-itflow-mcp rotate-secret-key NEW_KEY_BASE64\n")
+            return 2
+        try:
+            count = _rotate_secret_key_from_environment(args.username)
+        except (ConfigError, OSError, RuntimeError, sqlite3.Error):
+            sys.stderr.write("Secret key rotation failed safely.\n")
+            return 2
+        sys.stdout.write(f"Secret key rotated; {count} secret(s) re-encrypted.\n")
         return 0
     try:
         settings = load_settings()

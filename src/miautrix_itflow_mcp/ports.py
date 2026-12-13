@@ -51,6 +51,7 @@ from .endpoints import ReadEndpoint, WriteEndpoint
 
 if TYPE_CHECKING:
     from .runtime import RuntimeSnapshot
+    from .storage.admin import AdminStorage
 from .errors import AppError
 from .models import Identity, Scope, ToolName, ToolResult
 
@@ -449,7 +450,7 @@ class AppContext:
     runner: Runner
     identities: IdentityProvider
     runtime: RuntimeSnapshot | None = None
-    admin_storage: Any | None = None
+    admin_storage: AdminStorage | None = None
 
 
 def current_settings(app: AppContext) -> Settings:

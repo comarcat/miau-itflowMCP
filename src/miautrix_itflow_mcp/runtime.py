@@ -34,6 +34,7 @@ class _Generation:
     settings: Settings
     clients_by_identity: dict[str, HttpxITFlowApi]
     clients_by_key_id: dict[bytes, HttpxITFlowApi]
+    identity_key_ids: dict[str, bytes] = field(default_factory=dict)
     number: int = 0
     references: int = 0
     retired: bool = False
@@ -78,16 +79,18 @@ class RuntimeSnapshot:
     ) -> _Generation:
         by_identity: dict[str, HttpxITFlowApi] = {}
         by_key_id: dict[bytes, HttpxITFlowApi] = {}
+        identity_key_ids: dict[str, bytes] = {}
         process_key = settings.itflow_api_key.reveal()
         for identity in settings.identities:
             key = identity_api_keys.get(identity.name, process_key)
             key_id = hashlib.sha256(key.encode("utf-8")).digest()
+            identity_key_ids[identity.name] = key_id
             client = by_key_id.get(key_id)
             if client is None:
                 client = client_factory(settings, key)
                 by_key_id[key_id] = client
             by_identity[identity.name] = client
-        return _Generation(settings, by_identity, by_key_id)
+        return _Generation(settings, by_identity, by_key_id, identity_key_ids)
 
     def current(self) -> Settings:
         lease = _active_lease.get()
@@ -114,6 +117,18 @@ class RuntimeSnapshot:
 
     def active_generation_number(self) -> int:
         return self._active_generation().number
+
+    def identity_api_keys_match(self, expected: Mapping[str, str]) -> bool:
+        """Compare the active client key IDs with an expected identity key mapping."""
+        generation = self._active_generation()
+        process_key = generation.settings.itflow_api_key.reveal()
+        expected_ids = {
+            identity.name: hashlib.sha256(
+                expected.get(identity.name, process_key).encode("utf-8")
+            ).digest()
+            for identity in generation.settings.identities
+        }
+        return expected_ids == generation.identity_key_ids
 
     def active_identity_name(self) -> str | None:
         return _active_identity.get()
