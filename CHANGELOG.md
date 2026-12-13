@@ -4,6 +4,32 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.2.0] — 2026-12-13
+
+Versión **menor**: añade tres herramientas de credenciales, apagadas por defecto.
+
+### Añadido
+- `list_credentials`, `create_credential` y `update_credential`. Solo se registran si el operador
+  configura `ITFLOW_DECRYPT_PASSWORD` o `ITFLOW_DECRYPT_PASSWORD_FILE`; sin esa configuración el
+  servidor queda exactamente igual que antes y `itflow_health` informa que la función no está
+  configurada. Las escrituras exigen rol `orchestrator` (D-52 a D-55).
+- Generación de la contraseña **en el servidor** por defecto, 32 caracteres del alfabeto que las
+  formas de acceso aceptan. Pasar una contraseña explícita es un modo aparte, y su descripción dice
+  que ese valor ya pasó por el modelo, porque es verdad y callarlo sería vender una protección que
+  no existe (D-54).
+
+### Seguridad
+- La entidad de credencial **no declara** los campos de contraseña ni de semilla OTP, y los descarta
+  al validar la fila de ITFlow. El secreto de descifrado lo inyecta el cliente HTTP solo en los
+  endpoints de credenciales, y cualquier valor que mande el llamante se descarta antes de construir
+  la petición. En la auditoría el argumento solo se guarda hasheado (S-21).
+
+### Qué NO entra aquí
+- La **entrega** del secreto a un agente. No es una herramienta MCP y no puede serlo: el resultado
+  de una herramienta es visible al modelo por definición. Será una ruta HTTP autenticada aparte,
+  alcanzable solo por la identidad del broker (D-55). El cálculo del TOTP de seis dígitos (D-53)
+  también queda fuera de esta versión.
+
 ## [1.1.3] — 2026-12-13
 
 Corrección de **seguridad**. Instalación recomendada a cualquiera que use identidades con

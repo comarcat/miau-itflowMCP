@@ -28,9 +28,9 @@ EXECUTOR_TOOLS = {
 }
 
 
-def test_there_are_exactly_26_tools() -> None:
-    assert len(ToolName) == 26
-    assert len({t.value for t in ToolName}) == 26
+def test_there_are_exactly_29_tools() -> None:
+    assert len(ToolName) == 29
+    assert len({t.value for t in ToolName}) == 29
 
 
 def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
@@ -39,7 +39,7 @@ def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
     assert set(ToolName) == MUTATIONS | READ_TOOLS
     assert not any(t in MUTATION_MIN_ROLE for t in READ_TOOLS)
     assert ToolName.PREPARE_PROJECT_CLOSURE in READ_TOOLS
-    assert len(MUTATIONS) == 15
+    assert len(MUTATIONS) == 17
 
 
 def test_role_table_matches_architecture_section_6() -> None:

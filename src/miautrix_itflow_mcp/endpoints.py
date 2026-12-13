@@ -1,8 +1,10 @@
-"""Closed list of ITFlow API endpoints the MCP may call (frozen contract).
+"""Closed list of ITFlow API endpoints the MCP may call.
 
-Values are paths relative to ``{ITFLOW_BASE_URL}/api/v1/``. There is deliberately
-no member for ``task_approvals/approve.php``, deletion, archiving, closing,
-billing, credentials or ``ticket_replies/update.php``: no code path can reach them.
+Values are paths relative to ``{ITFLOW_BASE_URL}/api/v1/``. Credentials may be read
+and created or updated in phase 1.2; the client supplies the decrypt password in the
+request body, and credential output entities discard secrets. There is deliberately
+no member for ``task_approvals/approve.php``, deletion, archiving, closing, billing,
+or ``ticket_replies/update.php``.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ class ReadEndpoint(StrEnum):
     TASKS = "tasks/read.php"
     TICKET_REPLIES = "ticket_replies/read.php"
     DOCUMENTS = "documents/read.php"
+    CREDENTIALS = "credentials/read.php"
 
 
 class WriteEndpoint(StrEnum):
@@ -37,3 +40,5 @@ class WriteEndpoint(StrEnum):
     TASK_APPROVALS_CREATE = "task_approvals/create.php"
     DOCUMENTS_CREATE = "documents/create.php"
     DOCUMENTS_UPDATE = "documents/update.php"
+    CREDENTIALS_CREATE = "credentials/create.php"
+    CREDENTIALS_UPDATE = "credentials/update.php"

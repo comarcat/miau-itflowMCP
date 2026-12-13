@@ -246,3 +246,31 @@ instalación. No es parte del MCP y no debería vivir en este repositorio.
 5. **Puerta humana**: ¿qué pasa fuera de la lista blanca? ¿Se rechaza, o se pide aprobación y se
    espera?
 6. `archive` en 1.2: ¿sí o no?
+
+### Decisión 7 — el alcance de credenciales es por cliente, y no hay nada más fino
+
+Encontrada al integrar la fase 1.2, no al diseñarla, así que la escribo donde se ve.
+
+En ITFlow una credencial tiene `credential_client_id` y ningún proyecto. El MCP aplica el alcance
+con lo que existe —el cliente— y eso funciona: hay prueba de que una credencial del cliente 18 es
+indistinguible de una inexistente para una identidad del 17, que es la forma correcta de negar.
+
+Lo que no puede hacer es separar dentro del mismo cliente. Consecuencia concreta, con las
+identidades que hay hoy en el servidor: en cuanto se configure `ITFLOW_DECRYPT_PASSWORD`,
+`claude-mail` —acotada al proyecto 2— y las dos identidades de solo lectura podrán listar los
+metadatos de todas las credenciales del cliente 1. Nombre, usuario, categoría y URI. Nunca el
+secreto.
+
+Tres salidas, y la elección es del owner:
+
+1. **Dejarlo así.** Son metadatos y el servidor es de un solo dueño. Barato y honesto mientras no
+   haya terceros.
+2. **Una bandera por identidad**, `credentials = false` por defecto, comprobada antes de registrar
+   o de autorizar las tres herramientas. Es poco código y acota de verdad. No está construida.
+3. **No configurar nunca la contraseña de descifrado en este proceso** y dejar las credenciales
+   para un proceso aparte con su propia identidad. Lo más estricto y lo más caro: `storage/
+   database.py` toma un `flock` exclusivo, así que un segundo proceso necesita su propia auditoría,
+   que es justo lo que D-44 rechazó por costar el rastro único.
+
+Mi recomendación es la 2, porque la 1 deja de valer el día que el panel de 1.5 tenga usuarios y la
+3 contradice una decisión ya tomada por una razón que sigue siendo buena.

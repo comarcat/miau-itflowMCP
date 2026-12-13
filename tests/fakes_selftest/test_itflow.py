@@ -26,12 +26,21 @@ async def test_each_endpoint_has_a_real_handler_not_permissive_empty_write():
     async with api(fake) as c:
         for endpoint in ReadEndpoint:
             response = await c.get("/api/v1/" + endpoint.value)
+            if endpoint is ReadEndpoint.CREDENTIALS:
+                assert response.content == b""
+                continue
             if endpoint is ReadEndpoint.TASKS:
                 assert response.status_code == 400
             else:
                 assert response.json()["success"] == "False"
         for endpoint in WriteEndpoint:
             response = await c.post("/api/v1/" + endpoint.value, json={})
+            if endpoint in {
+                WriteEndpoint.CREDENTIALS_CREATE,
+                WriteEndpoint.CREDENTIALS_UPDATE,
+            }:
+                assert response.content == b""
+                continue
             assert response.json()["success"] == "False"
             assert "count" not in response.json()
 

@@ -438,6 +438,42 @@ class Reply(_Entity):
         return ticket.scope()
 
 
+class Credential(_Entity):
+    """Credential metadata safe for MCP output; secret columns are intentionally absent."""
+
+    credential_id: int
+    credential_name: str
+    credential_description: PlainText = None
+    credential_category: OptionalStr = None
+    credential_uri: OptionalStr = None
+    credential_uri_2: OptionalStr = None
+    credential_username: OptionalStr = None
+    has_otp: bool = False
+    credential_favorite: bool = False
+    credential_client_id: int
+    credential_folder_id: OptionalId = None
+    credential_created_at: Date = None
+    credential_updated_at: Date = None
+    credential_archived_at: Date = None
+    credential_accessed_at: Date = None
+    credential_password_changed_at: Date = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_has_otp(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        otp = row.pop("credential_otp_secret", None)
+        row.pop("credential_password", None)
+        row["has_otp"] = bool(otp) if "has_otp" not in row else row["has_otp"]
+        return row
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: the credential's client."""
+        return Scope(client_id=self.credential_client_id)
+
+
 class Document(_Entity):
     """A document (``documents/read.php``).
 

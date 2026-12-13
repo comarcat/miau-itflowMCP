@@ -49,7 +49,7 @@ operation id; `only="lost_after"` (or `"lost_after:1"`) runs one. The case is a 
   in the precheck against a fresh read). The fake sets the `*_updated_at` column on every
   write as MySQL `ON UPDATE current_timestamp()` does (`fakes_selftest` checks it).
 - Annotations: every case checks `readOnlyHint` false and `destructiveHint` equal to
-  `tests/toolkit/annotations.py`, one table for all 26 tools (reads: `readOnlyHint` true, never
+  `tests/toolkit/annotations.py`, one table for all 29 tools (reads: `readOnlyHint` true, never
   destructive). The table follows the rule in `docs/ARCHITECTURE.md`.
 - Optional: `spoof_arguments` (a `client_id` that must not widen scope), `unsatisfied_arguments`,
   `unsatisfied_posts`, `unsatisfied_body_keys`, `mismatch_arguments`, `declared_fields`
