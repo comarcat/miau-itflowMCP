@@ -1,6 +1,10 @@
 # Credenciales de ITFlow desde el MCP — diseño
 
-Estado: **propuesta**. Nada de esto está implementado. Fecha: 2026-12-12. Autor: arquitecto.
+Estado: **decidido en lo esencial, sin implementar**. Fecha: 2026-12-12. Autor: arquitecto.
+
+El owner decidió el 2026-12-12: **opción B** (la contraseña de descifrado vive en el LXC, no en
+el Windows), **solo el código TOTP de seis dígitos** y nunca la semilla, y **arrancar la fase
+1.2** ya. Quedan abiertas las decisiones 3 a 6 de la sección 9.
 
 Objetivo del owner, en sus palabras: que un agente pueda **crear, listar y usar** credenciales
 «por ejemplo si un agente necesita conectarse a una herramienta o sesión remota o algo, así no vea
@@ -108,7 +112,7 @@ Windows, pide la credencial y la usa. Menos piezas; el camino del secreto es ITF
 **Opción B — el broker va a través del MCP.** El MCP añade una ruta de entrega que solo el broker
 puede llamar. El Windows **no guarda ningún secreto de ITFlow**.
 
-**Recomiendo la B**, por tres razones medibles:
+**El owner eligió la B** (D-52). Las tres razones medibles:
 
 1. La máquina Windows es la pieza expuesta: es la que se controla a distancia y la que abre Chrome.
    Una página web hostil es un camino real de inyección, y nuestro propio diseño ya trata el texto
@@ -192,9 +196,9 @@ broker evita eso:
   humana** para todo lo que no esté en una lista blanca. Aquí es donde la maquinaria de puertas
   humanas que ya tiene el MCP se gana el sueldo.
 - **`credential_otp_secret`.** Entregar la semilla OTP es entregar el segundo factor para siempre,
-  no un código de un minuto. Propuesta: el MCP **nunca** entrega la semilla; si hace falta un
-  código, el MCP calcula el TOTP y entrega **el código de seis dígitos**, que caduca solo. Eso es
-  una diferencia enorme en daño si algo se filtra, y cuesta poco.
+  no un código de un minuto. **Decidido (D-53)**: el MCP **nunca** entrega la semilla; cuando
+  haga falta un código, el MCP calcula el TOTP y entrega **el código de seis dígitos**, que caduca
+  solo. Eso es una diferencia enorme en daño si algo se filtra, y cuesta poco.
 - **`api_key_decrypt_password` vive en el LXC**, en `/etc/miautrix-itflow-mcp/`, modo 0600, como la
   API key: nunca en un prompt, nunca en el repositorio, nunca en un log. En la opción B la máquina
   Windows no la tiene.
@@ -207,9 +211,18 @@ broker evita eso:
 
 - `list_credentials`: metadatos. El MCP descifra en el servidor y **tira** `password` y
   `otp_secret` antes de responder. El secreto no sale del LXC.
-- `create_credential` y `update_credential`: el agente guarda lo que él mismo genera —la contraseña
-  de una cuenta de servicio nueva, por ejemplo— sin poder leer las 11 que ya existen. Esa asimetría
-  es la parte limpia de todo esto.
+- `create_credential` y `update_credential`. Aquí hubo que afinar el diseño, porque la versión
+  ingenua se contradecía: si el agente **pasa** la contraseña como argumento, esa contraseña ya
+  estuvo en su contexto, y entonces «crear» no esconde nada más que «leer». **Decidido (D-54)**:
+  por defecto el secreto lo **genera el MCP en el servidor**, con una longitud y un alfabeto que
+  el llamante pide, y la respuesta trae solo metadatos. El agente nunca lo ve. Pasar un valor
+  explícito sigue existiendo, porque a veces el agente acaba de fijar esa contraseña en un
+  sistema y tiene que guardarla, pero es un modo aparte y la herramienta dice en su descripción
+  que ese valor pasó por el modelo.
+- La auditoría del MCP guarda solo un **hash** del payload, nunca el payload
+  (`runner.py:1228-1231`), así que un valor explícito no queda almacenado. Se anota igual que el
+  hash de una contraseña corta es adivinable sin prisa, que es otra razón para preferir el modo
+  que genera.
 - Validación de los 350 bytes antes de mandar, porque MySQL rechaza en vez de truncar.
 - Sin `delete`: el rol no lo permite y no hace falta. `archive` queda a decisión del owner.
 
@@ -224,9 +237,8 @@ instalación. No es parte del MCP y no debería vivir en este repositorio.
 
 ## 9. Decisiones que necesito del owner
 
-1. **Opción A o B** (quién guarda la contraseña de descifrado: el Windows o el LXC). Recomiendo B.
-2. **La semilla OTP**: ¿la entrega el MCP, o solo el código de seis dígitos? Recomiendo solo el
-   código.
+1. ~~**Opción A o B**~~ — decidido: **B** (D-52).
+2. ~~**La semilla OTP**~~ — decidido: **solo el código** (D-53).
 3. **Cuentas propias del agente** (sección 3): ¿se hace antes de construir el canal, aunque retrase
    el canal? Recomiendo que sí para lo que el owner controla.
 4. **Alcance inicial del agente**: ¿qué credenciales de las 11 puede usar el agente el primer día?
