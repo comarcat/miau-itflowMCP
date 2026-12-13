@@ -193,7 +193,7 @@ async def test_health_probes_in_parallel_with_a_small_bound() -> None:
 
     assert result.structured_content["ok"] is True
     assert 2 <= api.maximum_active <= 3
-    assert len(api.calls) == len(ReadEndpoint)
+    assert len(api.calls) == len(ReadEndpoint) - 1
 
 
 @pytest.mark.anyio
@@ -224,14 +224,14 @@ async def test_health_stops_on_unavailable_and_bounds_total_duration(monkeypatch
 @pytest.mark.parametrize(
     ("state", "expected_calls"),
     [
-        ("up", len(ReadEndpoint)),
+        ("up", len(ReadEndpoint) - 1),
         ("closed_port", 1),
-        ("wrong_key", len(ReadEndpoint)),
-        ("projects_404", len(ReadEndpoint)),
-        ("tasks_404", len(ReadEndpoint)),
+        ("wrong_key", len(ReadEndpoint) - 1),
+        ("projects_404", len(ReadEndpoint) - 1),
+        ("tasks_404", len(ReadEndpoint) - 1),
         ("slow", 3),
-        ("html_520", len(ReadEndpoint)),
-        ("html_403", len(ReadEndpoint)),
+        ("html_520", len(ReadEndpoint) - 1),
+        ("html_403", len(ReadEndpoint) - 1),
     ],
 )
 async def test_health_review_states_are_bounded_and_classified(

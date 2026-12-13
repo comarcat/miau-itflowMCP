@@ -32,6 +32,7 @@ La key hereda el rol y los clientes permitidos de su usuario de ITFlow, que debe
 | clients | Client | 1 | no se usa |
 | projects, tickets, tasks, task_approvals, ticket_replies | Support, con Ticketing activo | 1 | 2 (Modify) |
 | documents | Support, con IT Documentation activo | 1 | 2 (Modify) |
+| credentials | Credentials | 2 (Technician: leer y crear/editar) | 2 (Modify) |
 
 Ningún endpoint usado por el MCP requiere nivel 3 (Full).
 
@@ -68,6 +69,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 | `add_internal_note`, `log_work`, `report_blocker` | `ticket_replies/create.php` | Sí |
 | `request_approval` | `task_approvals/create.php` | **No** |
 | `list_documents` / `create_document` / `update_document` | `documents/read.php`, `create.php`, `update.php` | Sí, con diferencias |
+| `list_credentials` / `create_credential` / `update_credential` | `credentials/read.php`, `create.php`, `update.php` | No |
 | `prepare_project_closure` | `projects/read.php` + `tasks/read.php` | **No** |
 
 ## 3. Endpoints
@@ -169,6 +171,30 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - No se pueden vincular a un ticket o proyecto: la referencia va en una nota interna.
 
 **`documents/update.php`** — `document_id`*, `client_id`*, campos anteriores. Conserva. Guarda la versión previa en cada llamada.
+
+### Credenciales (fase 1.2)
+
+`read.php`, `create.php` y `update.php` existen en `api/v1/credentials/`. El MCP no incorpora
+`archive.php`, `unarchive.php` ni `delete.php`.
+
+- `credentials/read.php` — `credential_id`, `client_id`, `limit`, `offset`. La API no ofrece una
+  lectura solo de metadatos: sin `api_key_decrypt_password` no devuelve nada. La contraseña de
+  descifrado va en el **cuerpo JSON del GET**, nunca en la query string; ITFlow decodifica el cuerpo
+  también para GET. Si es incorrecta, responde `api_key_decrypt_password is not the one set for
+  this API key` antes de leer o escribir.
+- `credentials/create.php` — exige `credential_name` y `credential_password`; las escrituras
+  también reciben `api_key_decrypt_password` en el cuerpo JSON porque el modelo de credenciales
+  necesita cifrar los campos. `credentials/update.php` conserva los campos que se omiten.
+- El máximo de texto en claro para `credential_username`, `credential_password` y
+  `credential_otp_secret` es **350 bytes** por campo. ITFlow rechaza un valor mayor con
+  `credential_<campo> is too long to store.`; MySQL no lo trunca.
+- La clave de descifrado por API key solo desenvuelve la clave maestra **compartida del sitio**.
+  Por ello, las credenciales creadas por el MCP también son visibles en la interfaz de ITFlow y
+  para otras API keys.
+- `read.php` devuelve en claro `credential_username`, `credential_password` y
+  `credential_otp_secret`. El MCP descarta los dos últimos en el servidor; no son campos de la
+  entidad de salida. El nombre de usuario sí se devuelve. La OTP se representa solo como
+  `has_otp`.
 
 ## 4. Reglas obligatorias para el MCP
 

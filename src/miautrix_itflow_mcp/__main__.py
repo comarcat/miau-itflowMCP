@@ -306,7 +306,12 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
             raise
         stack.push_async_callback(database.close)
 
-        api = HttpxITFlowApi(settings)
+        decrypt_password = getattr(settings, "itflow_decrypt_password", None)
+        api = (
+            HttpxITFlowApi(settings)
+            if decrypt_password is None
+            else HttpxITFlowApi(settings, decrypt_password=decrypt_password)
+        )
         stack.push_async_callback(api.aclose)
 
         identities = (

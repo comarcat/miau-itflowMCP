@@ -175,7 +175,7 @@ async def test_real_stdio_process_uses_real_composition_and_emits_only_protocol(
                 result = await client.call_tool("itflow_health", {})
                 assert result.structured_content["ok"] is True
                 assert result.structured_content["data"]["transport"] == "stdio"
-                assert len(fake.requests) == len(ReadEndpoint)
+        assert len(fake.requests) == len(ReadEndpoint) - 1
         errlog.seek(0)
         _assert_no_secrets(errlog.read())
     database = Database(tmp_path / "operations.sqlite3")

@@ -1,5 +1,39 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.2.0 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Versión **menor**: añade herramientas opcionales de credenciales.
+
+El servidor puede listar metadatos de credenciales y crearlas o actualizarlas. Al leer, ITFlow
+entrega la contraseña y la semilla OTP descifradas al proceso MCP; el servidor las descarta antes
+de construir cualquier resultado. El nombre de usuario sí se devuelve. La creación genera una
+contraseña de 32 caracteres en el servidor, salvo que se solicite explícitamente guardar una
+contraseña que ya pasó por el modelo.
+
+Para habilitar las tres herramientas, el operador debe configurar `ITFLOW_DECRYPT_PASSWORD` o
+`ITFLOW_DECRYPT_PASSWORD_FILE` en el servidor. El archivo debe tener permisos 0600 o más
+restrictivos. Si ambas variables se definen, el arranque falla. No se habilitan rutas de borrado,
+archivo ni desarchivo.
+
+Si el operador no configura esa contraseña, las herramientas de credenciales no se registran y
+`itflow_health` informa que la función no está configurada. No hay migración de base de datos:
+dejar la configuración como está mantiene el servidor igual que antes.
+
+### Límites que conviene conocer
+
+- Las credenciales comparten la clave maestra del sitio, así que las creadas aquí también se
+  pueden leer en la interfaz de ITFlow y con otras API keys.
+- ITFlow limita a 350 bytes los campos en claro de usuario, contraseña y semilla OTP. El MCP valida
+  el usuario y la contraseña antes de escribir.
+- Una contraseña explícita de creación o rotación ya pasó por el modelo. Se recomienda el modo
+  generado, que solo almacena el valor y devuelve metadatos. La escritura se relee para verificar
+  los campos disponibles; la contraseña no se vuelve a leer para compararla.
+
+### Actualización
+
+Configurar una de las dos variables para habilitar las herramientas. Sin esa configuración no hay
+cambios en el registro de herramientas ni llamadas nuevas a ITFlow.
+
 ## 1.1.1 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Corrección de **texto**: ninguna llamada cambia de comportamiento.

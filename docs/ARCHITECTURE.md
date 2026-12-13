@@ -51,7 +51,7 @@ Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.loc
 ### `models.py`
 
 - `Role`: `reader`, `executor`, `orchestrator`, `owner`.
-- `ToolName` (StrEnum): las 26 herramientas. `MUTATIONS`: conjunto de las que escriben.
+- `ToolName` (StrEnum): las 29 herramientas. `MUTATIONS`: conjunto de las que escriben.
 - `Identity(name, role, client_ids, project_ids, ticket_ids)`: inmutable. `client_ids` es un conjunto explícito, donde 0 es interno. `project_ids` y `ticket_ids` son un conjunto o `None` (sin restricción adicional).
 - `Scope(client_id: int, project_id: int | None, ticket_id: int | None)`: alcance **leído de ITFlow**, nunca tomado del agente.
 - `Verification`: `verified`, `pending`, `not_applicable`.
@@ -188,6 +188,7 @@ Una entidad fuera de alcance responde igual que una inexistente: `not_found`.
 |---|---|---|
 | `ITFLOW_BASE_URL` | `https://…`; `http://` solo para loopback | obligatoria |
 | `ITFLOW_API_KEY_FILE` o `ITFLOW_API_KEY` | Key. Es preferible el archivo; definir ambas es un error | obligatoria |
+| `ITFLOW_DECRYPT_PASSWORD_FILE` o `ITFLOW_DECRYPT_PASSWORD` | Descifrado de credenciales; es opcional, definir ambas es un error y sin ella no se registran esas herramientas | — |
 | `ITFLOW_CA_FILE` | CA adicional, por ejemplo la de origen de Cloudflare | — |
 | `ITFLOW_TIMEOUT_SECONDS` | Timeout por fase | 20 |
 | `ITFLOW_APPROVER_USER_ID` | Usuario que aprueba los gates. Sin él, `request_approval` responde `unsupported` | — |

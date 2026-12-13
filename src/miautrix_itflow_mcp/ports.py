@@ -284,7 +284,9 @@ class ITFlowApi(Protocol):
     """Typed access to the ITFlow API. Implemented by ``client.HttpxITFlowApi``.
 
     Only members of the endpoint enums can be called. The key travels in the
-    ``X-API-Key`` header and never appears in errors, logs or ``repr``.
+    ``X-API-Key`` header and the optional credentials decrypt password in credential
+    request bodies; both are supplied by the client, never by a caller, and never appear
+    in errors, logs or ``repr``.
     """
 
     async def read(
