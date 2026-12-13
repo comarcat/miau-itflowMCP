@@ -53,6 +53,8 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
 
         async def probe_endpoint(endpoint: ReadEndpoint) -> None:
             async with semaphore:
+                if endpoint is ReadEndpoint.CREDENTIALS:
+                    return
                 if connection_failed.is_set():
                     results[endpoint.value] = "not_checked"
                     return
@@ -82,8 +84,10 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                     results[endpoint.value] = "unavailable"
 
         async def probe_all() -> None:
+            probed_endpoints = tuple(e for e in ReadEndpoint if e is not ReadEndpoint.CREDENTIALS)
             tasks = {
-                asyncio.create_task(probe_endpoint(endpoint)): endpoint for endpoint in ReadEndpoint
+                asyncio.create_task(probe_endpoint(endpoint)): endpoint
+                for endpoint in probed_endpoints
             }
             pending = set(tasks)
             try:
@@ -109,6 +113,8 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
         except TimeoutError:
             probe_timed_out = True
             for endpoint in ReadEndpoint:
+                if endpoint is ReadEndpoint.CREDENTIALS:
+                    continue
                 results.setdefault(endpoint.value, "not_checked")
 
         answered = any(value in {"available", "missing"} for value in results.values())
@@ -132,6 +138,8 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                 "transport": settings.transport,
                 "itflow_route": _itflow_route(settings.itflow_base_url),
                 "read_only": settings.read_only,
+                "credentials_configured": getattr(settings, "itflow_decrypt_password", None)
+                is not None,
                 "read_endpoints": results,
                 "read_endpoint_denial_reasons": denial_reasons,
                 # The caller's own effective client scope, so an empty listing is

@@ -1,6 +1,6 @@
 """Stateful fake for the ITFlow 26.12.9 MCP endpoint allowlist.
 
-Known approximations: invoice, fill-ins, category and phase; reply status
+Known approximations: invoice, fill-ins and category; reply status
 corner cases; 405/401 order; key in the body; truncation; flat 403. Behavior
 comments cite the read-only ITFlow source tree.
 """
@@ -34,6 +34,7 @@ TABLES = {
     ReadEndpoint.TASKS: "tasks",
     ReadEndpoint.TICKET_REPLIES: "ticket_replies",
     ReadEndpoint.DOCUMENTS: "documents",
+    ReadEndpoint.CREDENTIALS: "credentials",
 }
 KEYS = {
     "clients": "client_id",
@@ -46,6 +47,7 @@ KEYS = {
     "project_phases": "project_phase_id",
     "ticket_replies": "ticket_reply_id",
     "documents": "document_id",
+    "credentials": "credential_id",
     "ticket_ccs": "ticket_cc_id",
 }
 SCOPE = {
@@ -56,6 +58,7 @@ SCOPE = {
     "task_approvals": "ticket_client_id",
     "ticket_replies": "ticket_client_id",
     "documents": "document_client_id",
+    "credentials": "credential_client_id",
 }
 ENDPOINTS = {e.value for e in (*ReadEndpoint, *WriteEndpoint)}
 CREATE_FAILURE = (
@@ -101,6 +104,7 @@ class FakeITFlow:
         self.requests: list[dict[str, Any]] = []
         self.customer_events: list[dict[str, Any]] = []
         self.api_key = api_key
+        self.decrypt_password = "fake-decrypt-password"
         self.permission_mode = permission_mode
         self.sms_enabled = sms_enabled
         self.client_notifications_enabled = client_notifications_enabled
@@ -171,6 +175,9 @@ class FakeITFlow:
             ]
             row.setdefault(f"{prefix}_created_at", now)
             row.setdefault(f"{prefix}_updated_at", None)
+        elif table == "credentials":
+            row.setdefault("credential_created_at", now)
+            row.setdefault("credential_updated_at", None)
         self.rows[table].append(row)
         return row
 
@@ -410,7 +417,7 @@ class FakeITFlow:
         if "x-api-key" in headers:
             headers["x-api-key"] = "[REDACTED]"
         body = {}
-        if request.method == "POST" and request.headers.get("content-type", "").startswith(
+        if request.method in {"GET", "POST"} and request.headers.get("content-type", "").startswith(
             "application/json"
         ):
             try:
@@ -457,6 +464,22 @@ class FakeITFlow:
             )
         if "api_key" in params or request.headers.get("x-api-key") != self.api_key:
             return JSONResponse({"success": "False", "message": "Unauthorized"}, status_code=401)
+        if path in {
+            WriteEndpoint.CREDENTIALS_CREATE.value,
+            WriteEndpoint.CREDENTIALS_UPDATE.value,
+            ReadEndpoint.CREDENTIALS.value,
+        }:
+            decrypt = body.get("api_key_decrypt_password") if isinstance(body, dict) else None
+            if not decrypt:
+                return Response(status_code=200)
+            if decrypt != self.decrypt_password:
+                return JSONResponse(
+                    {
+                        "success": "False",
+                        "message": "api_key_decrypt_password is not the one set for this API key",
+                    },
+                    status_code=200,
+                )
         if self.permission_mode:
             return JSONResponse({"success": "False", "message": "Forbidden"}, status_code=403)
         self.calls[path] += 1
@@ -477,7 +500,23 @@ class FakeITFlow:
             if response:
                 return response
         if method == "GET":
-            result, status = self._read(ReadEndpoint(path), params)
+            endpoint = ReadEndpoint(path)
+            if endpoint is ReadEndpoint.CREDENTIALS:
+                if not body.get("api_key_decrypt_password"):
+                    return JSONResponse({"success": "False", "message": ""}, status_code=200)
+                if body.get("api_key_decrypt_password") != self.decrypt_password:
+                    return JSONResponse(
+                        {
+                            "success": "False",
+                            "message": (
+                                "api_key_decrypt_password is not the one set for this API key"
+                            ),
+                        },
+                        status_code=200,
+                    )
+                result, status = self._credential_read(params)
+            else:
+                result, status = self._read(endpoint, params)
         else:
             result, status = self._write(
                 WriteEndpoint(path), body if isinstance(body, dict) else {}
@@ -495,6 +534,8 @@ class FakeITFlow:
                 return response
         if fault == "read_timeout":
             raise httpx.ReadTimeout("fake read timeout", request=request)
+        if method == "GET":
+            result = _stringify_read_rows(result)
         return JSONResponse(result, status_code=status)
 
     @staticmethod
@@ -671,6 +712,29 @@ class FakeITFlow:
             else ({"success": "True", "count": len(output), "data": output}, 200)
         )
 
+    def _credential_read(self, p: dict[str, str]) -> tuple[dict[str, Any], int]:
+        rows = deepcopy(self.rows["credentials"])
+        if "credential_id" in p:
+            rows = [
+                r for r in rows if _intval(r.get("credential_id")) == _intval(p["credential_id"])
+            ]
+        if "client_id" in p:
+            rows = [
+                r for r in rows if _intval(r.get("credential_client_id")) == _intval(p["client_id"])
+            ]
+        rows = [r for r in rows if not r.get("credential_archived_at")]
+        limit = max(1, _intval(p.get("limit", 50)))
+        offset = max(0, _intval(p.get("offset", 0)))
+        rows = rows[offset : offset + limit]
+        if not rows:
+            return {
+                "success": "False",
+                "message": (
+                    "No resource (for this client and company) with the specified parameter(s)."
+                ),
+            }, 200
+        return {"success": "True", "count": len(rows), "data": rows}, 200
+
     def _project_detail(self, p: dict[str, Any]) -> dict[str, Any]:
         # projects/read.php:26-46 and functions/project.php:351-399 build this nested view.
         row = deepcopy(p)
@@ -818,13 +882,16 @@ class FakeITFlow:
 
     def _write(self, e: WriteEndpoint, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # Kept one handler per PHP file so contract changes remain visible.
+        if e is WriteEndpoint.CREDENTIALS_CREATE:
+            return self._credentials_create(b)
+        if e is WriteEndpoint.CREDENTIALS_UPDATE:
+            return self._credentials_update(b)
         unsupported = {
             WriteEndpoint.TICKETS_CREATE: {
                 "ticket_asset_id",
                 "ticket_vendor_id",
                 "ticket_vendor_ticket_number",
                 "ticket_vendor_ticket_id",
-                "ticket_project_phase_id",
                 "ticket_category",
                 "ticket_ccs",
                 "ticket_template_fill_ins",
@@ -835,7 +902,6 @@ class FakeITFlow:
                 "ticket_vendor_id",
                 "ticket_vendor_ticket_number",
                 "ticket_vendor_ticket_id",
-                "ticket_project_phase_id",
                 "ticket_category",
                 "ticket_invoice_id",
             },
@@ -861,6 +927,56 @@ class FakeITFlow:
             WriteEndpoint.DOCUMENTS_UPDATE: self._documents_update,
         }
         return handlers[e](b)
+
+    def _credentials_create(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        for field in ("credential_username", "credential_password", "credential_otp_secret"):
+            value = body.get(field, "")
+            if isinstance(value, str) and len(value.encode("utf-8")) > 350:
+                return self._fail(
+                    f"credential_{field.removeprefix('credential_')} is too long to store.", 400
+                )
+        if not body.get("credential_name"):
+            return self._fail("credential_name is required.", 400)
+        if not body.get("credential_password"):
+            return self._fail("credential_password is required.", 400)
+        row = {key: value for key, value in body.items() if key.startswith("credential_")}
+        row.setdefault("credential_client_id", _intval(body.get("client_id", 0)))
+        row.setdefault("credential_description", "")
+        row.setdefault("credential_category", "")
+        row.setdefault("credential_uri", "")
+        row.setdefault("credential_uri_2", "")
+        row.setdefault("credential_username", "")
+        row.setdefault("credential_otp_secret", "")
+        row.setdefault("credential_favorite", 0)
+        row.setdefault("credential_folder_id", 0)
+        row["credential_created_at"] = self._now()
+        row["credential_updated_at"] = None
+        inserted = self.seed("credentials", **row)
+        return {
+            "success": "True",
+            "count": "1",
+            "data": [{"insert_id": inserted["credential_id"]}],
+        }, 200
+
+    def _credentials_update(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        row = self._find("credentials", "credential_id", _intval(body.get("credential_id")))
+        if row is None:
+            return self._fail("No credential found.", 400)
+        for field in ("credential_username", "credential_password", "credential_otp_secret"):
+            value = body.get(field)
+            if isinstance(value, str) and len(value.encode("utf-8")) > 350:
+                return self._fail(
+                    f"credential_{field.removeprefix('credential_')} is too long to store.", 400
+                )
+        row.update(
+            {
+                key: value
+                for key, value in body.items()
+                if key.startswith("credential_") and key != "credential_id"
+            }
+        )
+        row["credential_updated_at"] = self._now()
+        return {"success": "True", "count": 1}, 200
 
     def _projects_create(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # projects/create.php:33-70 validates the client/template and stores project_client_id;
@@ -1083,6 +1199,15 @@ class FakeITFlow:
             f"{row.get('project_number', row.get('project_id'))}"
         )
 
+    def _phase_for(self, phase_id: int, project_id: int) -> bool:
+        # tickets/ticket_model.php:117-134 accepts ticket_project_phase_id and requires the
+        # phase to belong to the ticket's project; 0 removes it.
+        return any(
+            _intval(x.get("project_phase_id")) == phase_id
+            and _intval(x.get("project_phase_project_id")) == project_id
+            for x in self.rows["project_phases"]
+        )
+
     def _tickets_create(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # tickets/create.php:115-148 stores ticket_client_id and generates ticket_url_key;
         # lines 189-190 add ticket_reference and ticket_url at the response top level.
@@ -1115,6 +1240,12 @@ class FakeITFlow:
             return self._fail(
                 f"ticket_project_id {project} isn't one of the client's projects "
                 "or an internal one.",
+                400,
+            )
+        phase = _intval(b.get("ticket_project_phase_id", 0))
+        if phase and not self._phase_for(phase, project):
+            return self._fail(
+                f"ticket_project_phase_id {phase} isn't one of the project's phases.",
                 400,
             )
         status = _intval(b.get("ticket_status", 0))
@@ -1163,6 +1294,7 @@ class FakeITFlow:
                 "ticket_closed_at": None,
                 "ticket_assigned_to": assigned,
                 "ticket_billable": _intval(b.get("ticket_billable", 0)) if cid else 0,
+                "ticket_project_phase_id": phase,
             },
         )
         # tickets/create.php notification needs ticket_notify/contact;
@@ -1194,6 +1326,7 @@ class FakeITFlow:
             "ticket_priority",
             "ticket_assigned_to",
             "ticket_project_id",
+            "ticket_project_phase_id",
         )
         fields = {key: value for key, value in fields.items() if value is not None}
         # ticket_model.php appends <br>; invalid priority is silently ignored on update.
@@ -1225,6 +1358,15 @@ class FakeITFlow:
                     400,
                 )
             fields["ticket_project_id"] = project_id
+        if "ticket_project_phase_id" in fields:
+            phase_id = _intval(fields["ticket_project_phase_id"])
+            owner = _intval(fields.get("ticket_project_id", row.get("ticket_project_id", 0)))
+            if phase_id and not self._phase_for(phase_id, owner):
+                return self._fail(
+                    f"ticket_project_phase_id {phase_id} isn't one of the project's phases.",
+                    400,
+                )
+            fields["ticket_project_phase_id"] = phase_id
         fields = {k: v for k, v in fields.items() if row.get(k) != v}
         if not fields:
             return self._fail(UPDATE_FAILURE)
@@ -1693,6 +1835,29 @@ def _markdown_html(value: str) -> str:
 
 def _pick(source: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {k: source[k] for k in keys if k in source}
+
+
+def _stringify_read_rows(payload: dict[str, Any]) -> dict[str, Any]:
+    """Match ITFlow's string representation for every scalar in read entities."""
+    result = deepcopy(payload)
+    if isinstance(result.get("count"), (int, float)) and not isinstance(result.get("count"), bool):
+        result["count"] = str(result["count"])
+    rows = result.get("data")
+    if isinstance(rows, list):
+        result["data"] = [_stringify_numeric_scalars(row) for row in rows]
+    return result
+
+
+def _stringify_numeric_scalars(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return [_stringify_numeric_scalars(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _stringify_numeric_scalars(item) for key, item in value.items()}
+    return value
 
 
 def _intval(value: Any) -> int:

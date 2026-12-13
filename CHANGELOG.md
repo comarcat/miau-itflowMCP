@@ -4,6 +4,152 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.2.0] — 2026-12-13
+
+Versión **menor**: añade tres herramientas de credenciales, apagadas por defecto.
+
+### Añadido
+- `list_credentials`, `create_credential` y `update_credential`. Solo se registran si el operador
+  configura `ITFLOW_DECRYPT_PASSWORD` o `ITFLOW_DECRYPT_PASSWORD_FILE`; sin esa configuración el
+  servidor queda exactamente igual que antes y `itflow_health` informa que la función no está
+  configurada. Las escrituras exigen rol `orchestrator` (D-52 a D-55).
+- Generación de la contraseña **en el servidor** por defecto, 32 caracteres del alfabeto que las
+  formas de acceso aceptan. Pasar una contraseña explícita es un modo aparte, y su descripción dice
+  que ese valor ya pasó por el modelo, porque es verdad y callarlo sería vender una protección que
+  no existe (D-54).
+
+### Seguridad
+- La entidad de credencial **no declara** los campos de contraseña ni de semilla OTP, y los descarta
+  al validar la fila de ITFlow. El secreto de descifrado lo inyecta el cliente HTTP solo en los
+  endpoints de credenciales, y cualquier valor que mande el llamante se descarta antes de construir
+  la petición. En la auditoría el argumento solo se guarda hasheado (S-21).
+
+### Qué NO entra aquí
+- La **entrega** del secreto a un agente. No es una herramienta MCP y no puede serlo: el resultado
+  de una herramienta es visible al modelo por definición. Será una ruta HTTP autenticada aparte,
+  alcanzable solo por la identidad del broker (D-55). El cálculo del TOTP de seis dígitos (D-53)
+  también queda fuera de esta versión.
+
+## [1.1.3] — 2026-12-13
+
+Corrección de **seguridad**. Instalación recomendada a cualquiera que use identidades con
+`project_ids`.
+
+### Corregido
+- **Una lista explícita de proyectos en una identidad no restringía nada.** La excepción «el
+  proyecto lo creó este MCP» se aplicaba también a una identidad que nombraba sus proyectos, así
+  que una lista blanca dejaba de significar algo en cuanto el servidor creaba un proyecto. Medido
+  en producción: una identidad con `project_ids = [2]` leyó todos los tickets del proyecto 1 y pasó
+  la autorización de escritura sobre uno. Ahora la excepción solo alcanza a quien escribe
+  `project_ids = []`, es decir a quien no reclama ningún proyecto propio (ERR-058, D-59).
+- Una identidad restringida solo por `ticket_ids` ya no recibe proyectos completos. El punto 4 de
+  la arquitectura lo afirmaba desde el principio y el código lo contradecía cuando el proyecto lo
+  había creado el MCP.
+
+### Qué puede cambiar para quien lo usa
+- `None` y `[]` en `project_ids` **ya no son equivalentes**: `None` es «no declaro restricción de
+  proyecto» y `[]` es «no reclamo ninguno, dame lo que cree el servidor». Las identidades con
+  `project_ids = []` no cambian en nada.
+- Una identidad con lista explícita pierde la posibilidad de crear un proyecto nuevo y trabajar en
+  él. Acotar la excepción por identidad, que lo devolvería, queda como deuda declarada.
+
+## [1.1.2] — 2026-12-12
+
+### Corregido
+- Los bloqueadores de `resolve_work_package` devolvían el id del contacto como cadena (`"44"`),
+  así que comparar ese id contra un entero no casaba nunca. Ahora es un entero (ERR-056).
+
+### Interno, y es lo importante de esta versión
+- El doble de pruebas devuelve ahora **cadenas** en los escalares de toda lectura, incluidos los
+  valores anidados, que es lo que hace ITFlow. Esa indulgencia del doble es la causa común de
+  ERR-051 y de ERR-054, los dos encontrados a mano en producción y no por la suite. ERR-056 lo
+  encontró el doble el mismo día que cambió, sin buscarlo.
+- `as_itflow_id` vive ahora en `entities.py`. El mismo parser estaba escrito dos veces, en
+  `tasks.py` y en `tickets.py`, por el mismo defecto.
+
+## [1.1.1] — 2026-12-12
+
+Versión de corrección de texto, sin cambio de comportamiento.
+
+### Corregido
+- La descripción del campo `phase_id` decía «the server cannot list phases», que es falso desde
+  1.1.0: `get_project` las devuelve. La misma llamada se contradecía, porque la descripción de la
+  herramienta ya remitía a `get_project`. Las dos descripciones ahora dicen dónde se leen las
+  fases y que no se escriben desde el MCP (ERR-055, misma clase que ERR-053).
+
+## [1.1.0] — 2026-12-12
+
+Fases de proyecto. ITFlow organiza los tickets de un proyecto en fases, se crean en su interfaz y
+no tienen endpoint propio, pero **la lectura del proyecto ya las devolvía** y nuestra entidad las
+descartaba. Ahora se leen, y un paquete de trabajo se puede crear o mover directamente en su fase,
+sin tocar la interfaz.
+
+### Añadido
+- `get_project` devuelve `phases`: `project_phase_id`, número, nombre, fechas, horas de
+  presupuesto, cierre y las cuentas de tickets de la fase. Son de **solo lectura**: el MCP no crea,
+  renombra, reordena ni borra una fase, porque ITFlow no expone ninguna escritura de fases.
+  Cuando el llamante no ve todos los tickets del proyecto, la fase conserva su id y su nombre pero
+  pierde sus cuentas, por la misma razón por la que ya se oculta `stats`.
+- `create_work_package` y `update_work_package` aceptan `phase_id`. En la actualización, `0` saca
+  al ticket de su fase; omitirlo deja la fase que tenga. La verificación compara la fase como un
+  campo más, así que una fase que ITFlow no guardara aparecería como `phase_id: ITFlow stored a
+  different value`.
+- La fase viaja en las lecturas que ya existían: `get_ticket` y `list_project_tickets` incluyen
+  `ticket_project_phase_id`.
+
+### Notas de contrato
+- El MCP **no valida** que la fase pertenezca al proyecto: ITFlow ya lo hace y rechaza la petición
+  sin escribir nada, y replicarlo exigiría una lista de fases que puede cambiar entre la lectura y
+  la escritura. Una fase ajena al proyecto devuelve `upstream_rejected` con
+  `verification: not_applicable`; el mensaje concreto de ITFlow no se reenvía, como en cualquier
+  otro rechazo de escritura.
+- El doble de pruebas marcaba `ticket_project_phase_id` como «no modelado» en las escrituras de
+  ticket. Ahora lo modela, con la validación de pertenencia de `tickets/ticket_model.php:117-134`,
+  que es lo que permite probar el rechazo.
+
+## [1.0.3] — 2026-12-12
+
+Versión de corrección. Los tres defectos que arregla los encontró **usar el MCP para gestionar su
+propio desarrollo en ITFlow**, no la batería de pruebas, y dos de ellos existían por la misma
+causa que ERR-051: el doble de pruebas era más indulgente que ITFlow.
+
+### Corregido
+- La verificación de `complete_task` **no podía confirmar nunca**. ITFlow responde una lectura con
+  todos los escalares como cadenas, así que comparar `ticket_reply_ticket_id` contra un entero
+  nunca casaba: cada compleción correcta devolvía `verification: pending` con dos avisos de
+  «ITFlow stored a different value». Lo grave no era el aviso, sino que una discrepancia real se
+  leía exactamente igual que una escritura correcta: el instrumento no medía. `_as_id` parsea un
+  identificador venga como entero o como cadena (ERR-054).
+- Las descripciones de `create_work_package` y `update_work_package` decían «MCP references are
+  retained», que invita al llamante a escribir una referencia que el servidor borra. Lo que se
+  conserva es la que **el servidor** añade; una escrita por el llamante se elimina, y eso es
+  deliberado, porque esa cadena es como el MCP reencuentra su propia escritura para verificarla.
+  Ahora lo dicen así (ERR-053).
+
+### Mitigado, no resuelto
+- El ejecutor de migraciones parte el SQL por `;` y ejecuta cada trozo, así que un cuerpo de
+  trigger, un bloque `BEGIN`/`END` o un `;` dentro de un literal no sobrevive. Hoy no rompe nada:
+  las tres migraciones son DDL plano. `executescript` no es la salida, porque hace COMMIT de la
+  transacción pendiente y deshace el `BEGIN IMMEDIATE` del que depende la atomicidad. El límite
+  queda escrito donde está el código y una prueba guardiana falla nombrando el fichero y el
+  motivo, en vez de las 340 pruebas en cascada que costó descubrirlo. El arreglo real —un partidor
+  que respete literales y bloques— queda para la ronda que de verdad necesite un trigger (ERR-052).
+
+### Sin cambios, y a propósito
+- El borrado silencioso de una referencia escrita por el llamante **se queda como está**. Se
+  evaluó añadir un aviso y rechazar la llamada; ninguna de las dos entra. El aviso no tiene canal:
+  el borrado ocurre dentro de validadores de pydantic, antes de que exista un resultado donde
+  ponerlo, y dárselo implicaría cambiar la forma del contrato de entrada. Y rechazar rompería un
+  contrato **deliberado y con pruebas propias** que exigen que una llamada con una referencia del
+  llamante tenga éxito con el texto limpio. El arquitecto había recomendado el aviso tras
+  tropezar dos veces con el defecto; al medir el costo, retiró la recomendación.
+
+### Pendiente, declarado
+- Que el fake de pruebas devuelva cadenas como ITFlow. Es la causa estructural de ERR-054 y de la
+  mitad de ERR-051, y la deuda más rentable abierta: toca el doble que usan 1083 pruebas y
+  probablemente rompa decenas de golpe, y cada rotura es un sitio donde hoy se mide con una regla
+  que no existe en producción.
+
 ## [1.0.2] — 2026-12-12
 
 Versión de corrección, y la más importante de las tres. Arregla **ERR-051**: en producción, desde

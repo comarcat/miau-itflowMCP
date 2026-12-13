@@ -29,7 +29,7 @@ ROLE_RANK: Mapping[Role, int] = MappingProxyType(
 
 
 class ToolName(StrEnum):
-    """The 26 MCP tools. Values are the public tool names."""
+    """The 29 MCP tools. Values are the public tool names."""
 
     ITFLOW_HEALTH = "itflow_health"
     LIST_CLIENTS = "list_clients"
@@ -56,6 +56,9 @@ class ToolName(StrEnum):
     LIST_DOCUMENTS = "list_documents"
     CREATE_DOCUMENT = "create_document"
     UPDATE_DOCUMENT = "update_document"
+    LIST_CREDENTIALS = "list_credentials"
+    CREATE_CREDENTIAL = "create_credential"
+    UPDATE_CREDENTIAL = "update_credential"
     PREPARE_PROJECT_CLOSURE = "prepare_project_closure"
 
 
@@ -79,6 +82,8 @@ MUTATION_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
         ToolName.UPDATE_TASK: Role.ORCHESTRATOR,
         ToolName.CREATE_DOCUMENT: Role.ORCHESTRATOR,
         ToolName.UPDATE_DOCUMENT: Role.ORCHESTRATOR,
+        ToolName.CREATE_CREDENTIAL: Role.ORCHESTRATOR,
+        ToolName.UPDATE_CREDENTIAL: Role.ORCHESTRATOR,
     }
 )
 
@@ -119,9 +124,14 @@ class Identity:
 
     ``project_ids`` and ``ticket_ids`` form a **union** (ARCHITECTURE.md section 6, point 3):
     if both are None there is no further restriction; otherwise an entity is allowed if its
-    ticket is in ``ticket_ids``, or its project is in ``project_ids``, or (orchestrator or
-    owner) its project was created by this MCP. With only ``ticket_ids`` an identity does
-    not see whole projects.
+    ticket is in ``ticket_ids`` or its project is in ``project_ids``.
+
+    An identity that names **neither** a project nor a ticket, yet is still restricted
+    because it was given an *empty* ``project_ids``, reaches the projects this MCP created,
+    if its role is orchestrator or owner. That exception is for identities that name
+    nothing; it never widens one that names something. An explicit list is an allowlist and
+    means exactly itself, which is what ERR-058 restored. With only ``ticket_ids`` an
+    identity does not see whole projects, and now the code agrees with that sentence.
     """
 
     name: str

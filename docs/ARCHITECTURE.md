@@ -51,7 +51,7 @@ Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.loc
 ### `models.py`
 
 - `Role`: `reader`, `executor`, `orchestrator`, `owner`.
-- `ToolName` (StrEnum): las 26 herramientas. `MUTATIONS`: conjunto de las que escriben.
+- `ToolName` (StrEnum): las 29 herramientas. `MUTATIONS`: conjunto de las que escriben.
 - `Identity(name, role, client_ids, project_ids, ticket_ids)`: inmutable. `client_ids` es un conjunto explícito, donde 0 es interno. `project_ids` y `ticket_ids` son un conjunto o `None` (sin restricción adicional).
 - `Scope(client_id: int, project_id: int | None, ticket_id: int | None)`: alcance **leído de ITFlow**, nunca tomado del agente.
 - `Verification`: `verified`, `pending`, `not_applicable`.
@@ -176,8 +176,9 @@ El rol `owner` no puede aprobar por MCP: nadie puede. Además del rol:
 3. Por último, la restricción de la identidad. Si no tiene `project_ids` ni `ticket_ids`, no hay más límites. Si tiene alguno, se permite cuando se cumple **una** de estas condiciones:
    - el ticket está en `ticket_ids`;
    - el proyecto está en `project_ids`;
-   - el rol es `orchestrator` u `owner` y el proyecto fue creado por este MCP.
-4. Un `executor` debe tener `ticket_ids` o `project_ids`; si faltan, el arranque falla. Con solo `ticket_ids` no ve proyectos completos.
+   - la identidad escribe `project_ids = []` —es decir, **no nombra ningún proyecto propio**—, su rol es `orchestrator` u `owner`, y el proyecto fue creado por este MCP.
+   La tercera condición cambió con ERR-058. Antes no exigía `project_ids = []`, así que una lista explícita de proyectos dejaba de significar algo en cuanto el MCP creaba un proyecto: una identidad con `project_ids = [2]` alcanzaba también el proyecto 1. `None` y `[]` **no** son lo mismo a propósito: `None` es «no declaro restricción de proyecto» y `[]` es «no reclamo ninguno, dame lo que cree el servidor».
+4. Un `executor` debe tener `ticket_ids` o `project_ids`; si faltan, el arranque falla. Con solo `ticket_ids` no ve proyectos completos, **y desde ERR-058 el código cumple esa frase** también cuando el proyecto lo creó el MCP.
 5. `MCP_READ_ONLY=true`, valor por defecto, rechaza todas las mutaciones.
 
 Una entidad fuera de alcance responde igual que una inexistente: `not_found`.
@@ -188,6 +189,7 @@ Una entidad fuera de alcance responde igual que una inexistente: `not_found`.
 |---|---|---|
 | `ITFLOW_BASE_URL` | `https://…`; `http://` solo para loopback | obligatoria |
 | `ITFLOW_API_KEY_FILE` o `ITFLOW_API_KEY` | Key. Es preferible el archivo; definir ambas es un error | obligatoria |
+| `ITFLOW_DECRYPT_PASSWORD_FILE` o `ITFLOW_DECRYPT_PASSWORD` | Descifrado de credenciales; es opcional, definir ambas es un error y sin ella no se registran esas herramientas | — |
 | `ITFLOW_CA_FILE` | CA adicional, por ejemplo la de origen de Cloudflare | — |
 | `ITFLOW_TIMEOUT_SECONDS` | Timeout por fase | 20 |
 | `ITFLOW_APPROVER_USER_ID` | Usuario que aprueba los gates. Sin él, `request_approval` responde `unsupported` | — |

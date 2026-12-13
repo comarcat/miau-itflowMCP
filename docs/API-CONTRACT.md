@@ -32,6 +32,7 @@ La key hereda el rol y los clientes permitidos de su usuario de ITFlow, que debe
 | clients | Client | 1 | no se usa |
 | projects, tickets, tasks, task_approvals, ticket_replies | Support, con Ticketing activo | 1 | 2 (Modify) |
 | documents | Support, con IT Documentation activo | 1 | 2 (Modify) |
+| credentials | Credentials | 2 (Technician: leer y crear/editar) | 2 (Modify) |
 
 Ningún endpoint usado por el MCP requiere nivel 3 (Full).
 
@@ -68,6 +69,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 | `add_internal_note`, `log_work`, `report_blocker` | `ticket_replies/create.php` | Sí |
 | `request_approval` | `task_approvals/create.php` | **No** |
 | `list_documents` / `create_document` / `update_document` | `documents/read.php`, `create.php`, `update.php` | Sí, con diferencias |
+| `list_credentials` / `create_credential` / `update_credential` | `credentials/read.php`, `create.php`, `update.php` | No |
 | `prepare_project_closure` | `projects/read.php` + `tasks/read.php` | **No** |
 
 ## 3. Endpoints
@@ -98,7 +100,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - Los nombres de estado solo llegan al consultar por `ticket_id`.
 - Devuelve `ticket_url_key`, que da acceso al ticket sin iniciar sesión: **el MCP debe eliminarlo siempre**.
 
-**`tickets/create.php`** — `ticket_subject`*, `ticket_details`, `client_id`, `ticket_project_id`, `ticket_priority` (`Low`, `Medium`, `High`, `Urgent`), `ticket_assigned_to`, `ticket_billable` (0), `ticket_status`, `ticket_notify`
+**`tickets/create.php`** — `ticket_subject`*, `ticket_details`, `client_id`, `ticket_project_id`, `ticket_priority` (`Low`, `Medium`, `High`, `Urgent`), `ticket_assigned_to`, `ticket_billable` (0), `ticket_status`, `ticket_notify`, `ticket_project_phase_id`
 - La respuesta añade `ticket_reference` y `ticket_url`. **`ticket_url` da acceso al ticket sin iniciar sesión: el MCP debe eliminarlo.**
 - Sin `ticket_notify` no envía correos, SMS ni notificaciones, tampoco al asignado. **El MCP nunca envía este campo.**
 - En tickets de cliente asigna el contacto principal si no se indica uno.
@@ -106,12 +108,14 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - Una prioridad inválida se convierte en `Medium` sin avisar: el MCP valida antes.
 - Un `ticket_assigned_to` desconocido o inactivo se guarda como 0 (sin asignar) sin avisar, también en `update`: el MCP lo comprueba releyendo.
 - Devuelve 400 con `ticket_status` 4, 5, inactivo o desconocido.
+- `ticket_project_phase_id` debe ser una fase del proyecto del ticket (`tickets/ticket_model.php:117-134`); si no, devuelve 400 sin escribir. `0` significa sin fase. No hay endpoint de fases: se leen en `projects/read.php?project_id`.
 
-**`tickets/update.php`** — `ticket_id`*, `client_id`*, y `ticket_subject`, `ticket_details`, `ticket_priority`, `ticket_assigned_to`, `ticket_project_id`. Conserva.
+**`tickets/update.php`** — `ticket_id`*, `client_id`*, y `ticket_subject`, `ticket_details`, `ticket_priority`, `ticket_assigned_to`, `ticket_project_id`, `ticket_project_phase_id`. Conserva.
 - No cambia el estado. No modifica tickets cerrados.
 - Reenviar `ticket_details` añade un `<br>` cada vez: enviarlo solo si cambia.
 - Un contacto, activo o proveedor inválido borra el campo. El MCP no expone esos campos.
 - Si ningún valor cambia puede responder `success: "False"`: el MCP comprueba releyendo.
+- `ticket_project_phase_id` se valida igual que en `create`; omitido conserva la fase, `0` la quita.
 
 **`tickets/resolve.php`** — `ticket_id`*, `client_id`*
 - **ITFlow no comprueba tareas abiertas ni aprobaciones pendientes.** Esa comprobación es del MCP.
@@ -167,6 +171,30 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - No se pueden vincular a un ticket o proyecto: la referencia va en una nota interna.
 
 **`documents/update.php`** — `document_id`*, `client_id`*, campos anteriores. Conserva. Guarda la versión previa en cada llamada.
+
+### Credenciales (fase 1.2)
+
+`read.php`, `create.php` y `update.php` existen en `api/v1/credentials/`. El MCP no incorpora
+`archive.php`, `unarchive.php` ni `delete.php`.
+
+- `credentials/read.php` — `credential_id`, `client_id`, `limit`, `offset`. La API no ofrece una
+  lectura solo de metadatos: sin `api_key_decrypt_password` no devuelve nada. La contraseña de
+  descifrado va en el **cuerpo JSON del GET**, nunca en la query string; ITFlow decodifica el cuerpo
+  también para GET. Si es incorrecta, responde `api_key_decrypt_password is not the one set for
+  this API key` antes de leer o escribir.
+- `credentials/create.php` — exige `credential_name` y `credential_password`; las escrituras
+  también reciben `api_key_decrypt_password` en el cuerpo JSON porque el modelo de credenciales
+  necesita cifrar los campos. `credentials/update.php` conserva los campos que se omiten.
+- El máximo de texto en claro para `credential_username`, `credential_password` y
+  `credential_otp_secret` es **350 bytes** por campo. ITFlow rechaza un valor mayor con
+  `credential_<campo> is too long to store.`; MySQL no lo trunca.
+- La clave de descifrado por API key solo desenvuelve la clave maestra **compartida del sitio**.
+  Por ello, las credenciales creadas por el MCP también son visibles en la interfaz de ITFlow y
+  para otras API keys.
+- `read.php` devuelve en claro `credential_username`, `credential_password` y
+  `credential_otp_secret`. El MCP descarta los dos últimos en el servidor; no son campos de la
+  entidad de salida. El nombre de usuario sí se devuelve. La OTP se representa solo como
+  `has_otp`.
 
 ## 4. Reglas obligatorias para el MCP
 

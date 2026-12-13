@@ -14,7 +14,7 @@ from typing import Any, cast
 
 import httpx
 
-from .config import Settings
+from .config import Secret, Settings
 from .endpoints import ReadEndpoint, WriteEndpoint
 from .errors import AppError, ErrorCode, UpstreamRejected, UpstreamUncertain
 from .ports import WriteResult
@@ -41,6 +41,7 @@ _CREATIONS = frozenset(
         WriteEndpoint.TICKET_REPLIES_CREATE,
         WriteEndpoint.TASK_APPROVALS_CREATE,
         WriteEndpoint.DOCUMENTS_CREATE,
+        WriteEndpoint.CREDENTIALS_CREATE,
     }
 )
 _DEFINITIVE_STATUS = {400, 401, 403, 404, 405}
@@ -86,11 +87,13 @@ class HttpxITFlowApi:
         settings: Settings,
         *,
         api_key: str | None = None,
+        decrypt_password: Secret | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[float, float], float] = random.uniform,
     ) -> None:
         self._key = settings.itflow_api_key.reveal() if api_key is None else api_key
+        self._decrypt_password = decrypt_password.reveal() if decrypt_password else None
         self._base_url = f"{settings.itflow_base_url}/api/v1/"
         self._sleep = sleep
         self._jitter = jitter
@@ -127,6 +130,8 @@ class HttpxITFlowApi:
     async def read(
         self, endpoint: ReadEndpoint, params: Mapping[str, int | str] | None = None
     ) -> list[dict[str, Any]]:
+        if endpoint is ReadEndpoint.CREDENTIALS and self._decrypt_password is None:
+            raise AppError(ErrorCode.UNSUPPORTED, "Credentials are not configured.")
         timed_out = False
         failed = False
         try:
@@ -152,6 +157,8 @@ class HttpxITFlowApi:
         *,
         max_items: int = 1000,
     ) -> list[dict[str, Any]]:
+        if endpoint is ReadEndpoint.CREDENTIALS and self._decrypt_password is None:
+            raise AppError(ErrorCode.UNSUPPORTED, "Credentials are not configured.")
         timed_out = False
         failed = False
         try:
@@ -224,9 +231,19 @@ class HttpxITFlowApi:
         raise AssertionError("unreachable")
 
     async def write(self, endpoint: WriteEndpoint, body: Mapping[str, Any]) -> WriteResult:
+        if endpoint in {WriteEndpoint.CREDENTIALS_CREATE, WriteEndpoint.CREDENTIALS_UPDATE} and (
+            self._decrypt_password is None
+        ):
+            raise AppError(ErrorCode.UNSUPPORTED, "Credentials are not configured.")
         invalid = False
         try:
-            safe_body = {key: value for key, value in body.items() if key.lower() != "api_key"}
+            safe_body = {
+                key: value
+                for key, value in body.items()
+                if key.lower() not in {"api_key", "api_key_decrypt_password"}
+            }
+            if endpoint in {WriteEndpoint.CREDENTIALS_CREATE, WriteEndpoint.CREDENTIALS_UPDATE}:
+                safe_body["api_key_decrypt_password"] = self._decrypt_password
             request = self._client.build_request("POST", endpoint.value, json=safe_body)
         except Exception:
             invalid = True
@@ -314,9 +331,18 @@ class HttpxITFlowApi:
                     deadline, asyncio.get_running_loop().time() + self._total_timeout
                 )
                 safe_params = {
-                    key: value for key, value in params.items() if key.lower() != "api_key"
+                    key: value
+                    for key, value in params.items()
+                    if key.lower() not in {"api_key", "api_key_decrypt_password"}
                 }
-                request = self._client.build_request("GET", endpoint.value, params=safe_params)
+                get_body = (
+                    {"api_key_decrypt_password": self._decrypt_password}
+                    if endpoint is ReadEndpoint.CREDENTIALS and self._decrypt_password is not None
+                    else None
+                )
+                request = self._client.build_request(
+                    "GET", endpoint.value, params=safe_params, json=get_body
+                )
                 await _acquire_request_slot(request_deadline)
                 try:
                     document_budget = (
@@ -592,4 +618,5 @@ _PRIMARY_KEYS = {
     ReadEndpoint.TASKS: "task_id",
     ReadEndpoint.TICKET_REPLIES: "ticket_reply_id",
     ReadEndpoint.DOCUMENTS: "document_id",
+    ReadEndpoint.CREDENTIALS: "credential_id",
 }

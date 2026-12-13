@@ -242,9 +242,11 @@ def _same_value(field: str, actual: Any, wanted: Any) -> bool:
 
 
 def _project_write_data(project: Project) -> dict[str, Any]:
-    """Return project fields only; embedded tickets and their aggregate stats are private."""
+    """Return project fields only; embedded children and aggregate stats are private."""
     return {
-        key: value for key, value in project.to_data().items() if key not in {"tickets", "stats"}
+        key: value
+        for key, value in project.to_data().items()
+        if key not in {"tickets", "phases", "stats"}
     }
 
 
@@ -317,6 +319,8 @@ async def _list_projects(app: AppContext, args: _ListProjects) -> ToolResult:
             data = project.to_data()
             data.pop("project_description", None)
             data.pop("tickets", None)
+            # A listing is not read by project_id, so ITFlow sends no phases.
+            data.pop("phases", None)
             items.append(ScopedItem(project.scope(), data))
         return ReadOutcome.listing("project", items)
 
@@ -344,8 +348,14 @@ async def _get_project(app: AppContext, args: _ProjectId, *, status: bool = Fals
         warnings = (_UNAVAILABLE_CHILD_WARNING,) if has_hidden else ()
         if has_hidden:
             # Aggregate project stats include child work; do not expose totals that may
-            # include tickets outside the caller's permissions.
+            # include tickets outside the caller's permissions. A phase keeps its name and
+            # id, which carry no child work, but loses its own ticket counts for the same
+            # reason.
             data.pop("stats", None)
+            data["phases"] = [
+                {key: value for key, value in phase.items() if key != "stats"}
+                for phase in data.get("phases", [])
+            ]
         if status:
             stats = project.stats
             data = {
@@ -737,7 +747,9 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         _ProjectId,
         get_project,
         description=(
-            f"Read one project and its ITFlow statistics; use list_project_tickets for tickets. "
+            f"Read one project, its ITFlow statistics and its phases; use "
+            f"list_project_tickets for tickets. Phases are read-only here and are created in "
+            f"the ITFlow UI; this is where the work-package tools' phase_id values come from. "
             f"{common}"
         ),
         destructive=False,

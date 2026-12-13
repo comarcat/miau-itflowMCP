@@ -193,7 +193,7 @@ async def test_health_probes_in_parallel_with_a_small_bound() -> None:
 
     assert result.structured_content["ok"] is True
     assert 2 <= api.maximum_active <= 3
-    assert len(api.calls) == len(ReadEndpoint)
+    assert len(api.calls) == len(ReadEndpoint) - 1
 
 
 @pytest.mark.anyio
@@ -224,14 +224,14 @@ async def test_health_stops_on_unavailable_and_bounds_total_duration(monkeypatch
 @pytest.mark.parametrize(
     ("state", "expected_calls"),
     [
-        ("up", len(ReadEndpoint)),
+        ("up", len(ReadEndpoint) - 1),
         ("closed_port", 1),
-        ("wrong_key", len(ReadEndpoint)),
-        ("projects_404", len(ReadEndpoint)),
-        ("tasks_404", len(ReadEndpoint)),
+        ("wrong_key", len(ReadEndpoint) - 1),
+        ("projects_404", len(ReadEndpoint) - 1),
+        ("tasks_404", len(ReadEndpoint) - 1),
         ("slow", 3),
-        ("html_520", len(ReadEndpoint)),
-        ("html_403", len(ReadEndpoint)),
+        ("html_520", len(ReadEndpoint) - 1),
+        ("html_403", len(ReadEndpoint) - 1),
     ],
 )
 async def test_health_review_states_are_bounded_and_classified(
@@ -269,7 +269,13 @@ async def test_health_review_states_are_bounded_and_classified(
     data = result.structured_content["data"]
 
     assert len(api.calls) == expected_calls
-    assert elapsed < (0.15 if state == "slow" else 0.5), f"{state} took {elapsed:.3f}s"
+    # One budget for every state. The "slow" case used to get 0.15s, which is tight enough
+    # that a loaded machine failed it while the code was correct (ERR-057): the probe sleeps
+    # 0.2s per call and is cut off at 0.03s, so an unbounded probe could not finish three
+    # calls in under 0.6s. 0.5s still proves the bound and stops the suite from lying under
+    # load. What the timeout actually did is asserted deterministically below:
+    # len(api.calls) == 3 and probe_timed_out is True.
+    assert elapsed < 0.5, f"{state} took {elapsed:.3f}s"
     if state == "up":
         assert data["itflow_available"] is True
         assert set(data["read_endpoints"].values()) == {"available"}

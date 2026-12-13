@@ -72,10 +72,48 @@ def test_valid_configuration_and_defaults(env: dict[str, str]) -> None:
     assert settings.allowed_client_ids == frozenset({0, 12})
     assert settings.allowed_project_ids is None
     assert settings.itflow_api_key.reveal() == API_KEY
+    assert settings.itflow_decrypt_password is None
     assert [i.name for i in settings.identities] == ["reader-1", "codex-executor"]
     executor = settings.identity_named("codex-executor")
     assert executor is not None and executor.role is Role.EXECUTOR
     assert executor.project_ids == frozenset({12}) and executor.ticket_ids is None
+
+
+def test_optional_decrypt_password_from_environment_and_file(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    value = "FAKE-DECRYPT-PASSWORD-ONLY-FOR-TESTS"
+    env["ITFLOW_DECRYPT_PASSWORD"] = value
+    settings = load_settings(env)
+    assert settings.itflow_decrypt_password is not None
+    assert settings.itflow_decrypt_password.reveal() == value
+    assert value not in repr(settings)
+
+    del env["ITFLOW_DECRYPT_PASSWORD"]
+    path = write(tmp_path / "decrypt-password", value + "\n")
+    env["ITFLOW_DECRYPT_PASSWORD_FILE"] = str(path)
+    assert load_settings(env).itflow_decrypt_password is not None
+
+
+def test_decrypt_password_rejects_both_sources_and_bad_file_permissions(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    secret = "FAKE-DECRYPT-PASSWORD-NOT-TO-ECHO"
+    env["ITFLOW_DECRYPT_PASSWORD"] = secret
+    env["ITFLOW_DECRYPT_PASSWORD_FILE"] = str(write(tmp_path / "decrypt", secret))
+    output = problems_of(env)
+    assert secret not in output
+    assert "define only one" in output
+
+    if os.name == "posix":
+        del env["ITFLOW_DECRYPT_PASSWORD"]
+        path = tmp_path / "permissive-decrypt"
+        path.write_text(secret, encoding="utf-8")
+        path.chmod(0o644)
+        env["ITFLOW_DECRYPT_PASSWORD_FILE"] = str(path)
+        output = problems_of(env)
+        assert "permissions must be 0600 or stricter" in output
+        assert secret not in output
 
 
 def test_settings_are_immutable(env: dict[str, str]) -> None:

@@ -61,7 +61,9 @@ class RuntimeSnapshot:
         settings: Settings,
         identity_api_keys: Mapping[str, str] | None = None,
         *,
-        client_factory: ClientFactory = lambda settings, key: HttpxITFlowApi(settings, api_key=key),
+        client_factory: ClientFactory = lambda settings, key: HttpxITFlowApi(
+            settings, api_key=key, decrypt_password=settings.itflow_decrypt_password
+        ),
     ) -> None:
         self._lock = threading.RLock()
         self._client_factory = client_factory

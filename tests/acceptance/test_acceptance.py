@@ -153,6 +153,9 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
                 "create_document",
                 "update_document",
                 "prepare_project_closure",
+                "list_credentials",
+                "create_credential",
+                "update_credential",
             }
             result = await client.call_tool("get_project", {"project_id": 1})
             assert result.structured_content["ok"] is True
@@ -982,6 +985,18 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                 "operation_id": "acceptance-denied-document-update-001",
             },
             "prepare_project_closure": {"project_id": 1},
+            "list_credentials": {},
+            "create_credential": {
+                "name": "Denied credential",
+                "client_id": 0,
+                "operation_id": "acceptance-denied-credential-create-001",
+            },
+            "update_credential": {
+                "credential_id": 1,
+                "client_id": 0,
+                "name": "Denied update",
+                "operation_id": "acceptance-denied-credential-update-001",
+            },
         }
         async with app.client("reader") as reader:
             tools = await reader.list_tools()
@@ -1254,6 +1269,15 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             "list_projects": "The operation lists only the identity's allowed project set.",
             "create_document": (
                 "Creation validates a supplied scope and has no hidden entity to look up."
+            ),
+            "list_credentials": (
+                "Credential listings filter each row using its ITFlow client scope."
+            ),
+            "create_credential": (
+                "Creation validates a supplied client scope and has no existing entity to hide."
+            ),
+            "update_credential": (
+                "Credential update is covered by a dedicated hidden-versus-missing check."
             ),
         }
         hidden_case_tools = {tool for tool, *_ in hidden_to_missing}

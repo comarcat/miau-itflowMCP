@@ -96,6 +96,25 @@ OptionalStr = Annotated[str | None, BeforeValidator(_nullable_str)]
 """String where an empty value means None."""
 
 
+def as_itflow_id(value: Any) -> int | None:
+    """Parse an ITFlow identifier, which a read answers as a string (ERR-054).
+
+    Lives here, and not beside the comparison that needs it, because the same helper was
+    written twice in two tool modules for the same defect class. A third copy is how the
+    class comes back: compare an ITFlow id through this, or through a parsed entity.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def _reference(prefix: Any, number: Any) -> str | None:
     if number is None or number == "":
         return None
@@ -153,6 +172,52 @@ class ProjectStats(_Entity):
     billable_seconds: int = 0
     unbilled_seconds: int = 0
     last_activity: Date = None
+
+
+class ProjectPhaseStats(_Entity):
+    """Numbers ITFlow computes for one phase.
+
+    ITFlow counts only tickets per phase, so the task and activity figures of
+    ``ProjectStats`` are absent here rather than zero.
+    """
+
+    tickets: int = 0
+    open: int = 0
+    done: int = 0
+    overdue: int = 0
+    seconds: int = 0
+    billable_seconds: int = 0
+    unbilled_seconds: int = 0
+
+
+class ProjectPhase(_Entity):
+    """A phase of a project (``phases`` in ``projects/read.php?project_id``).
+
+    Phases are created and ordered in the ITFlow UI; there is no phases endpoint, so the
+    MCP can read them here but never write them. ``project_phase_id`` is what
+    ``create_work_package`` and ``update_work_package`` take as ``phase_id``.
+    """
+
+    project_phase_id: int
+    project_phase_number: int | None = None
+    project_phase_name: str = ""
+    project_phase_start: Date = None
+    project_phase_due: Date = None
+    project_phase_budget_hours: float | None = None
+    project_phase_completed_at: Date = None
+    stats: ProjectPhaseStats | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        if row.get("project_phase_budget_hours") in ("", None):
+            row["project_phase_budget_hours"] = None
+        if row.get("project_phase_name") is None:
+            row["project_phase_name"] = ""
+        return row
 
 
 class Ticket(_Entity):
@@ -224,8 +289,7 @@ class Ticket(_Entity):
 class Project(_Entity):
     """A project (``projects/read.php``).
 
-    ``tickets`` and ``stats`` are present only when read by ``project_id``.
-    Phases are not exposed.
+    ``tickets``, ``phases`` and ``stats`` are present only when read by ``project_id``.
     """
 
     project_id: int
@@ -243,6 +307,7 @@ class Project(_Entity):
     project_completed_at: Date = None
     project_archived_at: Date = None
     tickets: tuple[Ticket, ...] = ()
+    phases: tuple[ProjectPhase, ...] = ()
     stats: ProjectStats | None = None
 
     @model_validator(mode="before")
@@ -371,6 +436,42 @@ class Reply(_Entity):
         ):
             raise ValueError("ticket does not own this reply")
         return ticket.scope()
+
+
+class Credential(_Entity):
+    """Credential metadata safe for MCP output; secret columns are intentionally absent."""
+
+    credential_id: int
+    credential_name: str
+    credential_description: PlainText = None
+    credential_category: OptionalStr = None
+    credential_uri: OptionalStr = None
+    credential_uri_2: OptionalStr = None
+    credential_username: OptionalStr = None
+    has_otp: bool = False
+    credential_favorite: bool = False
+    credential_client_id: int
+    credential_folder_id: OptionalId = None
+    credential_created_at: Date = None
+    credential_updated_at: Date = None
+    credential_archived_at: Date = None
+    credential_accessed_at: Date = None
+    credential_password_changed_at: Date = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_has_otp(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        otp = row.pop("credential_otp_secret", None)
+        row.pop("credential_password", None)
+        row["has_otp"] = bool(otp) if "has_otp" not in row else row["has_otp"]
+        return row
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: the credential's client."""
+        return Scope(client_id=self.credential_client_id)
 
 
 class Document(_Entity):

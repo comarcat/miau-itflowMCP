@@ -227,21 +227,30 @@ class ToolKit:
         allowed_client_ids: tuple[int, ...] | list[int] = (0, 17, 18),
         allowed_project_ids: tuple[int, ...] | list[int] | None = None,
         discover: bool = True,
+        decrypt_password: str | None = None,
+        credentials_enabled: bool = True,
     ) -> None:
         self.tmp_path = tmp_path
         self.role = Role(role)
         self.scopes = scopes or {}
+        self.fake = fake or FakeITFlow()
         self.allowed_client_ids = tuple(allowed_client_ids)
         self.allowed_project_ids = (
             None if allowed_project_ids is None else tuple(allowed_project_ids)
         )
         self.read_only = read_only
         self.discover = discover
+        self.decrypt_password = (
+            decrypt_password
+            if decrypt_password is not None
+            else self.fake.decrypt_password
+            if credentials_enabled
+            else None
+        )
         self._schemas: dict[str, dict[str, Any]] = {}
         self.use_loopback = loopback
         self.status_map = status_map or {}
         self.approver = approver
-        self.fake = fake or FakeITFlow()
         self.db_path = tmp_path / "toolkit.sqlite3"
         self._client: Client | None = None
         self._api: HttpxITFlowApi | None = None
@@ -303,6 +312,8 @@ class ToolKit:
             "MCP_TRANSPORT": "stdio",
             "MCP_STDIO_IDENTITY": selected_name,
         }
+        if self.decrypt_password is not None:
+            env["ITFLOW_DECRYPT_PASSWORD"] = self.decrypt_password
         if self.allowed_project_ids is not None:
             env["MCP_ALLOWED_PROJECT_IDS"] = ",".join(map(str, self.allowed_project_ids))
         if self.status_map:
@@ -322,7 +333,11 @@ class ToolKit:
             base_url = "http://127.0.0.1"
             transport = httpx.ASGITransport(app=self.fake.app)
         self.settings = self._settings(base_url)
-        self._api = HttpxITFlowApi(self.settings, transport=transport)
+        self._api = HttpxITFlowApi(
+            self.settings,
+            decrypt_password=self.settings.itflow_decrypt_password,
+            transport=transport,
+        )
         self._database = Database(self.db_path)
         await self._database.start()
         identity_provider = StdioIdentityProvider(self.settings)

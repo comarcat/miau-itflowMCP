@@ -1,5 +1,186 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.2.0 — 2026-12-13
+
+Licencia: AGPL-3.0-or-later · Versión **menor**: añade herramientas opcionales de credenciales.
+
+El servidor puede listar metadatos de credenciales y crearlas o actualizarlas. Al leer, ITFlow
+entrega la contraseña y la semilla OTP descifradas al proceso MCP; el servidor las descarta antes
+de construir cualquier resultado. El nombre de usuario sí se devuelve. La creación genera una
+contraseña de 32 caracteres en el servidor, salvo que se solicite explícitamente guardar una
+contraseña que ya pasó por el modelo.
+
+Para habilitar las tres herramientas, el operador debe configurar `ITFLOW_DECRYPT_PASSWORD` o
+`ITFLOW_DECRYPT_PASSWORD_FILE` en el servidor. El archivo debe tener permisos 0600 o más
+restrictivos. Si ambas variables se definen, el arranque falla. No se habilitan rutas de borrado,
+archivo ni desarchivo.
+
+Si el operador no configura esa contraseña, las herramientas de credenciales no se registran y
+`itflow_health` informa que la función no está configurada. No hay migración de base de datos:
+dejar la configuración como está mantiene el servidor igual que antes.
+
+### Límites que conviene conocer
+
+- Las credenciales comparten la clave maestra del sitio, así que las creadas aquí también se
+  pueden leer en la interfaz de ITFlow y con otras API keys.
+- ITFlow limita a 350 bytes los campos en claro de usuario, contraseña y semilla OTP. El MCP valida
+  el usuario y la contraseña antes de escribir.
+- Una contraseña explícita de creación o rotación ya pasó por el modelo. Se recomienda el modo
+  generado, que solo almacena el valor y devuelve metadatos. La escritura se relee para verificar
+  los campos disponibles; la contraseña no se vuelve a leer para compararla.
+
+### Actualización
+
+Configurar una de las dos variables para habilitar las herramientas. Sin esa configuración no hay
+cambios en el registro de herramientas ni llamadas nuevas a ITFlow.
+## 1.1.3 — 2026-12-13
+
+Licencia: AGPL-3.0-or-later · Corrección de **seguridad**, recomendada.
+
+Sin migración de base de datos y sin variables nuevas. Si ninguna de sus identidades usa
+`project_ids` con una lista de proyectos, nada cambia para usted.
+
+### Qué estaba mal
+
+Una identidad podía nombrar sus proyectos y alcanzar otros de todas formas. La excepción «este
+proyecto lo creó el propio MCP» se aplicaba a cualquier identidad de rol `orchestrator` u `owner`,
+también a las que declaraban una lista, de modo que la lista dejaba de restringir en cuanto el
+servidor creaba un proyecto.
+
+Se midió en producción, no en una prueba: una identidad con `project_ids = [2]` leyó los siete
+tickets del proyecto 1 y pasó la autorización de escritura sobre uno de ellos. No se modificó
+nada, porque el valor enviado ya era el que el ticket tenía, pero la puerta se abrió igual.
+
+### Qué cambia
+
+La excepción solo alcanza a una identidad que escribe `project_ids = []`, es decir a la que no
+reclama ningún proyecto propio y pide lo que el servidor cree. Una lista explícita es una lista
+blanca y significa exactamente eso.
+
+Y una identidad restringida solo por `ticket_ids` ya no recibe proyectos completos, que es lo que
+la documentación afirmaba desde el principio.
+
+### Lo que esto le cuesta
+
+Una identidad con lista explícita ya no puede crear un proyecto nuevo y trabajar en él. El arreglo
+que lo devolvería —registrar qué identidad creó cada proyecto y acotar la excepción a ella— está
+anotado como deuda y no se hizo aquí.
+
+## 1.1.2 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Corrección menor, y una mejora interna que vale más que ella.
+
+### Qué cambia para quien lo usa
+- Los bloqueadores de `resolve_work_package` devolvían el id del contacto como cadena (`"44"`), así
+  que comparar ese id contra un entero no casaba nunca. Ahora es un entero (ERR-056).
+
+### Lo importante de esta versión es interno
+El doble de pruebas devuelve ahora cadenas en los escalares de toda lectura, como hace ITFlow de
+verdad. Esa indulgencia era la causa común de ERR-051 y ERR-054, los dos encontrados a mano en
+producción y no por la suite. El mismo día que el doble cambió, encontró ERR-056 sin que nadie lo
+buscara.
+
+## 1.1.1 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Corrección de **texto**: ninguna llamada cambia de comportamiento.
+
+La descripción del parámetro `phase_id` afirmaba que el servidor no puede listar las fases. Puede:
+`get_project` las devuelve desde 1.1.0. Quien leyera solo esa frase podía concluir que tenía que
+sacar los ids de la interfaz de ITFlow. Ahora las dos descripciones remiten a `get_project` y
+dicen que las fases no se escriben desde el MCP.
+
+Actualizar es opcional si ya se sabe de dónde salen los ids.
+
+## 1.1.0 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Versión **menor**: añade campos, no cambia ninguno.
+
+Las 26 herramientas y los endpoints siguen iguales. No hay migración de base de datos, no hay
+variables nuevas de entorno y ninguna llamada que funcionara antes cambia de comportamiento.
+
+### Qué cambia para quien lo usa
+
+Los proyectos de ITFlow se organizan en fases. Hasta ahora había que crear el paquete de trabajo
+y moverlo a su fase a mano en la interfaz, porque el MCP no leía ni escribía fases.
+
+- `get_project` devuelve ahora `phases` con el id, el número, el nombre, las fechas, el
+  presupuesto de horas, el cierre y las cuentas de tickets de cada fase. Ese `project_phase_id`
+  es el valor que toman las herramientas de paquete de trabajo.
+- `create_work_package` acepta `phase_id`: el ticket nace en la fase.
+- `update_work_package` acepta `phase_id`: mueve el ticket de fase, y `0` lo saca de todas.
+
+Las fases son de solo lectura. El MCP no crea, renombra, reordena ni cierra una fase, porque
+ITFlow no expone ninguna escritura de fases: eso se sigue haciendo en su interfaz.
+
+### Límites que conviene conocer
+
+- Si la fase no pertenece al proyecto, **ITFlow** rechaza la petición y no escribe nada: la
+  respuesta es `upstream_rejected` con `verification: not_applicable`. El MCP no reenvía el
+  mensaje de ITFlow, así que la pista está en el `phase_id` que se mandó.
+- Cuando el llamante no tiene permiso para ver todos los tickets del proyecto, cada fase conserva
+  su id y su nombre pero no sus cuentas, igual que ya ocurría con `stats` del proyecto.
+- `get_project_status` sigue siendo la vista compacta y no incluye fases.
+
+### Actualización
+
+Igual que cualquier versión: `mcp_deploy.py upgrade --bundle <release>/deploy`. Sin migración y
+con reversión disponible.
+
+## 1.0.3 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Corrección **recomendada para quien use tareas**.
+
+Las 26 herramientas, los endpoints y los contratos siguen iguales. No hay migración de base de
+datos y los clientes conectados no necesitan tocar nada.
+
+### Por qué actualizar
+
+En 1.0.0, 1.0.1 y 1.0.2, **`complete_task` nunca podía confirmar lo que escribía**. ITFlow
+responde una lectura con todos los escalares como cadenas —`ticket_reply_ticket_id` llega como
+`'9'`, no como `9`— y la verificación los comparaba contra enteros. Así que toda compleción
+correcta volvía con `verification: pending` y dos avisos de «ITFlow stored a different value».
+
+Lo que importa no es el aviso: es que **una discrepancia real se leía exactamente igual que una
+escritura correcta**. El instrumento que existe para medir no medía. Es la misma clase de defecto
+que el arnés de pruebas roto de la ronda 12 del instalador, y la misma clase que ERR-051.
+
+### Cómo se encontró, que es lo más útil de esta versión
+
+Los tres defectos aparecieron **usando el MCP para gestionar su propio desarrollo en ITFlow**:
+uno al escribir una migración de 1.5, uno al redactar los paquetes de trabajo, y este al cerrar
+las fases. Ninguno lo habría encontrado la batería de pruebas, y dos de ellos existían porque el
+doble de pruebas era más indulgente que ITFlow.
+
+Esa es la causa estructural que queda abierta y declarada: el fake guarda los identificadores como
+enteros donde ITFlow devuelve cadenas. Mientras eso siga así, hay sitios de la batería que miden
+con una regla que no existe en producción.
+
+### Qué trae
+
+| Cambio | Efecto |
+|---|---|
+| `_as_id` en la verificación de `complete_task` | una compleción correcta vuelve `verified` y sin avisos; una discrepancia real vuelve a distinguirse (ERR-054) |
+| Descripciones de `create_work_package` y `update_work_package` | ya no invitan a escribir un `MCP-REF` que el servidor borra (ERR-053) |
+| Prueba guardiana de las migraciones | una migración con un trigger o un `;` dentro de un literal falla nombrando el fichero, en vez de 340 pruebas en cascada (ERR-052) |
+
+### Lo que no cambia, y por qué
+
+El borrado silencioso de una referencia escrita por el llamante se queda igual. El arquitecto
+había recomendado añadir un aviso tras tropezar dos veces con el defecto; al medir el costo
+retiró la recomendación. El aviso no tiene canal, porque el borrado ocurre dentro de validadores
+de pydantic antes de que exista un resultado donde ponerlo. Y rechazar la llamada rompería un
+contrato deliberado, con pruebas propias que exigen que una llamada con una referencia del
+llamante tenga éxito con el texto limpio.
+
+### Verificación
+
+| Comprobación | Resultado |
+|---|---|
+| Pruebas | 1083 pasadas, 17 omitidas por ser propias de POSIX |
+| `ruff check` y `ruff format --check` | limpios, 87 ficheros |
+| `mypy --strict` | 23 ficheros, sin incidencias |
+| Regresión de ERR-054 | verificada borrando el arreglo: falla exactamente por este defecto |
+
 ## 1.0.2 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Corrección **recomendada para cualquier instalación**.

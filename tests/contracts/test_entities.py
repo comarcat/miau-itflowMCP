@@ -112,7 +112,17 @@ def test_project_with_embedded_tickets_and_stats() -> None:
             }
         ],
         "stats": {"tickets": "1", "open": 1, "seconds": "60", "last_activity": None},
-        "phases": [{"project_phase_id": 1}],
+        "phases": [
+            {
+                "project_phase_id": "1",
+                "project_phase_number": "2",
+                "project_phase_name": "Build",
+                "project_phase_budget_hours": "",
+                "project_phase_completed_at": "0000-00-00 00:00:00",
+                "project_phase_secret": "K",
+                "stats": {"tickets": "1", "open": "1"},
+            }
+        ],
     }
     project = Project.from_api(row)
     assert project.scope() == Scope(4, 3, None)
@@ -120,8 +130,15 @@ def test_project_with_embedded_tickets_and_stats() -> None:
     assert project.project_description == "d\ne" and project.project_due is None
     assert project.tickets[0].scope() == Scope(4, 3, 9)
     assert project.stats is not None and project.stats.seconds == 60
+    phase = project.phases[0]
+    assert phase.project_phase_id == 1 and phase.project_phase_number == 2
+    assert phase.project_phase_name == "Build"
+    assert phase.project_phase_budget_hours is None
+    assert phase.project_phase_completed_at is None
+    assert phase.stats is not None and phase.stats.tickets == 1
     dumped = project.to_data()
-    assert "phases" not in dumped and "ticket_url_key" not in repr(dumped)
+    assert "phases" in dumped
+    assert "ticket_url_key" not in repr(dumped) and "project_phase_secret" not in repr(dumped)
 
 
 def test_task_and_approval_scope_come_from_the_ticket() -> None:

@@ -1310,3 +1310,40 @@ async def test_project_read_shared_guarantees(
 ) -> None:
     async with ToolKit(tmp_path, role=Role.READER, scopes=scopes) as kit:
         await run_read_suite(case_factory(kit), kit)
+
+
+@pytest.mark.anyio
+async def test_A09_get_project_exposes_phases_but_a_listing_and_a_write_do_not(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(
+        tmp_path,
+        role=Role.READER,
+        scopes={"client_ids": [17], "project_ids": list(range(1, 101))},
+    ) as kit:
+        project = kit.fake.seed_project(project_client_id=17, project_name="Phased")
+        kit.fake.seed(
+            "project_phases",
+            project_phase_id=4,
+            project_phase_project_id=project["project_id"],
+            project_phase_name="Definition",
+            project_phase_order=1,
+        )
+        kit.fake.seed_ticket(
+            ticket_client_id=17,
+            ticket_project_id=project["project_id"],
+            ticket_project_phase_id=4,
+        )
+
+        read = await kit.call("get_project", project_id=project["project_id"])
+        listing = await kit.call("list_projects")
+        tickets = await kit.call("list_project_tickets", project_id=project["project_id"])
+
+        assert read.ok and read.data is not None
+        assert [phase["project_phase_id"] for phase in read.data["phases"]] == [4]
+        assert read.data["phases"][0]["project_phase_name"] == "Definition"
+        assert read.data["phases"][0]["stats"]["tickets"] == 1
+        assert listing.ok and listing.data is not None
+        assert all("phases" not in item for item in listing.data["items"])
+        assert tickets.ok and tickets.data is not None
+        assert tickets.data["items"][0]["ticket_project_phase_id"] == 4

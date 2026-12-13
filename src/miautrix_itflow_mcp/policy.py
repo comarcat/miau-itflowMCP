@@ -55,6 +55,21 @@ class DefaultPolicy:
                 return True
             if project_id is not None and project_id in (identity.project_ids or frozenset()):
                 return True
+            # The MCP-created exception is for an identity that writes ``project_ids = []``:
+            # "I claim no project of my own, give me what this server creates". It must not
+            # widen an identity that names its projects, or an explicit allowlist stops
+            # meaning anything the moment this MCP creates one project. That is not
+            # hypothetical: in production `claude-mail` (project_ids = [2]) read every
+            # ticket of project 1 and passed write authorization on one, because the MCP had
+            # created project 1 (ERR-058).
+            #
+            # ``None`` and ``[]`` are different on purpose. ``None`` is "no project
+            # restriction stated", and an identity restricted only by ``ticket_ids`` has it,
+            # so the exception must not fire there either: ARCHITECTURE.md point 4 always
+            # said such an identity does not see whole projects, and now the code agrees.
+            names_no_project = identity.project_ids is not None and not identity.project_ids
+            if not names_no_project:
+                return False
             return bool(created and identity.role in {Role.ORCHESTRATOR, Role.OWNER})
         return True
 

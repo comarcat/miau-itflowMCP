@@ -53,6 +53,8 @@ KNOWN_VARIABLES = frozenset(
         "ITFLOW_HOST_HEADER",
         "ITFLOW_API_KEY_FILE",
         "ITFLOW_API_KEY",
+        "ITFLOW_DECRYPT_PASSWORD_FILE",
+        "ITFLOW_DECRYPT_PASSWORD",
         "ITFLOW_CA_FILE",
         "ITFLOW_TIMEOUT_SECONDS",
         "ITFLOW_APPROVER_USER_ID",
@@ -183,6 +185,7 @@ class Settings:
     itflow_host_header: str = ""
     """Host header Apache uses to select the ITFlow virtual host."""
     gui_enabled: bool = False
+    itflow_decrypt_password: Secret | None = None
 
     def identity_named(self, name: str) -> Identity | None:
         """Return the identity called ``name``, if any."""
@@ -416,14 +419,16 @@ def _read_identity_mapping(path: Path) -> tuple[Mapping[str, object] | None, str
     return document, None
 
 
-def _read_key_file(path: Path, problems: _Problems) -> str | None:
+def _read_key_file(
+    path: Path, problems: _Problems, variable: str = "ITFLOW_API_KEY_FILE"
+) -> str | None:
     try:
         if os.name == "posix" and path.stat().st_mode & 0o077:
-            problems.add("ITFLOW_API_KEY_FILE: permissions must be 0600 or stricter.")
+            problems.add(f"{variable}: permissions must be 0600 or stricter.")
             return None
         return path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
-        problems.add("ITFLOW_API_KEY_FILE: the file cannot be read.")
+        problems.add(f"{variable}: the file cannot be read.")
         return None
 
 
@@ -628,6 +633,23 @@ def _validate_settings(
         problems.add("The ITFlow API key is empty or contains whitespace or non-ASCII characters.")
         key_value = None
 
+    decrypt_value: str | None = None
+    if get("ITFLOW_DECRYPT_PASSWORD") and get("ITFLOW_DECRYPT_PASSWORD_FILE"):
+        problems.add(
+            "ITFLOW_DECRYPT_PASSWORD and ITFLOW_DECRYPT_PASSWORD_FILE: define only one of them."
+        )
+    elif get("ITFLOW_DECRYPT_PASSWORD_FILE"):
+        decrypt_value = _read_key_file(
+            Path(values["ITFLOW_DECRYPT_PASSWORD_FILE"].strip()),
+            problems,
+            "ITFLOW_DECRYPT_PASSWORD_FILE",
+        )
+    elif get("ITFLOW_DECRYPT_PASSWORD"):
+        decrypt_value = get("ITFLOW_DECRYPT_PASSWORD")
+    if decrypt_value is not None and not _KEY_RE.match(decrypt_value):
+        problems.add("The ITFlow decrypt password is empty or contains invalid characters.")
+        decrypt_value = None
+
     ca_file: Path | None = None
     if (raw_ca := get("ITFLOW_CA_FILE")) is not None:
         ca_file = Path(raw_ca)
@@ -808,6 +830,7 @@ def _validate_settings(
         itflow_base_url=base_url,
         itflow_host_header=host_header,
         itflow_api_key=Secret(key_value or ""),
+        itflow_decrypt_password=Secret(decrypt_value) if decrypt_value else None,
         itflow_ca_file=ca_file,
         itflow_timeout_seconds=timeout,
         itflow_approver_user_id=approver,

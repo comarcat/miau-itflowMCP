@@ -357,8 +357,12 @@ async def test_project_created_by_the_mcp_is_visible_to_restricted_orchestrators
     kit.register_extra = lambda stack: (register_samples(stack), create_project(stack))
     async with kit:
         kit.fake.seed_client(17, name="Client 17")
+        # project_ids = [] is the identity that relies on the MCP-created exception, and it
+        # is what claude-pm and claude-orchestrator are configured with. This used to pass
+        # [71] and still expect a brand new project to be reachable, which is the hole
+        # ERR-058 closed: an explicit list is an allowlist now.
         async with kit.override(
-            allowed_project_ids=(71,), scopes={"project_ids": [71], "ticket_ids": [1]}
+            allowed_project_ids=(71,), scopes={"project_ids": [], "ticket_ids": [1]}
         ):
             created = await kit.call(
                 "create_project", name="New project", client_id=17, operation_id="create-project-1"
