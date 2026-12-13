@@ -654,3 +654,69 @@ shell.
 
 Sin snapshot de Proxmox previo, como en todos los upgrades anteriores, por la autorización
 permanente del owner. Sin migración de base de datos. Rollback disponible en todo momento.
+
+---
+
+## 2026-12-13 — Upgrade a 1.5.0 (panel, configuracion en SQLite, sin rollback)
+
+**Aprobacion del owner:** «ya hice la snapshot, procede con la instalación», despues de que se le
+dijera por escrito que esta version no tiene vuelta atras.
+
+**Snapshot de Proxmox: SI, tomada por el owner antes del upgrade.** Es el primer upgrade con
+snapshot y no es casualidad: es el primero sin rollback.
+
+| Paso | Medicion |
+|---|---|
+| Huella del wheel | `2c2303766556a71896d7d79d5baad8eb29755b2c9831331271512bf137f58ff4`, identica en local y en el servidor |
+| Sumas de verificacion en el servidor | **39 de 39 OK**, salida 0 |
+| `upgrade` | salida **0** → `release-19ed712786ee1933` |
+| `status` | `service=active`, `health=healthy`, `isolation=verified in service namespace`, `interrupted=no` |
+| Version por `itflow_health` | **1.5.0** |
+
+### La migracion, verificada por medicion y no por el mensaje del instalador
+
+| Comprobacion | Resultado |
+|---|---|
+| Esquema | `user_version 5`, con `identities`, `admin_users`, `mcp_settings`, `mcp_secrets` y `admin_audit` |
+| Identidades migradas | **5**: `claude-reader`, `codex-reader`, `claude-orchestrator`, `claude-pm`, `claude-mail`, cada una con huella de 64 caracteres |
+| Secretos | una sola fila, `itflow_api_key` sin identidad asociada: la key del proceso, como manda la migracion |
+| Ajustes migrados | `allowed_client_ids`, `allowed_project_ids`, `allowed_sources`, `itflow_base_url`, `itflow_host_header`, `read_only`, mas las marcas de importacion |
+| Originales | `identities.toml.migrated` e `itflow-api-key.migrated`, intactos y sin destruir |
+| `MCP_SECRET_KEY` | **generada por el instalador** y presente en `server.env`. Nunca se imprimio ni entro en la base |
+| Las dos trampas de la seccion 9b | `ITFLOW_BASE_URL` e `ITFLOW_HOST_HEADER` quedaron comentadas con `# MCP 1.5: active value is in SQLite; retained seed:` |
+| Fuente activa segun `itflow_health` | `itflow_api_key_source=mcp_secrets`, `itflow_base_url_source=mcp_settings`, `itflow_host_header_source=mcp_settings` |
+
+### G22, cerrado en el servidor y no antes
+
+La API key del fichero `.migrated` **no aparece** en el fichero de base de 540.672 bytes, en ninguna
+de sus cuatro formas: bytes crudos, ASCII, hexadecimal y base64. Y el servicio descifra bien, porque
+`reads_authorized` es verdadero y los seis endpoints de lectura responden `available`. Cifrada en
+reposo y utilizable en caliente, que es exactamente lo que D-39 pedia. La clave nunca se imprimio:
+solo se comparo, y de la key solo se registro el prefijo de su `sha256`.
+
+### G01 y G21, medidos en produccion
+
+| Caso | Medicion |
+|---|---|
+| G01, panel apagado | `MCP_GUI_ENABLED` ausente, es decir `false`. `/` → **404**, `/login` → **404**, `/healthz` → **200** |
+| G21, rechazo de rollback | `rollback --preview` → salida **1**, `No se permite rollback a una version anterior a 1.5.0` |
+
+### Un defecto encontrado al medir, no al leer
+
+`status` sigue imprimiendo `rollback-target-backup=available` mientras `rollback` se rechaza. Las dos
+frases son ciertas por separado y juntas prometen una vuelta atras que no existe. Registrado como
+**ERR-060** y se arregla sobre 1.5, por D-63.
+
+### Lo que quedo apagado, a proposito
+
+El panel. Encenderlo es un segundo paso con su propia aprobacion, y antes hace falta crear el primer
+administrador con `admin-create` por SSH, porque el panel no crea administradores (D-60).
+
+Las herramientas de credenciales de 1.2 llegaron a produccion dentro de esta version, pero estan
+**inertes**: `credentials_configured` es falso porque no se ha configurado la contrasena de
+descifrado. Encenderlas es una decision del owner que sigue abierta.
+
+### Desviacion de procedimiento
+
+Ninguna. Es el primer upgrade de este proyecto sin desviaciones: snapshot tomada, sumas verificadas
+en destino, y comprobacion posterior con `status` y con mediciones propias.
