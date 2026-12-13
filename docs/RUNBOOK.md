@@ -520,6 +520,28 @@ Y un detalle que el runbook antes no decía: la configuración de red **no está
 en `/etc/miautrix-itflow-mcp/network.env`, que la unidad carga después y que por tanto gana. Validar
 solo `server.env` valida una configuración que el servicio no usa.
 
+### Encender el panel
+
+Dos variables, no una. `MCP_GUI_ENABLED=true` abre las rutas, pero el panel **sigue siendo
+inusable** si `MCP_ALLOWED_ORIGINS` esta vacia: un navegador siempre manda `Origin` en un POST, el
+middleware rechaza con 403 cualquier origen que no este en la lista, y el `login` exige ademas que
+la lista no este vacia. El sintoma es «Sign-in failed» con la contrasena correcta (ERR-063).
+
+```
+MCP_GUI_ENABLED=true
+MCP_ALLOWED_ORIGINS=https://<el host del panel>:<puerto>
+```
+
+Luego `check`, `systemctl restart` y `status`, como cualquier cambio de configuracion. Para
+comprobar que quedo bien sin usar la contrasena real: un `POST /login` con el origen correcto y una
+contrasena deliberadamente mala debe dar **401** y dejar una fila `admin.login_failed` en
+`admin_audit`; el mismo POST desde otro origen debe dar **403**. Si la mala contrasena da 403, el
+origen todavia no esta bien.
+
+**Consecuencia que conviene saber:** esa lista es la misma que usa la puerta del MCP, no hay una
+lista aparte para el panel. Anadir el origen del panel tambien lo admite en `/mcp`, donde de todos
+modos sigue haciendo falta un token Bearer.
+
 ### Crear el primer administrador del panel
 
 **El servicio tiene que estar detenido.** La base lleva un `flock` exclusivo durante toda la vida del
