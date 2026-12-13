@@ -12,6 +12,7 @@ import os
 import sqlite3
 import tomllib
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -106,6 +107,34 @@ class AdminStorage:
         self.snapshot: SettingsSnapshot | RuntimeSnapshot | None = None
         self.boot_settings: Settings | None = None
         self.boot_environment: Mapping[str, str] | None = None
+
+    async def create_admin(self, username: str, email: str, encoded_password: str) -> None:
+        """Create an administrator and record the installer action atomically."""
+        if not username or len(username) > 128 or len(email) > 320:
+            raise ValueError("Invalid administrator details.")
+        timestamp = datetime.now(UTC).isoformat()
+
+        def insert(db: sqlite3.Connection) -> None:
+            try:
+                db.execute(
+                    "INSERT INTO admin_users(username,email,password_hash) VALUES(?,?,?)",
+                    (username, email, encoded_password),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError("Administrator already exists.") from None
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    "installer",
+                    "admin.created",
+                    "installer",
+                    json.dumps({"username": username}, separators=(",", ":")),
+                ),
+            )
+
+        await self.database.admin_write(insert)
 
     async def import_legacy(
         self,

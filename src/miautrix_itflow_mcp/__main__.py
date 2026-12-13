@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import getpass
 import hashlib
+import hmac
 import ipaddress
 import logging
 import os
@@ -281,6 +283,7 @@ def _create_http_server(
     *,
     tls_context: ssl.SSLContext | None,
     runtime: Any | None = None,
+    admin_storage: Any | None = None,
     graceful_timeout_seconds: int = HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
 ) -> Any:
     """Create Uvicorn with exact bind, bounded HTTP sessions, and optional TLS 1.2+."""
@@ -306,11 +309,12 @@ def _create_http_server(
             raise RuntimeError("TLS context was not initialized.")
         return tls_context
 
-    http_app = (
-        create_http_app(mcp, settings)
-        if runtime is None
-        else create_http_app(mcp, settings, runtime)
-    )
+    if admin_storage is not None:
+        http_app = create_http_app(mcp, settings, runtime, admin_storage)
+    elif runtime is not None:
+        http_app = create_http_app(mcp, settings, runtime)
+    else:
+        http_app = create_http_app(mcp, settings)
 
     config = uvicorn.Config(
         http_app,
@@ -340,8 +344,63 @@ def _stop_server_on_signal(server: Any, sig: int, _frame: FrameType | None) -> N
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="miautrix-itflow-mcp")
-    parser.add_argument("command", nargs="?", choices=("run", "check", "new-token"), default="run")
+    parser.add_argument(
+        "command", nargs="?", choices=("run", "check", "new-token", "admin-create"), default="run"
+    )
+    parser.add_argument("username", nargs="?")
+    parser.add_argument("email", nargs="?")
     return parser
+
+
+def _create_admin_from_stdin(username: str, email: str) -> None:
+    """Provision an administrator after migration without exposing its password."""
+    from .panel import password_hash
+    from .storage import Database
+    from .storage.admin import AdminStorage, secret_key_from_environment
+
+    database_path = os.environ.get("MCP_DB_PATH")
+    if not database_path:
+        raise ConfigError(["MCP_DB_PATH: required."])
+    path = Path(database_path)
+    if not path.is_file():
+        raise ConfigError(["MCP_DB_PATH: administration migration is not applied."])
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            tables = {
+                row[0]
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        raise ConfigError(["MCP_DB_PATH: administration migration is not applied."]) from None
+    if version < 5 or not {"admin_users", "admin_audit"}.issubset(tables):
+        raise ConfigError(["MCP_DB_PATH: administration migration is not applied."])
+    secret_key = secret_key_from_environment(os.environ.get("MCP_SECRET_KEY"))
+    if sys.stdin.isatty():
+        first = getpass.getpass("Password: ")
+        second = getpass.getpass("Confirm password: ")
+        if not hmac.compare_digest(first.encode(), second.encode()):
+            raise ValueError("Passwords do not match.")
+        password = first
+    else:
+        line = sys.stdin.readline(4098)
+        if len(line) > 4096 or not line:
+            raise ValueError("Password input is invalid.")
+        password = line.rstrip("\r\n")
+    encoded = password_hash(password)
+
+    async def create() -> None:
+        await database.start()
+        try:
+            await AdminStorage(database, secret_key).create_admin(username, email, encoded)
+        finally:
+            await database.close()
+
+    database = Database(path)
+    asyncio.run(create())
 
 
 def _check_state(settings: Settings) -> None:
@@ -419,7 +478,11 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
             )
         except sqlite3.Error:
             import_state = None
-        if identities_file_exists or import_state is not None:
+        if (
+            identities_file_exists
+            or import_state is not None
+            or getattr(settings, "gui_enabled", False)
+        ):
             secret_key = secret_key_from_environment(os.environ.get("MCP_SECRET_KEY"))
             admin = AdminStorage(database, secret_key)
             if identities_file_exists and isinstance(identities_file, Path):
@@ -433,9 +496,12 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
                 if not isinstance(identities_file, Path):
                     raise ConfigError(["MCP_IDENTITIES_FILE: required for import recovery."])
                 await admin.resume_import(identities_file, None)
-            active_settings, identity_api_keys = await admin.runtime_generation(
-                settings, _environment_for_settings(settings, os.environ)
-            )
+            if identities_file_exists or import_state is not None:
+                active_settings, identity_api_keys = await admin.runtime_generation(
+                    settings, _environment_for_settings(settings, os.environ)
+                )
+            else:
+                identity_api_keys = {}
         else:
             identity_api_keys = {}
         runtime = RuntimeSnapshot(active_settings, identity_api_keys)
@@ -463,6 +529,7 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
             runner=C15Runner(operation_runner, api),
             identities=identities,
             runtime=runtime,
+            admin_storage=admin,
         )
 
 
@@ -489,12 +556,29 @@ def _run(
                     await _run_stdio(mcp, lambda: _exit_stdio_after_signal(stack))
                 else:
                     runtime = getattr(app, "runtime", None)
-                    server = _create_http_server(
-                        mcp,
-                        getattr(app, "settings", settings),
-                        tls_context=tls_context,
-                        **({"runtime": runtime} if runtime is not None else {}),
-                    )
+                    admin_storage = getattr(app, "admin_storage", None)
+                    server_settings = getattr(app, "settings", settings)
+                    if runtime is None and admin_storage is None:
+                        server = _create_http_server(mcp, server_settings, tls_context=tls_context)
+                    elif runtime is None:
+                        server = _create_http_server(
+                            mcp,
+                            server_settings,
+                            tls_context=tls_context,
+                            admin_storage=admin_storage,
+                        )
+                    elif admin_storage is None:
+                        server = _create_http_server(
+                            mcp, server_settings, tls_context=tls_context, runtime=runtime
+                        )
+                    else:
+                        server = _create_http_server(
+                            mcp,
+                            server_settings,
+                            tls_context=tls_context,
+                            runtime=runtime,
+                            admin_storage=admin_storage,
+                        )
                     with _shutdown_signal_handlers(
                         lambda sig, frame: _stop_server_on_signal(server, sig, frame)
                     ):
@@ -514,6 +598,27 @@ def main() -> int:
         token = secrets.token_bytes(32).hex()
         output = f"token={token}\nsha256={hashlib.sha256(token.encode()).hexdigest()}\n"
         sys.stdout.write(output)
+        return 0
+    if args.command == "admin-create":
+        if not args.username or not args.email:
+            sys.stderr.write("Usage: miautrix-itflow-mcp admin-create USERNAME EMAIL\n")
+            return 2
+        try:
+            _create_admin_from_stdin(args.username, args.email)
+        except ValueError as exc:
+            message = str(exc)
+            if message not in {"Administrator already exists."}:
+                message = "Administrator could not be created: invalid input."
+            sys.stderr.write(f"{message}\n")
+            return 2
+        except (ConfigError, OSError, RuntimeError, sqlite3.Error) as exc:
+            sys.stderr.write(
+                f"{exc}\n"
+                if isinstance(exc, ConfigError)
+                else "Administrator could not be created safely.\n"
+            )
+            return 2
+        sys.stdout.write("Administrator created.\n")
         return 0
     try:
         settings = load_settings()

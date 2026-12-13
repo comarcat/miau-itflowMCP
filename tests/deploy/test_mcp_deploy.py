@@ -29,6 +29,7 @@ from deploy.mcp_deploy import (  # noqa: E402
     boot_guard,
     bundle_schema,
     cleanup_tls_after_commit,
+    dispatch,
     isolation_paths,
     migrate_database,
     parse_env,
@@ -721,6 +722,7 @@ def test_cli_subcommands_and_arguments_parse() -> None:
         ["backup"],
         ["check"],
         ["guarded-run"],
+        ["admin-create", "first-admin", "admin@example.test"],
         ["preflight"],
         ["uninstall", "--yes"],
         [
@@ -740,6 +742,27 @@ def test_cli_subcommands_and_arguments_parse() -> None:
         cli.parse_args(["configure"])
     with pytest.raises(SystemExit):
         cli.parse_args(["upgrade", "--bundle", "x", "--mistyped"])
+
+
+def test_deploy_admin_create_delegates_to_venv_interpreter_without_password_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = Paths(base=tmp_path / "opt", etc=tmp_path / "etc")
+    paths.etc.mkdir(parents=True)
+    (paths.etc / "server.env").write_text(
+        "MCP_DB_PATH=/var/lib/fake/state.sqlite3\nMCP_SECRET_KEY=FAKE-secret-key-value\n",
+        encoding="utf-8",
+    )
+    captured: list[str] = []
+
+    def execv(_path: str, argv: list[str]) -> None:
+        captured.extend(argv)
+
+    monkeypatch.setattr(os, "execv", execv)
+    args = parser().parse_args(["admin-create", "first-admin", "admin@example.test"])
+    dispatch(System(paths), args)
+    assert captured[-3:] == ["admin-create", "first-admin", "admin@example.test"]
+    assert "FAKE-secret-key-value" not in captured
 
 
 def test_runbook_deployment_commands_parse_with_real_parsers() -> None:

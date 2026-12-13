@@ -92,7 +92,7 @@ async def test_import_verifies_encrypts_and_renames_legacy_sources(tmp_path: Pat
         await storage.reload_into(snapshot, settings, environment)
     assert snapshot.current().read_only and snapshot.current().allowed_client_ids == frozenset({0})
     with sqlite3.connect(settings.db_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         raw_database = settings.db_path.read_bytes()
         assert FAKE_API_KEY.encode() not in raw_database
         assert FAKE_TOKEN.encode() not in raw_database
@@ -291,7 +291,7 @@ async def test_admin_reload_publishes_decrypted_per_identity_client_key(tmp_path
 
 
 @pytest.mark.anyio
-async def test_migration_004_upgrades_an_existing_v3_database(tmp_path: Path) -> None:
+async def test_migration_005_upgrades_an_existing_v3_database(tmp_path: Path) -> None:
     path = tmp_path / "existing-v3.sqlite3"
     connection = sqlite3.connect(path)
     for migration in sorted(MIGRATIONS_DIR.glob("00[1-3]_*.sql")):
@@ -315,6 +315,10 @@ async def test_migration_004_upgrades_an_existing_v3_database(tmp_path: Path) ->
             },
         )
     )
-    assert version == 4
+    assert version == 5
     assert {"identities", "admin_users", "mcp_settings", "mcp_secrets", "admin_audit"} <= tables
+    columns = await database.admin_read(
+        lambda db: {row[1] for row in db.execute("PRAGMA table_info(admin_users)").fetchall()}
+    )
+    assert {"last_login_at", "last_login_source", "last_failed_at", "last_failed_source"} <= columns
     await database.close()

@@ -2050,6 +2050,23 @@ def dispatch(system: System, args: argparse.Namespace) -> None:
         boot_guard(system)
     elif args.command == "guarded-run":
         guarded_run(system)
+    elif args.command == "admin-create":
+        values = parse_env(system.read(system.p.etc / "server.env"))
+        if not values.get("MCP_DB_PATH") or not values.get("MCP_SECRET_KEY"):
+            raise DeployError("MCP_DB_PATH o MCP_SECRET_KEY no está configurado.")
+        os.environ.update(values)
+        interpreter = system.p.base / "current/venv/bin/python"
+        os.execv(  # noqa: S606 -- fixed interpreter in the installed virtual environment.
+            str(interpreter),
+            [
+                str(interpreter),
+                "-m",
+                "miautrix_itflow_mcp",
+                "admin-create",
+                args.username,
+                args.email,
+            ],
+        )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -2067,6 +2084,9 @@ def parser() -> argparse.ArgumentParser:
         "guarded-run",
     ):
         commands.add_parser(name)
+    p = commands.add_parser("admin-create")
+    p.add_argument("username")
+    p.add_argument("email")
     p = commands.add_parser("install")
     p.add_argument("--bundle", type=Path, required=True)
     p = commands.add_parser("upgrade")
@@ -2108,6 +2128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "start",
             "backup",
             "uninstall",
+            "admin-create",
         }
         if args.command == "rollback" and args.preview:
             mutating = False
@@ -2118,7 +2139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if mutating or args.command == "check":
             require_root(system)
-        if mutating:
+        if mutating and args.command != "admin-create":
             if args.command == "install":
                 verify_bundle(args.bundle)
                 env = system.read(system.p.etc / "server.env")
@@ -2131,7 +2152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "preflight":
             preflight(system)
         with system.lock() if mutating else contextlib.nullcontext():
-            if mutating and args.command != "clear-interrupted":
+            if mutating and args.command not in {"clear-interrupted", "admin-create"}:
                 record = system.operation_record()
                 active_start_with_pending_operation = (
                     args.command == "start" and system.active() and record is not None

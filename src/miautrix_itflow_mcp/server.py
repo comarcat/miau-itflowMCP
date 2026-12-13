@@ -327,7 +327,7 @@ def transport_security(settings: Settings) -> TransportSecuritySettings:
 
 
 async def _panel_requires_session(_request: Any) -> JSONResponse:
-    """Round 2 route scaffold: the session UI and verifier arrive in round 3."""
+    """Reject panel requests safely until persistent panel storage is available."""
     return JSONResponse({"error": "unauthorized"}, status_code=401)
 
 
@@ -339,6 +339,7 @@ def create_http_app(
     mcp: MCPServer,
     settings: Settings,
     runtime: RuntimeSnapshot | None = None,
+    admin_storage: Any | None = None,
 ) -> ASGIApp:
     """Build Streamable HTTP at /mcp, a private token gate, and a detail-free healthz."""
     app = mcp.streamable_http_app(
@@ -353,16 +354,26 @@ def create_http_app(
     app.routes.append(Route("/healthz", _healthz, methods=["GET"]))
     gui_enabled = bool(getattr(settings, "gui_enabled", False))
     if gui_enabled:
-        app.routes.extend(
-            [
-                Route("/", _panel_requires_session, methods=["GET"]),
-                Route("/login", _panel_requires_session, methods=["GET", "POST"]),
-                Route("/logout", _panel_requires_session, methods=["GET", "POST"]),
-                Route("/api", _panel_requires_session, methods=["GET", "POST"]),
-                Route("/api/{path:path}", _panel_requires_session, methods=["GET", "POST"]),
-                Route("/static/{path:path}", _panel_not_found, methods=["GET"]),
-            ]
-        )
+        if admin_storage is None:
+            app.routes.extend(
+                [
+                    Route("/", _panel_requires_session, methods=["GET"]),
+                    Route("/login", _panel_requires_session, methods=["GET", "POST"]),
+                    Route("/logout", _panel_requires_session, methods=["GET", "POST"]),
+                    Route("/api", _panel_requires_session, methods=["GET", "POST"]),
+                    Route(
+                        "/api/{path:path}",
+                        _panel_requires_session,
+                        methods=["GET", "POST", "PATCH", "DELETE"],
+                    ),
+                    Route("/static/{path:path}", _panel_not_found, methods=["GET"]),
+                ]
+            )
+        else:
+            from .panel import Panel
+
+            app.state.allowed_origins = settings.allowed_origins
+            app.routes.extend(Panel(admin_storage).routes())
     verifier = StaticTokenVerifier(runtime or settings)
     authenticated = _BearerIdentityMiddleware(app, verifier, runtime)
     generation_pinned = (

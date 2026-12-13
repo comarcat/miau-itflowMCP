@@ -441,7 +441,7 @@ class Runner(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AppContext:
-    """Everything a tools module receives in ``register(mcp, app)``."""
+    """Core tool context plus the optional administration store used by the HTTP panel."""
 
     settings: Settings
     api: ITFlowApi
@@ -449,6 +449,7 @@ class AppContext:
     runner: Runner
     identities: IdentityProvider
     runtime: RuntimeSnapshot | None = None
+    admin_storage: Any | None = None
 
 
 def current_settings(app: AppContext) -> Settings:
