@@ -399,6 +399,12 @@ Cada uno con evidencia medida, como A01–A18. Un caso que no se pueda medir no 
 | G29 | Revisión de dependencias | solo `cryptography` se añade, sin vulnerabilidades conocidas |
 | G30 | `upgrade` con el panel desactivado | ningún cambio observable para Claude Code ni Codex |
 
+### Evidencia ya medida
+
+| ID | Medición | Fecha |
+|---|---|---|
+| G29 | Comparado el conjunto de paquetes de `uv.lock` entre `main` y `comarcat/gui-1-5`: **idéntico**, sin un solo paquete nuevo. `cryptography` ya estaba resuelto en `main` como transitiva en **51.0.1**, y pasa a directa con `>=44,<52`, rango que admite exactamente la versión ya fijada. Los avisos públicos más recientes de `cryptography` se corrigen en 49.0.0 y 50.0.0, ambas anteriores; ninguno nombra 51.0.1 | 2026-12-13 |
+
 ## 15. Decisiones
 
 En `PROJECT_MANAGEMENT.md`. D-28, D-29, D-31, D-32 y D-34 siguen vigentes de la primera redacción.
