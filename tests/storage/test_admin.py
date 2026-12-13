@@ -266,6 +266,31 @@ async def test_admin_write_waits_behind_in_flight_database_operation(tmp_path: P
 
 
 @pytest.mark.anyio
+async def test_admin_reload_publishes_decrypted_per_identity_client_key(tmp_path: Path) -> None:
+    from miautrix_itflow_mcp.runtime import RuntimeSnapshot
+
+    environment, identities, key_file = _legacy_inputs(tmp_path)
+    settings = load_settings(environment)
+    database = Database(settings.db_path)
+    await database.start()
+    storage = AdminStorage(database, base64.b64decode(MASTER_KEY))
+    await storage.import_legacy(settings, identities, key_file)
+    runtime = RuntimeSnapshot(settings)
+    storage.snapshot = runtime
+    storage.boot_settings = settings
+    storage.boot_environment = environment
+    await storage.store_identity_api_key("fake-reader", "FAKE-identity-key-for-reload")
+
+    generation = await storage.reload()
+    with runtime.bind_identity("fake-reader"):
+        active_client = runtime.api_for_active_identity()
+    assert generation == 1
+    assert active_client._key == "FAKE-identity-key-for-reload"
+    await runtime.close()
+    await database.close()
+
+
+@pytest.mark.anyio
 async def test_migration_004_upgrades_an_existing_v3_database(tmp_path: Path) -> None:
     path = tmp_path / "existing-v3.sqlite3"
     connection = sqlite3.connect(path)
