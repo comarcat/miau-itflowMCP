@@ -160,12 +160,13 @@ async def test_task_read_id_or_ticket_id_join_is_fresh_and_never_mutates_rows():
                 "/api/v1/tasks/read.php", params={"ticket_id": "22tail", "limit": 1, "offset": 1}
             )
         ).json()
-        assert {item["task_id"] for item in by_ticket["data"]} == {12, 13}
+        assert {item["task_id"] for item in by_ticket["data"]} == {"12", "13"}
         assert (await c.get("/api/v1/tasks/read.php", params={"ticket_id": 12})).json()[
             "message"
         ] == "No resource (for this client and company) with the specified parameter(s)."
-        row12 = next(item for item in by_ticket["data"] if item["task_id"] == 12)
+        row12 = next(item for item in by_ticket["data"] if item["task_id"] == "12")
         assert row12["approvals"][0]["approval_status"] == "pending"
+        assert row12["approvals"][0]["approval_id"] == "1"
         before = dict(f.rows["tasks"][0])
         f.human_approve(1)
         by_task = (await c.get("/api/v1/tasks/read.php", params={"task_id": "12bad"})).json()
@@ -193,7 +194,7 @@ async def test_reads_page_filter_status_include_archived_and_no_rows_shape():
         rows = (await c.get("/api/v1/tickets/read.php", params={"limit": 2, "offset": 1})).json()[
             "data"
         ]
-        assert [r["ticket_id"] for r in rows] == [2, 3]
+        assert [r["ticket_id"] for r in rows] == ["2", "3"]
         one = (await c.get("/api/v1/tickets/read.php", params={"ticket_id": "1"})).json()["data"][0]
         assert one["ticket_status_name"] == "New" and one["ticket_url_key"]
         assert (
@@ -441,7 +442,7 @@ async def test_ticket_cc_read_shape_and_status_change_mail_recipients():
         row = response.json()["data"][0]
         assert row["ticket_ccs"] == [
             {
-                "ticket_cc_id": 1,
+                "ticket_cc_id": "1",
                 "ticket_cc_name": "Watcher",
                 "ticket_cc_email": "watcher@example.invalid",
             }
@@ -494,7 +495,7 @@ async def test_human_helpers_raise_and_php_intval_and_fault_after_write_is_read_
         f.human_change_ticket("999noise", ticket_subject="missing")
     async with api(f) as c:
         got = (await c.get("/api/v1/tickets/read.php", params={"ticket_id": "1trailing"})).json()
-        assert got["data"][0]["ticket_id"] == 1
+        assert got["data"][0]["ticket_id"] == "1"
         f.human_change_ticket("1tail", ticket_subject="Human change")
         assert f.rows["tickets"][0]["ticket_subject"] == "Human change"
         f.human_close_ticket("1suffix")
@@ -708,7 +709,9 @@ async def test_project_detail_stats_phases_and_template_sms_only_with_contact():
         detail = (await c.get("/api/v1/projects/read.php", params={"project_id": 1})).json()[
             "data"
         ][0]
-        assert len(detail["tickets"]) == 3 and detail["phases"][0]["project_phase_id"] == 1
+        assert len(detail["tickets"]) == 3 and detail["phases"][0]["project_phase_id"] == "1"
+        assert isinstance(detail["stats"]["tickets"], str)
+        assert isinstance(detail["phases"][0]["stats"]["tickets"], str)
         assert {
             "tickets",
             "open",
@@ -860,7 +863,7 @@ async def test_round_three_task_order_ids_fault_multiplicity_and_query_key_refus
         rows = (await c.get("/api/v1/tasks/read.php", params={"ticket_id": 3, "limit": 0})).json()[
             "data"
         ]
-        assert rows[0]["task_order"] == -1
+        assert rows[0]["task_order"] == "-1"
         assert len(rows) == 3
         assert (
             await c.get("/api/v1/clients/read.php", params={"api_key": f.api_key})

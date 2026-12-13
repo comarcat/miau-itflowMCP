@@ -495,6 +495,8 @@ class FakeITFlow:
                 return response
         if fault == "read_timeout":
             raise httpx.ReadTimeout("fake read timeout", request=request)
+        if method == "GET":
+            result = _stringify_read_rows(result)
         return JSONResponse(result, status_code=status)
 
     @staticmethod
@@ -1717,6 +1719,31 @@ def _markdown_html(value: str) -> str:
 
 def _pick(source: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {k: source[k] for k in keys if k in source}
+
+
+def _stringify_read_rows(payload: dict[str, Any]) -> dict[str, Any]:
+    """Match ITFlow's string representation for every scalar in read entities."""
+    result = deepcopy(payload)
+    if isinstance(result.get("count"), (int, float)) and not isinstance(
+        result.get("count"), bool
+    ):
+        result["count"] = str(result["count"])
+    rows = result.get("data")
+    if isinstance(rows, list):
+        result["data"] = [_stringify_numeric_scalars(row) for row in rows]
+    return result
+
+
+def _stringify_numeric_scalars(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return [_stringify_numeric_scalars(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _stringify_numeric_scalars(item) for key, item in value.items()}
+    return value
 
 
 def _intval(value: Any) -> int:

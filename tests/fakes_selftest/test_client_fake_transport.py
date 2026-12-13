@@ -69,7 +69,7 @@ async def test_httpx_client_over_loopback_and_real_post_commit_read_timeout() ->
     async with fake.loopback() as url:
         async with HttpxITFlowApi(config(url)) as api:
             assert await api.read(ReadEndpoint.CLIENTS) == [
-                {"client_id": 17, "client_name": "Imaginary"}
+                {"client_id": "17", "client_name": "Imaginary"}
             ]
             fake.inject_fault(WriteEndpoint.TICKETS_CREATE, "read_timeout")
             with pytest.raises(UpstreamUncertain):
