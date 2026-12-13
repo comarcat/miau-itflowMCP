@@ -430,6 +430,13 @@ Windows**, no se omiten: comprobado ejecutándolas por nombre, 4 aprobadas, 0 om
 fichero `tests/deploy/` sí omite 12 casos por rutas y enlaces POSIX, y ninguno de ellos es de esta
 ronda.
 
+**Pruebas de la interfaz, y lo que valen:** la ronda 6 las corre con un arnés de Node
+(`tests/panel/panel_ui_harness.cjs`) que ejecuta `panel.js` contra un DOM falso. Mide la lógica del
+guion, no que la página se monte en un navegador de verdad, y **se omite en silencio si Node no está
+instalado**. El arquitecto cerró esa parte por su cuenta: los 27 identificadores que el arnés usa
+existen los 27 en `index.html`, comprobado leyendo el fichero. Conviene no olvidar que una prueba
+que puede desaparecer sin fallar no protege nada en la máquina donde desaparece.
+
 **Pendiente, y por qué:** G22 exige un volcado hexadecimal del fichero de base **en el servidor**,
 así que no se puede cerrar antes de instalar.
 

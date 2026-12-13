@@ -4,6 +4,28 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.6.0] — 2026-12-13
+
+Versión **menor** sobre la línea 1.5, que sigue sin rollback. Construye las pantallas que 1.5.0
+anunció y no tenía: la capacidad existía como API y no se podía alcanzar con el ratón.
+
+### Añadido
+- **Pantalla de identidades MCP**: listar con rol y alcances, acuñar —el token se muestra **una
+  sola vez**, con el aviso de que no se volverá a ver—, revocar, y rotar la key de ITFlow por
+  identidad.
+- **Pantalla de configuración**: lo editable, editable; los techos duros, visibles y explicados como
+  techos en vez de escondidos. Avisa **antes** de intentarlo de que cambiar la dirección de ITFlow
+  obliga a reintroducir la API key, y dice por qué no hay botón de reiniciar el servicio.
+- **Auditoría como tabla** con paginación y **búsqueda filtrada en el servidor**, no en el
+  navegador: la tabla de auditoría crece sin límite y traérsela entera al cliente sería un panel que
+  tarda un minuto en cargar. Las dos fuentes, administrativa y de operaciones, siguen separadas.
+
+### Corregido
+- **ERR-060**: `status` anunciaba `rollback-target-backup=available` mientras el instalador rechaza
+  cualquier `rollback` por debajo de 1.5. Ahora dice lo que el respaldo es: material forense.
+- **ERR-061**: `admin-create` aplanaba cualquier error a «invalid input» y dejaba a quien ya es root
+  sin saber si falló la longitud o que las dos entradas no coincidían. Ahora lo dice.
+
 ## [1.5.0] — 2026-12-13
 
 Versión **menor** y, por D-36, **sin rollback**: el instalador rechaza volver por debajo de 1.5.

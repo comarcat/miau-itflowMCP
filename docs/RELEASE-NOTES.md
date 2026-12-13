@@ -1,5 +1,22 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.6.0 — 2026-12-13
+
+Licencia: AGPL-3.0-or-later · Versión **menor** de la línea 1.5, **sin rollback** como toda ella.
+
+Completa el panel. 1.5.0 llevaba la API de identidades y de configuración pero solo dos pantallas,
+así que acuñar una key o editar un ajuste solo era posible por HTTP. Esta versión añade las
+pantallas de identidades y de configuración, y convierte el volcado de auditoría en una tabla con
+búsqueda y paginación que filtra **en el servidor**.
+
+No hay botón de reiniciar el servicio, y la pantalla ahora explica por qué: reiniciar una unidad de
+systemd exige privilegios que el usuario del servicio no tiene, y dárselos convierte un panel
+comprometido en ejecución de comandos como root. Los cambios de configuración entran por recarga en
+caliente, que es lo que ese botón habría servido para conseguir.
+
+Corrige dos mensajes que inducían a error, los dos encontrados instalando 1.5.0: `status` anunciaba
+un rollback que el instalador rechaza, y `admin-create` ocultaba a root la causa de su propio fallo.
+
 ## 1.5.0 — 2026-12-13
 
 Licencia: AGPL-3.0-or-later · Versión **menor**, **sin rollback**, **aún no instalada**.
