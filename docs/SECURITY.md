@@ -23,7 +23,7 @@ La key de ITFlow (con permisos del owner), los datos de clientes, la integridad 
 | S-04 | Duplicados por reintento | Reserva previa, sin reintento de POST, estado `unknown` |
 | S-05 | Fuga de la key | Archivo con permisos 0600; nunca en URL, logs, errores ni `repr` |
 | S-06 | Fuga de enlaces de acceso a tickets | Entidades con campos permitidos; `ticket_url` y `ticket_url_key` no salen |
-| S-07 | Correo o SMS a un cliente | Notas `Internal`, sin `ticket_notify`, estados en allowlist y solo en tickets internos sin contacto ni personas en copia (C-16) |
+| S-07 | Correo o SMS a un cliente | Notas `Internal`, sin `ticket_notify`, estados en allowlist y solo en tickets internos sin contacto ni personas en copia (C-16). **Vigente hoy y programado para sustituirse en 1.4**: el owner decidió el 2026-12-12 que el MCP envíe respuestas públicas, que sí mandan correo al cliente (D-56). La regla que lo reemplaza está en [PUBLIC-REPLIES-DESIGN.md](PUBLIC-REPLIES-DESIGN.md) §5; el SMS seguirá fuera de alcance |
 | S-08 | Inyección de instrucciones en tickets | Permisos fuera del modelo y contenido marcado como no confiable |
 | S-09 | HTML malicioso guardado en ITFlow | Escape de todo texto enviado |
 | S-10 | DNS rebinding o petición desde un navegador | Loopback por defecto; fuera de loopback solo una dirección privada concreta con TLS, y validación de `Host` (explícito, sin comodines en el host) y `Origin` |
