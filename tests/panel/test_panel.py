@@ -473,3 +473,45 @@ async def test_source_filter_rejects_panel_request_before_authentication(tmp_pat
             response = await outside.get("/api/users")
         assert response.status_code == 403
         assert response.content == b""
+
+
+@pytest.mark.anyio
+async def test_no_http_verb_creates_a_panel_user(tmp_path) -> None:
+    """D-60: the panel provisions nobody. The installer subcommand is the only way in."""
+    async with _panel(tmp_path) as (_admin, _panel_impl, client):
+        token = await _login(client)
+        payload = {
+            "csrf_token": token,
+            "username": "gamma",
+            "password": PASSWORD,
+            "email": "gamma@example.test",
+        }
+        for path in ("/api/users", "/api/users/gamma", "/api/users/gamma/create"):
+            for method in ("POST", "PATCH"):
+                response = await client.request(method, path, json=payload, headers=_csrf(token))
+                assert response.status_code in {401, 404}, (method, path)
+        listing = await client.get("/api/users", headers={"Origin": ORIGIN})
+        assert [user["username"] for user in listing.json()["users"]] == ["alpha"]
+
+
+@pytest.mark.anyio
+async def test_a_bodiless_delete_is_refused_because_csrf_needs_the_body_token(tmp_path) -> None:
+    """CSRF is required in the header AND the body, so a request with no body cannot pass.
+
+    DELETE is offered and works when it carries a JSON body with the token, which is what
+    the guard test above uses. What fails is a DELETE with no body at all: it gets 401 even
+    from a caller holding a valid session and a valid header token. That is the CSRF rule
+    doing its job, not an authorization fault, and this test pins the distinction so nobody
+    "fixes" it later by accepting a header-only token.
+    """
+    async with _panel(tmp_path) as (admin, _panel_impl, client):
+        await admin.create_admin("beta", "beta@example.test", password_hash(PASSWORD))
+        token = await _login(client)
+        bodiless = await client.request("DELETE", "/api/users/beta", headers=_csrf(token))
+        assert bodiless.status_code == 401
+        with_body = await client.request(
+            "DELETE", "/api/users/beta", json={"csrf_token": token}, headers=_csrf(token)
+        )
+        assert with_body.status_code == 200
+        listing = await client.get("/api/users", headers={"Origin": ORIGIN})
+        assert [user["username"] for user in listing.json()["users"]] == ["alpha"]
