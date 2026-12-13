@@ -14,7 +14,7 @@ from .. import __version__
 from ..endpoints import ReadEndpoint
 from ..errors import AppError, ErrorCode
 from ..models import ToolName, ToolResult
-from ..ports import AppContext, ReadOutcome
+from ..ports import AppContext, ReadOutcome, current_settings
 from . import register_tool
 
 _HEALTH_PROBE_TIMEOUT_SECONDS = 10.0
@@ -44,6 +44,7 @@ class _Args(BaseModel):
 
 async def _health(app: AppContext, _args: _Args) -> ToolResult:
     async def probe(identity: Any) -> ReadOutcome:
+        settings = current_settings(app)
         results: dict[str, str] = {}
         denial_reasons: dict[str, str] = {}
         probe_timed_out = False
@@ -128,9 +129,9 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                 "itflow_available": answered or itflow_answered_denial,
                 "reads_authorized": reads_authorised,
                 "mcp_version": __version__,
-                "transport": app.settings.transport,
-                "itflow_route": _itflow_route(app.settings.itflow_base_url),
-                "read_only": app.settings.read_only,
+                "transport": settings.transport,
+                "itflow_route": _itflow_route(settings.itflow_base_url),
+                "read_only": settings.read_only,
                 "read_endpoints": results,
                 "read_endpoint_denial_reasons": denial_reasons,
                 # The caller's own effective client scope, so an empty listing is
@@ -138,7 +139,7 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                 # out (ERR-049). It is the intersection with the global allowlist, so it
                 # discloses only clients this caller may already read.
                 "effective_client_ids": sorted(
-                    set(identity.client_ids) & set(app.settings.allowed_client_ids)
+                    set(identity.client_ids) & set(settings.allowed_client_ids)
                 ),
                 "scope_narrowed_to_projects_or_tickets": identity.project_ids is not None
                 or identity.ticket_ids is not None,

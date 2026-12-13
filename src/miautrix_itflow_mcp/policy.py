@@ -6,19 +6,24 @@ from .config import Settings, SettingsSnapshot
 from .errors import AppError, ErrorCode
 from .models import MUTATIONS, Identity, Role, Scope, ToolName, role_allows
 from .ports import ProjectRegistry
+from .runtime import RuntimeSnapshot
 
 
 class DefaultPolicy:
     """Apply ARCHITECTURE.md section 6 using ITFlow-read scope."""
 
-    def __init__(self, settings: Settings | SettingsSnapshot, projects: ProjectRegistry) -> None:
+    def __init__(
+        self,
+        settings: Settings | SettingsSnapshot | RuntimeSnapshot,
+        projects: ProjectRegistry,
+    ) -> None:
         self._settings = settings
         self._projects = projects
 
     def _current_settings(self) -> Settings:
         return (
             self._settings.current()
-            if isinstance(self._settings, SettingsSnapshot)
+            if isinstance(self._settings, (SettingsSnapshot, RuntimeSnapshot))
             else self._settings
         )
 

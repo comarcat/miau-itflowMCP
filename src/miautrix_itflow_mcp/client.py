@@ -85,11 +85,12 @@ class HttpxITFlowApi:
         self,
         settings: Settings,
         *,
+        api_key: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[float, float], float] = random.uniform,
     ) -> None:
-        self._key = settings.itflow_api_key.reveal()
+        self._key = settings.itflow_api_key.reveal() if api_key is None else api_key
         self._base_url = f"{settings.itflow_base_url}/api/v1/"
         self._sleep = sleep
         self._jitter = jitter

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from .config import Settings, SettingsSnapshot, hash_token
 from .errors import AppError, ErrorCode
 from .models import Identity
+from .runtime import RuntimeSnapshot
 
 
 class TokenAuthenticator:
@@ -34,13 +35,13 @@ class TokenAuthenticator:
 class StdioIdentityProvider:
     """Return the fixed identity selected for stdio transport."""
 
-    def __init__(self, settings: Settings | SettingsSnapshot) -> None:
+    def __init__(self, settings: Settings | SettingsSnapshot | RuntimeSnapshot) -> None:
         self._settings = settings
 
     def current(self) -> Identity:
         settings = (
             self._settings.current()
-            if isinstance(self._settings, SettingsSnapshot)
+            if isinstance(self._settings, (SettingsSnapshot, RuntimeSnapshot))
             else self._settings
         )
         identity = settings.identity_named(settings.stdio_identity or "")
@@ -53,7 +54,9 @@ class HttpIdentityProvider:
     """Resolve the current request's authenticated identity name."""
 
     def __init__(
-        self, settings: Settings | SettingsSnapshot, identity_name: Callable[[], str | None]
+        self,
+        settings: Settings | SettingsSnapshot | RuntimeSnapshot,
+        identity_name: Callable[[], str | None],
     ) -> None:
         self._settings = settings
         self._identity_name = identity_name
@@ -62,7 +65,7 @@ class HttpIdentityProvider:
         name = self._identity_name()
         settings = (
             self._settings.current()
-            if isinstance(self._settings, SettingsSnapshot)
+            if isinstance(self._settings, (SettingsSnapshot, RuntimeSnapshot))
             else self._settings
         )
         identity = settings.identity_named(name or "")

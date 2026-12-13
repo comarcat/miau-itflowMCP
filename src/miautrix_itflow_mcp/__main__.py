@@ -28,7 +28,6 @@ from typing import Any
 from .config import (
     ConfigError,
     Settings,
-    SettingsSnapshot,
     load_settings,
 )
 from .errors import AppError, ErrorCode
@@ -281,6 +280,7 @@ def _create_http_server(
     settings: Settings,
     *,
     tls_context: ssl.SSLContext | None,
+    runtime: Any | None = None,
     graceful_timeout_seconds: int = HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
 ) -> Any:
     """Create Uvicorn with exact bind, bounded HTTP sessions, and optional TLS 1.2+."""
@@ -306,8 +306,14 @@ def _create_http_server(
             raise RuntimeError("TLS context was not initialized.")
         return tls_context
 
+    http_app = (
+        create_http_app(mcp, settings)
+        if runtime is None
+        else create_http_app(mcp, settings, runtime)
+    )
+
     config = uvicorn.Config(
-        create_http_app(mcp, settings),
+        http_app,
         host=_bind_literal(settings.bind),
         port=settings.port,
         log_level="info",
@@ -377,11 +383,11 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
     successful acquisition so later startup failures and close failures still release all
     earlier resources in runner, API, database order.
     """
-    from .client import HttpxITFlowApi
     from .compatibility import C15Runner
     from .identity import HttpIdentityProvider, StdioIdentityProvider
     from .policy import DefaultPolicy
     from .runner import OperationRunner
+    from .runtime import RuntimeITFlowApi, RuntimeSnapshot
     from .server import current_identity_name
     from .storage import Database
     from .storage.admin import AdminStorage, secret_key_from_environment
@@ -427,25 +433,27 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
                 if not isinstance(identities_file, Path):
                     raise ConfigError(["MCP_IDENTITIES_FILE: required for import recovery."])
                 await admin.resume_import(identities_file, None)
-            active_settings = await admin.runtime_settings(
+            active_settings, identity_api_keys = await admin.runtime_generation(
                 settings, _environment_for_settings(settings, os.environ)
             )
-        snapshot = SettingsSnapshot(active_settings)
+        else:
+            identity_api_keys = {}
+        runtime = RuntimeSnapshot(active_settings, identity_api_keys)
+        stack.push_async_callback(runtime.close)
         if admin is not None:
-            admin.snapshot = snapshot
+            admin.snapshot = runtime
             admin.boot_settings = settings
             admin.boot_environment = _environment_for_settings(settings, os.environ)
 
-        api = HttpxITFlowApi(active_settings)
-        stack.push_async_callback(api.aclose)
+        api = RuntimeITFlowApi(runtime)
 
         identities = (
-            StdioIdentityProvider(snapshot)
+            StdioIdentityProvider(runtime)
             if active_settings.transport == "stdio"
-            else HttpIdentityProvider(snapshot, current_identity_name)
+            else HttpIdentityProvider(runtime, current_identity_name)
         )
-        policy = DefaultPolicy(snapshot, database)
-        operation_runner = OperationRunner(identities, policy, api, database)
+        policy = DefaultPolicy(runtime, database)
+        operation_runner = OperationRunner(identities, policy, api, database, runtime=runtime)
         stack.push_async_callback(operation_runner.shutdown)
 
         yield AppContext(
@@ -454,6 +462,7 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
             policy=policy,
             runner=C15Runner(operation_runner, api),
             identities=identities,
+            runtime=runtime,
         )
 
 
@@ -479,8 +488,12 @@ def _run(
                 if settings.transport == "stdio":
                     await _run_stdio(mcp, lambda: _exit_stdio_after_signal(stack))
                 else:
+                    runtime = getattr(app, "runtime", None)
                     server = _create_http_server(
-                        mcp, getattr(app, "settings", settings), tls_context=tls_context
+                        mcp,
+                        getattr(app, "settings", settings),
+                        tls_context=tls_context,
+                        **({"runtime": runtime} if runtime is not None else {}),
                     )
                     with _shutdown_signal_handlers(
                         lambda sig, frame: _stop_server_on_signal(server, sig, frame)

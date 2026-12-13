@@ -27,7 +27,7 @@ class C15Runner:
         self._runner = runner
         self._api = api
         self._probe_lock = asyncio.Lock()
-        self._supported = False
+        self._supported: set[object] = set()
 
     async def read(
         self, tool: ToolName, call: Callable[[Identity], Awaitable[ReadOutcome]]
@@ -58,10 +58,11 @@ class C15Runner:
         await self._runner.shutdown()
 
     async def _check_support(self) -> AppError | None:
-        if self._supported:
+        cache_key = getattr(self._api, "compatibility_cache_key", "process")
+        if cache_key in self._supported:
             return None
         async with self._probe_lock:
-            if self._supported:
+            if cache_key in self._supported:
                 return None
             missing = False
             failure: AppError | None = None
@@ -92,5 +93,5 @@ class C15Runner:
                 )
             if failure is not None:
                 return failure
-            self._supported = True
+            self._supported.add(cache_key)
             return None

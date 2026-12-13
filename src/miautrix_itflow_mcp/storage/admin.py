@@ -29,6 +29,7 @@ from ..config import (
 )
 
 if TYPE_CHECKING:
+    from ..runtime import RuntimeSnapshot
     from .database import Database
 
 _ALGORITHM = "AES-256-GCM"
@@ -102,7 +103,7 @@ class AdminStorage:
     def __init__(self, database: Database, secret_key: bytes) -> None:
         self.database = database
         self.secret_key = secret_key
-        self.snapshot: SettingsSnapshot | None = None
+        self.snapshot: SettingsSnapshot | RuntimeSnapshot | None = None
         self.boot_settings: Settings | None = None
         self.boot_environment: Mapping[str, str] | None = None
 
@@ -294,21 +295,58 @@ class AdminStorage:
         )
         return {str(key): json.loads(value) for key, value in rows}
 
-    async def runtime_settings(
+    async def runtime_generation(
         self,
         boot_settings: Settings,
         boot_environment: Mapping[str, str],
-    ) -> Settings:
-        """Validate DB-owned values against immutable boot ceilings and return one snapshot."""
-        row = await self.database.admin_read(
-            lambda db: db.execute(
+    ) -> tuple[Settings, dict[str, str]]:
+        """Read, validate and decrypt one consistent set of values for a runtime generation."""
+
+        def read_generation(
+            db: sqlite3.Connection,
+        ) -> tuple[
+            sqlite3.Row | None,
+            list[sqlite3.Row],
+            list[sqlite3.Row],
+            list[sqlite3.Row],
+        ]:
+            complete = db.execute(
                 "SELECT value_json FROM mcp_settings WHERE key='legacy_import_complete'"
             ).fetchone()
+            settings_rows = db.execute(
+                "SELECT key,value_json FROM mcp_settings WHERE key NOT IN "
+                "('legacy_import_complete','legacy_import_staged')"
+            ).fetchall()
+            identity_rows = db.execute(
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
+                "FROM identities WHERE enabled=1 ORDER BY name"
+            ).fetchall()
+            secret_rows = db.execute(
+                "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
+                "FROM mcp_secrets WHERE identity_name IS NOT NULL "
+                "AND key LIKE 'identity:%:itflow_api_key' ORDER BY identity_name"
+            ).fetchall()
+            return complete, settings_rows, identity_rows, secret_rows
+
+        complete, settings_rows, identity_rows, secret_rows = await self.database.admin_read(
+            read_generation
         )
-        if row is None:
+        if complete is None:
             raise ConfigError(["MCP_IDENTITIES_FILE: one-way import is incomplete."])
-        stored = await self.load_settings_mapping()
-        identity_data = await self.load_identity_mapping()
+        stored = {str(key): json.loads(value) for key, value in settings_rows}
+        identity_data: Mapping[str, object] = {
+            "identity": [
+                {
+                    "name": row[0],
+                    "role": row[1],
+                    "token_sha256": row[2],
+                    "client_ids": json.loads(row[3]),
+                    **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
+                    **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
+                }
+                for row in identity_rows
+            ]
+        }
         api_key = boot_settings.itflow_api_key.reveal()
         values = {key: value.strip() for key, value in boot_environment.items()}
         values.pop("ITFLOW_API_KEY_FILE", None)
@@ -375,21 +413,51 @@ class AdminStorage:
             "MCP_TLS_KEY_FILE": boot_settings.tls_key_file is not None,
             "MCP_TLS_KEY_FILE:permissions": True,
         }
-        return validate_settings_mapping(
+        settings = validate_settings_mapping(
             values,
             identity_data,
             api_key,
             file_checks,
         )
+        identity_api_keys: dict[str, str] = {}
+        for row in secret_rows:
+            key, identity_name = row[0], row[1]
+            if (
+                not isinstance(identity_name, str)
+                or key != f"identity:{identity_name}:itflow_api_key"
+            ):
+                raise ConfigError(["MCP_SECRET_KEY: identity secret metadata is invalid."])
+            identity_api_keys[identity_name] = decrypt_secret(
+                self.secret_key,
+                "itflow_api_key",
+                identity_name,
+                (row[2], row[3], row[4], row[5], row[6]),
+            )
+        return settings, identity_api_keys
+
+    async def runtime_settings(
+        self,
+        boot_settings: Settings,
+        boot_environment: Mapping[str, str],
+    ) -> Settings:
+        """Return the settings component of one complete runtime generation."""
+        settings, _ = await self.runtime_generation(boot_settings, boot_environment)
+        return settings
 
     async def reload_into(
         self,
-        snapshot: SettingsSnapshot,
+        snapshot: SettingsSnapshot | RuntimeSnapshot,
         boot_settings: Settings,
         boot_environment: Mapping[str, str],
     ) -> int:
         """Validate the complete database generation before atomically publishing it."""
-        candidate = await self.runtime_settings(boot_settings, boot_environment)
+        candidate, identity_api_keys = await self.runtime_generation(
+            boot_settings, boot_environment
+        )
+        from ..runtime import RuntimeSnapshot
+
+        if isinstance(snapshot, RuntimeSnapshot):
+            return await snapshot.replace(candidate, identity_api_keys)
         return snapshot.replace(candidate)
 
     async def reload(self) -> int:
@@ -456,6 +524,31 @@ class AdminStorage:
             raise ConfigError(["MCP_SECRET_KEY: secret envelope cannot be decrypted."])
         row_key = identity_name if identity_name is not None else "primary"
         return decrypt_secret(self.secret_key, key, row_key, tuple(row[:5]))
+
+    async def load_identity_api_keys(self) -> dict[str, str]:
+        """Decrypt each configured identity key for one atomic runtime generation."""
+        rows = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
+                "FROM mcp_secrets WHERE identity_name IS NOT NULL "
+                "AND key LIKE 'identity:%:itflow_api_key' ORDER BY identity_name"
+            ).fetchall()
+        )
+        result: dict[str, str] = {}
+        for row in rows:
+            key, identity_name = row[0], row[1]
+            if (
+                not isinstance(identity_name, str)
+                or key != f"identity:{identity_name}:itflow_api_key"
+            ):
+                raise ConfigError(["MCP_SECRET_KEY: identity secret metadata is invalid."])
+            result[identity_name] = decrypt_secret(
+                self.secret_key,
+                "itflow_api_key",
+                identity_name,
+                (row[2], row[3], row[4], row[5], row[6]),
+            )
+        return result
 
     async def store_identity_api_key(
         self, identity_name: str, value: str, expires_at: str | None = None

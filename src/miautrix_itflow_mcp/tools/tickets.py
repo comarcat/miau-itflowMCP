@@ -13,7 +13,15 @@ from ..endpoints import ReadEndpoint, WriteEndpoint
 from ..entities import Project, Reply, Task, Ticket
 from ..errors import AppError, ErrorCode
 from ..models import OperationId, ToolName, ToolResult
-from ..ports import AppContext, Plan, ReadOutcome, Step, VerifiedEntity, WriteResult
+from ..ports import (
+    AppContext,
+    Plan,
+    ReadOutcome,
+    Step,
+    VerifiedEntity,
+    WriteResult,
+    current_settings,
+)
 from ..text import contains_ref, find_operation_refs, strip_operation_refs, to_itflow_html
 from . import register_tool
 
@@ -734,7 +742,7 @@ async def _report_blocker(app: AppContext, args: _ReportBlockerArgs) -> ToolResu
             raise AppError(
                 ErrorCode.PRECONDITION_FAILED, "Closed tickets do not accept blocker notes."
             )
-        configured_status = app.settings.itflow_status_map.get("blocked")
+        configured_status = current_settings(app).itflow_status_map.get("blocked")
         scope_snapshot = (ticket.ticket_client_id, ticket.has_contact, ticket.has_ccs)
         status_eligible = (
             configured_status is not None
