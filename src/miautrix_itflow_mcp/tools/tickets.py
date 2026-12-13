@@ -850,7 +850,7 @@ async def _resolution_blockers(
 ) -> tuple[list[dict[str, Any]], bool]:
     blockers: list[dict[str, Any]] = []
     hidden = False
-    contact_id = raw.get("ticket_contact_id")
+    contact_id = _as_id(raw.get("ticket_contact_id"))
     if ticket.has_contact is not False:
         blockers.append({"type": "contact", **({"id": contact_id} if contact_id else {})})
     task_rows = await app.api.read_all(
@@ -874,6 +874,20 @@ async def _resolution_blockers(
                     {"type": "approval", "id": approval.approval_id, "task_id": task.task_id}
                 )
     return blockers, hidden
+
+
+def _as_id(value: Any) -> int | None:
+    """Parse an ITFlow identifier, which read responses encode as strings."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
 
 
 async def _resolve_work_package(app: AppContext, args: _ResolveArgs) -> ToolResult:
