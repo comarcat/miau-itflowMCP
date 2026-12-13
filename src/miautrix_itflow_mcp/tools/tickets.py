@@ -57,7 +57,8 @@ class _CreateWorkPackageArgs(_Args):
             max_length=_MAX_DETAILS,
             description=(
                 "Plain-text details up to 20,000 characters; empty clears them. "
-                "MCP references are retained."
+                "The server appends its own MCP-REF and keeps it across later edits; "
+                "any MCP-REF you write yourself is removed, so do not quote one as text."
             ),
         ),
     ]
@@ -97,7 +98,8 @@ class _UpdateWorkPackageArgs(_Args):
             max_length=_MAX_DETAILS,
             description=(
                 "Replacement plain-text details, up to 20,000 characters; empty clears them "
-                "while retaining MCP references."
+                "while keeping the MCP-REF the server appended. Any MCP-REF you write "
+                "yourself is removed, so do not quote one as text."
             ),
         ),
     ]
