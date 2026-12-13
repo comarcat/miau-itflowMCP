@@ -482,6 +482,51 @@ respaldo del fichero anterior. **No toma efecto hasta reiniciar esa sesión**: l
 establece al arrancar, y se midió que sigue presentando el token anterior
 (`effective_client_ids: [0, 1]`, propio de `claude-reader`, en vez de `[1]`).
 
+## 2026-12-12 — Rotacion del token de `claude-mail`
+
+El agente del proyecto 2 reporto que podia leer pero no escribir: `create_work_package` en el
+proyecto 2 devolvia `forbidden`, e `itflow_health` le respondia `effective_client_ids: [0, 1]` en
+vez de `[1]`. Su diagnostico —«el token configurado es otro»— era correcto.
+
+**Lo dijo la auditoria, no una conjetura.** Las tres filas que lo prueban:
+
+| Hora (UTC) | Identidad | Herramienta | Resultado |
+|---|---|---|---|
+| 02:42:19 | `claude-reader` | `list_project_tickets` (proyecto 2) | succeeded |
+| 02:42:19 | `claude-reader` | `itflow_health` | succeeded |
+| 02:42:33 | `claude-reader` | `create_work_package` | **denied / forbidden** |
+
+Esa sesion autenticaba como `claude-reader`, que es rol lector y no tiene restriccion de cliente,
+asi que los dos sintomas encajan exactamente: las lecturas pasan, las escrituras se rechazan y el
+alcance de clientes sale `[0, 1]`. Es ademas la **tercera** vez que esta confusion aparece: a mi me
+paso al principio de la sesion con el mismo `claude-reader`.
+
+Se comprobo antes de tocar nada que con el token correcto va a funcionar: `claude-mail` esta bien
+definida (orchestrator, `client_ids = [1]`, `project_ids = [2]`), el proyecto 2
+(`miau-mail-server`) es del cliente 1 y esta abierto, `MCP_READ_ONLY=false`, y la IP de esa maquina
+ya esta en `MCP_ALLOWED_SOURCES` —cosa que las lecturas correctas ya demostraban—.
+
+**El token anterior no era recuperable**: el servidor guarda solo `token_sha256`. Asi que se emitio
+uno nuevo en vez de buscarlo.
+
+| Paso | Resultado |
+|---|---|
+| Respaldo previo | `/root/identities.toml.bak-20261212-<hora>`, modo 0600 |
+| Hash sustituido | `7cc28ef7...` por `6f3e73de...`, una sola ocurrencia, comprobada antes de escribir |
+| Permisos del fichero | `600 miautrix-itflow-mcp:miautrix-itflow-mcp`, sin cambio |
+| Identidades en el fichero | 5, sin cambio |
+| `check` con **los dos** ficheros de entorno | «Configuration is valid» |
+| Reinicio | servicio activo, `health=healthy`, aislamiento verificado, `interrupted=no` |
+| Sesion del arquitecto tras el reinicio | `itflow_health` responde `effective_client_ids: [1]`, seis endpoints disponibles |
+
+El valor en claro se escribio en `vault/claude-mail-token.txt`, que esta en `.gitignore`, **sin
+salto de linea final** a proposito: un salto copiado cambia el hash y la autenticacion falla. El
+valor no paso por el chat ni por el contexto del modelo; el generador imprimio solo su hash.
+
+Comprobacion que le toca a la otra sesion: pegar el token, reiniciarla y llamar `itflow_health`.
+Tiene que responder `effective_client_ids: [1]`. Si responde `[0, 1]`, sigue usando el token
+anterior.
+
 ## 2026-12-12 — Upgrade a 1.1.0 y a 1.1.1
 
 Autorizacion del owner: respondio **«Si, instalala ahora»** a la pregunta de si instalaba 1.1.0 en
