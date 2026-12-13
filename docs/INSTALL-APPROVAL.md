@@ -605,3 +605,52 @@ preocupes x los snapshoots el MCP no ha quebrado nada vamos bien"*. Queda regist
 runbook lo pide y porque la razón de la autorización —que hasta hoy nada se ha roto— no es una
 garantía sobre la próxima vez. No hubo migración de base de datos y el `rollback` del instalador
 siguió disponible en todo momento.
+
+## 2026-12-13 — Upgrade a 1.1.3 (cierra ERR-058 en producción)
+
+El owner autorizó la instalación en el mismo mensaje en que aprobó el orden de trabajo: *"si
+procedemos con tu orden sugerido"*, donde el primer paso era instalar 1.1.2 y 1.1.3 juntas. El
+servidor venía de **1.1.1**, así que este upgrade entrega las dos versiones intermedias de una vez:
+1.1.2 (un solo parser de identificadores de ITFlow, ERR-056) y 1.1.3 (una lista explícita de
+proyectos vuelve a restringir, ERR-058).
+
+| Artefacto | SHA256 |
+|---|---|
+| `miautrix_itflow_mcp-1.1.3-py3-none-any.whl` | `0e119d06e3c95a31d710cda45311faa1f4319f6b5ff79537970e36b0b74cc607` |
+
+Hash idéntico en origen y destino. Los **39 ficheros** del `SHA256SUMS` verificados en el servidor:
+`sha256sum -c` devolvió código **0** y 39 líneas `OK`, leído de un fichero y no de una tubería.
+
+| Comprobación | Resultado |
+|---|---|
+| `upgrade` | código **0**, `release-024a4bb7607dce66`, servicio activo |
+| Versión en el intérprete del servicio | `1.1.3` |
+| Arranque | `Application startup complete`, uvicorn escuchando en `https://10.11.1.30:8765` |
+| Aislamiento | el `ExecStartPre` del unit es `check-isolation.py`: que el servicio esté `active` **es** la comprobación pasada |
+| `itflow_health` | `mcp_version: 1.1.3`, `read_only: false`, seis endpoints `available` |
+| Rollback | `release-db3dffa9ae697473` (1.1.1) sigue en `releases/`, 8 releases disponibles |
+
+### La prueba que importa, medida y no supuesta
+
+ERR-058 se verificó con el propio token de `claude-mail` (`project_ids = [2]`), **solo con lecturas**:
+
+| Llamada | Antes de 1.1.3 | Después |
+|---|---|---|
+| `list_project_tickets(project_id=1)` | devolvía los **siete** tickets del proyecto 1 | `not_found` |
+| `list_project_tickets(project_id=2)` | funcionaba | funciona, 9 tickets (MST-8…MST-16) |
+
+`not_found` y no `forbidden` es la forma correcta: un fallo de alcance no debe confirmar que el
+proyecto existe. La segunda fila es la que prueba que el arreglo no se pasó de frenada.
+
+### Nota sobre el aislamiento, para no engañar al lector
+
+`check-isolation.py` ejecutado a mano como `root` **falla** con *"ITFlow config.php is readable in
+the service namespace"*, y eso es lo esperado: fuera del sandbox de systemd, `root` sí lo lee. La
+comprobación solo significa algo dentro del namespace del unit, donde systemd la ejecuta antes de
+cada arranque. Si alguien la corre a mano y lee el fallo como un hallazgo, está midiendo su propia
+shell.
+
+### Desviación de procedimiento
+
+Sin snapshot de Proxmox previo, como en todos los upgrades anteriores, por la autorización
+permanente del owner. Sin migración de base de datos. Rollback disponible en todo momento.
