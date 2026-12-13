@@ -64,11 +64,15 @@ Entrada: MCP instalado con `MCP_READ_ONLY=true`, allowlists revisadas, ITFlow 26
   `https://mcp-flow.miautrix.tech:8765/healthz` responde `{"status":"ok"}`
   - Evidencia: `INSTALL-APPROVAL.md`, fila «Pruebas de red» del 2026-12-12: `/healthz` **200**
     desde origen permitido con la raíz Origin por proceso
-- [ ] **LAN-1b · La raíz no quedó global** — el mismo `curl` **sin** `--cacert` falla con
+- [!] **LAN-1b · La raíz no quedó global** — el mismo `curl` **sin** `--cacert` falla con
   código 60. Que falle es la prueba de que no amplió la confianza del equipo
-  - **Desmarcada el 2026-12-13.** El registro dice «con la raíz Origin por proceso», lo que lo
-    da a entender, pero **el código 60 nunca se anotó**. Un caso que se deduce no es un caso
-    medido. Se vuelve a correr en un minuto
+  - **FALLA. Medido el 2026-12-13**, al volver a levantar el caso: `curl` sin `--cacert`,
+    resuelto a `10.11.1.30`, devuelve **200 con salida 0**, no el código 60
+  - Causa: `/usr/local/share/ca-certificates/cloudflare-origin-rsa.crt`, puesto el 2026-12-12 a
+    las 15:39 y enlazado al paquete del sistema a las 15:40. **La raíz sí quedó global** en el LXC
+  - Registrado como **S-24**, con su mitigación. Nada del MCP la necesita
+  - **Esto es lo que pasa por marcar una casilla sin anotar la medición:** el caso existía
+    precisamente para encontrar esto, y marcado en falso lo escondió durante un día
 - [x] **LAN-2 · Sin token** — una solicitud a `/mcp` sin bearer devuelve **401**
   - Evidencia: `INSTALL-APPROVAL.md`, fila «Pruebas de red» del 2026-12-12: **401 sin token**
 - [x] **LAN-3 · Origen no permitido** — desde una IP fuera de `MCP_ALLOWED_SOURCES`, con
@@ -208,7 +212,7 @@ casillas hacia atrás.
 | | Simulación | Producción |
 |---|---|---|
 | A01–A18 cubiertos | **18 de 18** | **2 de 18** (A01, A02) |
-| LAN-1 a LAN-4 | no aplica | **3 de 4** (falta LAN-1b) |
+| LAN-1 a LAN-4 | no aplica | **3 de 4**, y LAN-1b **falla** (S-24) |
 | Gates | — | **G5 saltado, G6 sin firmar** |
 
 ---
@@ -218,5 +222,5 @@ casillas hacia atrás.
 | Caso | Qué pasó | Fecha | Estado |
 |---|---|---|---|
 | G5 | La escritura se habilitó con techo por cliente en vez de por proyecto piloto | 2026-12-12 | Aceptado por el owner en el mismo mensaje que autorizó la escritura |
-| LAN-1b | Marcado como aprobado sin haber anotado el código 60 | 2026-12-13 | Desmarcado; pendiente de volver a medir |
+| LAN-1b | Marcado como aprobado sin medir. Al medirlo, **falla**: la raíz Origin quedó en el almacén del sistema del LXC | 2026-12-13 | **Abierto** como S-24. Mitigación escrita, pendiente de aprobación del owner |
 | A01–A12, A02 | Ocho casillas marcadas `[x]` con la evidencia en blanco | hasta 2026-12-13 | Reconciliado en este documento |

@@ -99,9 +99,10 @@ ficheros; `mypy --strict` 0 sobre 27 ficheros.
 
 | Orden | Trabajo | Por qué |
 |---|---|---|
-| C1 | Volver a medir LAN-1b en produccion (un `curl` sin `--cacert`, esperar codigo 60) | Es el unico caso de la etapa 2 sin evidencia, y cuesta un minuto |
+| C1 | ~~Volver a medir LAN-1b~~ | **Hecho, y falla.** Devuelve 200 en vez del codigo 60: la raiz Origin de Cloudflare quedo en el almacen del sistema del LXC. Registrado como **S-24**. Nada del MCP la necesita; quitarla es un cambio en el servidor del owner y espera su visto bueno |
 | C2 | Empaquetar **1.6.1** y verificarlo | 1.6.0 lleva ERR-064; no debe instalarse |
 | C3 | Aprobacion del owner y snapshot de Proxmox | RG13 y D-36 |
+| C4 | Decidir si se retira la raiz Origin del almacen del sistema (S-24) | No bloquea el upgrade; es higiene de confianza en produccion |
 
 **Movido a 2.0 por D-65:** el ensayo de recuperacion (RG08) y la segunda barrera del panel.
 
