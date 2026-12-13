@@ -1,0 +1,891 @@
+"""Versioned administration storage and authenticated encryption for recoverable secrets."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import ipaddress
+import json
+import os
+import secrets
+import sqlite3
+import tomllib
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from ..config import (
+    ConfigError,
+    Settings,
+    SettingsSnapshot,
+    validate_identity_mapping,
+    validate_settings_mapping,
+)
+
+if TYPE_CHECKING:
+    from ..runtime import RuntimeSnapshot
+    from .database import Database
+
+_ALGORITHM = "AES-256-GCM"
+_VERSION = 1
+
+
+def secret_key_from_environment(value: str | None) -> bytes:
+    """Decode the 32-byte base64 key; messages never include the supplied value."""
+    if value is None:
+        raise ConfigError(["MCP_SECRET_KEY: required."])
+    try:
+        key = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error):
+        raise ConfigError(["MCP_SECRET_KEY: must be base64-encoded 32 bytes."]) from None
+    if len(key) != 32:
+        raise ConfigError(["MCP_SECRET_KEY: must be base64-encoded 32 bytes."])
+    return key
+
+
+def _derive_key(master: bytes, secret_type: str) -> bytes:
+    return HKDF(
+        algorithm=SHA256(),
+        length=32,
+        salt=None,
+        info=f"miautrix-itflow-mcp:secret:{secret_type}".encode(),
+    ).derive(master)
+
+
+def encrypt_secret(
+    master: bytes, secret_type: str, row_key: str, value: str
+) -> tuple[str, int, str, bytes, bytes]:
+    """Return the AES-GCM envelope fields with row-bound additional authenticated data."""
+    nonce = os.urandom(12)
+    key_id = hashlib.sha256(master).hexdigest()[:16]
+    aad = f"{secret_type}\0{row_key}".encode()
+    ciphertext = AESGCM(_derive_key(master, secret_type)).encrypt(nonce, value.encode("utf-8"), aad)
+    return _ALGORITHM, _VERSION, key_id, nonce, ciphertext
+
+
+def decrypt_secret(
+    master: bytes,
+    secret_type: str,
+    row_key: str,
+    envelope: tuple[str, int, str, bytes, bytes],
+) -> str:
+    """Decrypt one envelope, collapsing all corruption and key failures to a safe message."""
+    algorithm, version, key_id, nonce, ciphertext = envelope
+    expected_key_id = hashlib.sha256(master).hexdigest()[:16]
+    if algorithm != _ALGORITHM or version != _VERSION or key_id != expected_key_id:
+        raise ConfigError(["MCP_SECRET_KEY: secret envelope cannot be decrypted."])
+    try:
+        aad = f"{secret_type}\0{row_key}".encode()
+        return (
+            AESGCM(_derive_key(master, secret_type)).decrypt(nonce, ciphertext, aad).decode("utf-8")
+        )
+    except (InvalidTag, ValueError, UnicodeDecodeError):
+        raise ConfigError(["MCP_SECRET_KEY: secret envelope cannot be decrypted."]) from None
+
+
+def legacy_identity_mapping(path: Path) -> Mapping[str, object]:
+    """Read the legacy TOML mapping without retaining raw token values in errors."""
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise ConfigError(["MCP_IDENTITIES_FILE: the file cannot be read or parsed."]) from None
+
+
+class AdminStorage:
+    """Administration records attached to the same Database instance as runner writes."""
+
+    def __init__(self, database: Database, secret_key: bytes) -> None:
+        self.database = database
+        self.secret_key = secret_key
+        self.snapshot: SettingsSnapshot | RuntimeSnapshot | None = None
+        self.boot_settings: Settings | None = None
+        self.boot_environment: Mapping[str, str] | None = None
+
+    async def create_admin(self, username: str, email: str, encoded_password: str) -> None:
+        """Create an administrator and record the installer action atomically."""
+        if not username or len(username) > 128 or len(email) > 320:
+            raise ValueError("Invalid administrator details.")
+        timestamp = datetime.now(UTC).isoformat()
+
+        def insert(db: sqlite3.Connection) -> None:
+            try:
+                db.execute(
+                    "INSERT INTO admin_users(username,email,password_hash) VALUES(?,?,?)",
+                    (username, email, encoded_password),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError("Administrator already exists.") from None
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    "installer",
+                    "admin.created",
+                    "installer",
+                    json.dumps({"username": username}, separators=(",", ":")),
+                ),
+            )
+
+        await self.database.admin_write(insert)
+
+    async def import_legacy(
+        self,
+        settings: Settings,
+        identities_path: Path,
+        api_key_path: Path | None,
+    ) -> None:
+        """Import and verify legacy inputs, then rename them without deleting either source."""
+        marker = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT value_json FROM mcp_settings WHERE key='legacy_import_complete'"
+            ).fetchone()
+        )
+        if marker is not None:
+            return
+        await asyncio.to_thread(self._check_rename_targets, identities_path, api_key_path)
+        staged = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT value_json FROM mcp_settings WHERE key='legacy_import_staged'"
+            ).fetchone()
+        )
+        if staged is not None:
+            await asyncio.to_thread(self._finish_renames, identities_path, api_key_path)
+            await self.database.admin_write(
+                lambda db: db.execute(
+                    "INSERT INTO mcp_settings(key,value_json) "
+                    "VALUES('legacy_import_complete','true')"
+                )
+            )
+            return
+        identity_data = await asyncio.to_thread(legacy_identity_mapping, identities_path)
+        identities, credentials, problems = validate_identity_mapping(identity_data)
+        if problems:
+            raise ConfigError(list(problems))
+        api_key = settings.itflow_api_key.reveal()
+        if api_key_path is not None:
+            try:
+                file_api_key = await asyncio.to_thread(
+                    lambda: api_key_path.read_text(encoding="utf-8").strip()
+                )
+            except (OSError, UnicodeDecodeError):
+                raise ConfigError(["ITFLOW_API_KEY_FILE: the file cannot be read."]) from None
+            if not secrets.compare_digest(file_api_key, api_key):
+                raise ConfigError(["ITFLOW_API_KEY_FILE: it differs from validated configuration."])
+            api_key = file_api_key
+        api_key_envelope = encrypt_secret(self.secret_key, "itflow_api_key", "primary", api_key)
+        settings_rows = {
+            "read_only": settings.read_only,
+            "allowed_client_ids": sorted(settings.allowed_client_ids),
+            "allowed_project_ids": (
+                None
+                if settings.allowed_project_ids is None
+                else sorted(settings.allowed_project_ids)
+            ),
+            "allowed_sources": [
+                str(item)
+                for item in (settings.allowed_sources or (ipaddress.ip_network("127.0.0.0/8"),))
+            ],
+            "itflow_base_url": settings.itflow_base_url,
+            "itflow_host_header": settings.itflow_host_header,
+        }
+
+        def insert(db: sqlite3.Connection) -> None:
+            for identity, credential in zip(identities, credentials, strict=True):
+                db.execute(
+                    "INSERT INTO identities(name,role,token_sha256,client_ids_json,"
+                    "project_ids_json,ticket_ids_json) VALUES(?,?,?,?,?,?)",
+                    (
+                        identity.name,
+                        identity.role.value,
+                        credential.token_sha256,
+                        json.dumps(sorted(identity.client_ids)),
+                        None
+                        if identity.project_ids is None
+                        else json.dumps(sorted(identity.project_ids)),
+                        None
+                        if identity.ticket_ids is None
+                        else json.dumps(sorted(identity.ticket_ids)),
+                    ),
+                )
+            for key, value in settings_rows.items():
+                db.execute(
+                    "INSERT INTO mcp_settings(key,value_json) VALUES(?,?)",
+                    (key, json.dumps(value, separators=(",", ":"))),
+                )
+            db.execute(
+                "INSERT INTO mcp_secrets(key,identity_name,algorithm,version,key_id,nonce,"
+                "ciphertext) VALUES('itflow_api_key',NULL,?,?,?,?,?)",
+                api_key_envelope,
+            )
+            stored = db.execute(
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
+                "FROM identities ORDER BY name"
+            ).fetchall()
+            expected = sorted(
+                (
+                    identity.name,
+                    identity.role.value,
+                    credential.token_sha256,
+                    json.dumps(sorted(identity.client_ids)),
+                    None
+                    if identity.project_ids is None
+                    else json.dumps(sorted(identity.project_ids)),
+                    None
+                    if identity.ticket_ids is None
+                    else json.dumps(sorted(identity.ticket_ids)),
+                )
+                for identity, credential in zip(identities, credentials, strict=True)
+            )
+            if sorted(tuple(row) for row in stored) != expected:
+                raise ConfigError(["MCP_IDENTITIES_FILE: imported identity verification failed."])
+            envelope_row = db.execute(
+                "SELECT algorithm,version,key_id,nonce,ciphertext FROM mcp_secrets "
+                "WHERE key='itflow_api_key' AND identity_name IS NULL"
+            ).fetchone()
+            if envelope_row is None or not secrets.compare_digest(
+                decrypt_secret(self.secret_key, "itflow_api_key", "primary", tuple(envelope_row)),
+                api_key,
+            ):
+                raise ConfigError(["ITFLOW_API_KEY_FILE: imported key verification failed."])
+            db.execute(
+                "INSERT INTO mcp_settings(key,value_json) VALUES('legacy_import_staged','true')"
+            )
+
+        await self.database.admin_write(insert)
+        await asyncio.to_thread(self._finish_renames, identities_path, api_key_path)
+        await self.database.admin_write(
+            lambda db: db.execute(
+                "INSERT INTO mcp_settings(key,value_json) VALUES('legacy_import_complete','true')"
+            )
+        )
+
+    async def resume_import(self, identities_path: Path, api_key_path: Path | None) -> None:
+        """Finish filesystem steps after a committed staged import, without re-reading sources."""
+        marker = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT value_json FROM mcp_settings WHERE key='legacy_import_complete'"
+            ).fetchone()
+        )
+        if marker is not None:
+            return
+        staged = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT value_json FROM mcp_settings WHERE key='legacy_import_staged'"
+            ).fetchone()
+        )
+        if staged is None:
+            raise ConfigError(["MCP_IDENTITIES_FILE: one-way import has not been staged."])
+        await asyncio.to_thread(self._finish_renames, identities_path, api_key_path)
+        await self.database.admin_write(
+            lambda db: db.execute(
+                "INSERT INTO mcp_settings(key,value_json) VALUES('legacy_import_complete','true')"
+            )
+        )
+
+    @staticmethod
+    def _check_rename_targets(identities_path: Path, api_key_path: Path | None) -> None:
+        for path in (identities_path, api_key_path):
+            if path is None:
+                continue
+            if path.exists() and Path(str(path) + ".migrated").exists():
+                raise ConfigError([f"Migration target already exists: {path.name}.migrated."])
+
+    @staticmethod
+    def _finish_renames(identities_path: Path, api_key_path: Path | None) -> None:
+        AdminStorage._check_rename_targets(identities_path, api_key_path)
+        for path in (identities_path, api_key_path):
+            if path is None:
+                continue
+            if path.exists():
+                target = Path(str(path) + ".migrated")
+                if os.name == "posix":
+                    with path.open("rb") as source:
+                        os.fsync(source.fileno())
+                os.replace(path, target)
+                if os.name == "posix":
+                    descriptor = os.open(target.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+
+    async def load_identity_mapping(self) -> Mapping[str, object]:
+        """Return parsed rows in the same mapping shape used by TOML validation."""
+        rows = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
+                "FROM identities WHERE enabled=1 ORDER BY name"
+            ).fetchall()
+        )
+        return {
+            "identity": [
+                {
+                    "name": row[0],
+                    "role": row[1],
+                    "token_sha256": row[2],
+                    "client_ids": json.loads(row[3]),
+                    **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
+                    **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
+                }
+                for row in rows
+            ]
+        }
+
+    async def load_settings_mapping(self) -> dict[str, object]:
+        """Read user-editable values only; boot-owned ceilings never enter this mapping."""
+        rows = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT key,value_json FROM mcp_settings WHERE key NOT IN "
+                "('legacy_import_complete','legacy_import_staged')"
+            ).fetchall()
+        )
+        return {str(key): json.loads(value) for key, value in rows}
+
+    async def runtime_generation(
+        self,
+        boot_settings: Settings,
+        boot_environment: Mapping[str, str],
+        *,
+        settings_override: Mapping[str, object] | None = None,
+        api_key_override: str | None = None,
+    ) -> tuple[Settings, dict[str, str]]:
+        """Read, validate and decrypt one consistent set of values for a runtime generation."""
+
+        def read_generation(
+            db: sqlite3.Connection,
+        ) -> tuple[
+            sqlite3.Row | None,
+            list[sqlite3.Row],
+            list[sqlite3.Row],
+            list[sqlite3.Row],
+        ]:
+            complete = db.execute(
+                "SELECT value_json FROM mcp_settings WHERE key='legacy_import_complete'"
+            ).fetchone()
+            settings_rows = db.execute(
+                "SELECT key,value_json FROM mcp_settings WHERE key NOT IN "
+                "('legacy_import_complete','legacy_import_staged')"
+            ).fetchall()
+            identity_rows = db.execute(
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
+                "FROM identities WHERE enabled=1 ORDER BY name"
+            ).fetchall()
+            secret_rows = db.execute(
+                "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
+                "FROM mcp_secrets WHERE (identity_name IS NOT NULL "
+                "AND key LIKE 'identity:%:itflow_api_key') OR key='itflow_api_key' "
+                "ORDER BY identity_name"
+            ).fetchall()
+            return complete, settings_rows, identity_rows, secret_rows
+
+        complete, settings_rows, identity_rows, secret_rows = await self.database.admin_read(
+            read_generation
+        )
+        if complete is None:
+            raise ConfigError(["MCP_IDENTITIES_FILE: one-way import is incomplete."])
+        stored = {str(key): json.loads(value) for key, value in settings_rows}
+        if settings_override is not None:
+            stored.update(settings_override)
+        identity_data: Mapping[str, object] = {
+            "identity": [
+                {
+                    "name": row[0],
+                    "role": row[1],
+                    "token_sha256": row[2],
+                    "client_ids": json.loads(row[3]),
+                    **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
+                    **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
+                }
+                for row in identity_rows
+            ]
+        }
+        api_key = api_key_override or boot_settings.itflow_api_key.reveal()
+        values = {key: value.strip() for key, value in boot_environment.items()}
+        values.pop("ITFLOW_API_KEY_FILE", None)
+        values["ITFLOW_API_KEY"] = api_key
+        values["ITFLOW_BASE_URL"] = self._stored_text(stored, "itflow_base_url")
+        values["ITFLOW_HOST_HEADER"] = self._stored_text(stored, "itflow_host_header")
+        values["MCP_READ_ONLY"] = str(
+            boot_settings.read_only or self._stored_bool(stored, "read_only")
+        ).lower()
+
+        ceiling_clients = boot_settings.allowed_client_ids
+        panel_clients = self._stored_int_set(stored, "allowed_client_ids", minimum=0)
+        if not panel_clients or not panel_clients.issubset(ceiling_clients):
+            raise ConfigError(["MCP_ALLOWED_CLIENT_IDS: stored panel subset exceeds server.env."])
+        values["MCP_ALLOWED_CLIENT_IDS"] = ",".join(
+            map(str, sorted(panel_clients & ceiling_clients))
+        )
+
+        panel_projects = self._stored_optional_int_set(stored, "allowed_project_ids", minimum=1)
+        if boot_settings.allowed_project_ids is not None:
+            if panel_projects is None or not panel_projects.issubset(
+                boot_settings.allowed_project_ids
+            ):
+                raise ConfigError(
+                    ["MCP_ALLOWED_PROJECT_IDS: stored panel subset exceeds server.env."]
+                )
+            panel_projects = panel_projects & boot_settings.allowed_project_ids
+        if panel_projects is None:
+            values.pop("MCP_ALLOWED_PROJECT_IDS", None)
+        else:
+            values["MCP_ALLOWED_PROJECT_IDS"] = ",".join(map(str, sorted(panel_projects)))
+
+        panel_sources = self._stored_text_list(stored, "allowed_sources")
+        try:
+            parsed_sources = tuple(
+                ipaddress.ip_network(item, strict=True) for item in panel_sources
+            )
+        except ValueError:
+            raise ConfigError(["MCP_ALLOWED_SOURCES: stored panel subset is invalid."]) from None
+        if not parsed_sources:
+            raise ConfigError(["MCP_ALLOWED_SOURCES: stored panel subset must not be empty."])
+        if boot_settings.allowed_sources and any(
+            not any(
+                (
+                    isinstance(source, ipaddress.IPv4Network)
+                    and isinstance(ceiling, ipaddress.IPv4Network)
+                    and source.subnet_of(ceiling)
+                )
+                or (
+                    isinstance(source, ipaddress.IPv6Network)
+                    and isinstance(ceiling, ipaddress.IPv6Network)
+                    and source.subnet_of(ceiling)
+                )
+                for ceiling in boot_settings.allowed_sources
+            )
+            for source in parsed_sources
+        ):
+            raise ConfigError(["MCP_ALLOWED_SOURCES: stored panel subset exceeds server.env."])
+        values["MCP_ALLOWED_SOURCES"] = ",".join(map(str, parsed_sources))
+        file_checks = {
+            "ITFLOW_CA_FILE": boot_settings.itflow_ca_file is not None,
+            "MCP_DB_PATH": True,
+            "MCP_TLS_CERT_FILE": boot_settings.tls_cert_file is not None,
+            "MCP_TLS_KEY_FILE": boot_settings.tls_key_file is not None,
+            "MCP_TLS_KEY_FILE:permissions": True,
+        }
+        settings = validate_settings_mapping(
+            values,
+            identity_data,
+            api_key,
+            file_checks,
+        )
+        identity_api_keys: dict[str, str] = {}
+        for row in secret_rows:
+            key, identity_name = row[0], row[1]
+            if key == "itflow_api_key" and identity_name is None:
+                if api_key_override is None:
+                    api_key = decrypt_secret(
+                        self.secret_key,
+                        "itflow_api_key",
+                        "primary",
+                        (row[2], row[3], row[4], row[5], row[6]),
+                    )
+                continue
+            if (
+                not isinstance(identity_name, str)
+                or key != f"identity:{identity_name}:itflow_api_key"
+            ):
+                raise ConfigError(["MCP_SECRET_KEY: identity secret metadata is invalid."])
+            identity_api_keys[identity_name] = decrypt_secret(
+                self.secret_key,
+                "itflow_api_key",
+                identity_name,
+                (row[2], row[3], row[4], row[5], row[6]),
+            )
+        if api_key != settings.itflow_api_key.reveal():
+            from dataclasses import replace
+
+            from ..config import Secret
+
+            settings = replace(settings, itflow_api_key=Secret(api_key))
+        return settings, identity_api_keys
+
+    async def runtime_settings(
+        self,
+        boot_settings: Settings,
+        boot_environment: Mapping[str, str],
+    ) -> Settings:
+        """Return the settings component of one complete runtime generation."""
+        settings, _ = await self.runtime_generation(boot_settings, boot_environment)
+        return settings
+
+    async def reload_into(
+        self,
+        snapshot: SettingsSnapshot | RuntimeSnapshot,
+        boot_settings: Settings,
+        boot_environment: Mapping[str, str],
+    ) -> int:
+        """Validate the complete database generation before atomically publishing it."""
+        candidate, identity_api_keys = await self.runtime_generation(
+            boot_settings, boot_environment
+        )
+        from ..runtime import RuntimeSnapshot
+
+        if isinstance(snapshot, RuntimeSnapshot):
+            return await snapshot.replace(candidate, identity_api_keys)
+        return snapshot.replace(candidate)
+
+    async def reload(self) -> int:
+        """Reload the configured runtime snapshot after a committed settings transaction."""
+        if self.snapshot is None or self.boot_settings is None or self.boot_environment is None:
+            raise RuntimeError("Administration reload is not attached to a running server.")
+        return await self.reload_into(self.snapshot, self.boot_settings, self.boot_environment)
+
+    @staticmethod
+    def _stored_text(values: Mapping[str, object], key: str) -> str:
+        value = values.get(key)
+        if not isinstance(value, str):
+            raise ConfigError([f"SQLite setting {key} is invalid."])
+        return value
+
+    @staticmethod
+    def _stored_bool(values: Mapping[str, object], key: str) -> bool:
+        value = values.get(key)
+        if not isinstance(value, bool):
+            raise ConfigError([f"SQLite setting {key} is invalid."])
+        return value
+
+    @staticmethod
+    def _stored_text_list(values: Mapping[str, object], key: str) -> list[str]:
+        value = values.get(key)
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise ConfigError([f"SQLite setting {key} is invalid."])
+        return value
+
+    @classmethod
+    def _stored_int_set(
+        cls, values: Mapping[str, object], key: str, *, minimum: int
+    ) -> frozenset[int]:
+        result = cls._stored_optional_int_set(values, key, minimum=minimum)
+        if result is None:
+            raise ConfigError([f"SQLite setting {key} is invalid."])
+        return result
+
+    @staticmethod
+    def _stored_optional_int_set(
+        values: Mapping[str, object], key: str, *, minimum: int
+    ) -> frozenset[int] | None:
+        value = values.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, list) or any(
+            not isinstance(item, int) or isinstance(item, bool) or item < minimum for item in value
+        ):
+            raise ConfigError([f"SQLite setting {key} is invalid."])
+        return frozenset(value)
+
+    async def load_secret(self, key: str, *, identity_name: str | None = None) -> str:
+        stored_key = f"identity:{identity_name}:{key}" if identity_name else key
+        row = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT algorithm,version,key_id,nonce,ciphertext,identity_name "
+                "FROM mcp_secrets WHERE key=?",
+                (stored_key,),
+            ).fetchone()
+        )
+        if row is None:
+            raise ConfigError(["MCP_SECRET_KEY: required secret is missing from SQLite."])
+        if identity_name is not None and row[5] != identity_name:
+            raise ConfigError(["MCP_SECRET_KEY: secret envelope cannot be decrypted."])
+        row_key = identity_name if identity_name is not None else "primary"
+        return decrypt_secret(self.secret_key, key, row_key, tuple(row[:5]))
+
+    async def health_sources(self) -> dict[str, str]:
+        """Report only whether effective connection values come from SQLite or the environment."""
+        sources = await self.database.admin_read(
+            lambda db: (
+                db.execute(
+                    "SELECT key FROM mcp_settings WHERE key IN "
+                    "('legacy_import_complete','itflow_base_url','itflow_host_header')"
+                ).fetchall(),
+                db.execute(
+                    "SELECT 1 FROM mcp_secrets WHERE key='itflow_api_key' AND identity_name IS NULL"
+                ).fetchone(),
+            )
+        )
+        setting_keys = {str(row[0]) for row in sources[0]}
+        migrated = "legacy_import_complete" in setting_keys
+        return {
+            "itflow_api_key_source": "mcp_secrets" if sources[1] is not None else "server.env",
+            "itflow_base_url_source": (
+                "mcp_settings" if migrated and "itflow_base_url" in setting_keys else "server.env"
+            ),
+            "itflow_host_header_source": (
+                "mcp_settings"
+                if migrated and "itflow_host_header" in setting_keys
+                else "server.env"
+            ),
+        }
+
+    async def load_identity_api_keys(self) -> dict[str, str]:
+        """Decrypt each configured identity key for one atomic runtime generation."""
+        rows = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
+                "FROM mcp_secrets WHERE identity_name IS NOT NULL "
+                "AND key LIKE 'identity:%:itflow_api_key' ORDER BY identity_name"
+            ).fetchall()
+        )
+        result: dict[str, str] = {}
+        for row in rows:
+            key, identity_name = row[0], row[1]
+            if (
+                not isinstance(identity_name, str)
+                or key != f"identity:{identity_name}:itflow_api_key"
+            ):
+                raise ConfigError(["MCP_SECRET_KEY: identity secret metadata is invalid."])
+            result[identity_name] = decrypt_secret(
+                self.secret_key,
+                "itflow_api_key",
+                identity_name,
+                (row[2], row[3], row[4], row[5], row[6]),
+            )
+        return result
+
+    async def store_identity_api_key(
+        self,
+        identity_name: str,
+        value: str,
+        expires_at: str | None = None,
+        *,
+        actor: str | None = None,
+        source: str | None = None,
+    ) -> None:
+        """Store an encrypted per-identity key; callers must not hold the transaction over I/O."""
+        envelope = encrypt_secret(self.secret_key, "itflow_api_key", identity_name, value)
+
+        def write(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO mcp_secrets(key,identity_name,expires_at,algorithm,version,key_id,"
+                "nonce,ciphertext) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                "identity_name=excluded.identity_name,expires_at=excluded.expires_at,"
+                "algorithm=excluded.algorithm,version=excluded.version,key_id=excluded.key_id,"
+                "nonce=excluded.nonce,ciphertext=excluded.ciphertext",
+                (f"identity:{identity_name}:itflow_api_key", identity_name, expires_at, *envelope),
+            )
+            if actor is not None and source is not None:
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        datetime.now(UTC).isoformat(),
+                        actor,
+                        "identity.api_key_rotated",
+                        source,
+                        json.dumps({"name": identity_name}, separators=(",", ":")),
+                    ),
+                )
+
+        await self.database.admin_write(write)
+
+    async def validate_settings_proposal(
+        self, proposal: Mapping[str, object]
+    ) -> tuple[dict[str, object], str | None, Settings]:
+        """Validate editable settings with the startup loader and its environment ceilings."""
+        if self.boot_settings is None or self.boot_environment is None:
+            raise RuntimeError("Administration reload is not attached to a running server.")
+        allowed = {
+            "read_only",
+            "allowed_client_ids",
+            "allowed_project_ids",
+            "allowed_sources",
+            "itflow_base_url",
+            "itflow_host_header",
+        }
+        if set(proposal) - {*allowed, "itflow_api_key"}:
+            raise ConfigError(["Settings request contains unsupported fields."])
+        values = await self.load_settings_mapping()
+        for key, value in proposal.items():
+            if key == "itflow_api_key":
+                if value is not None and (not isinstance(value, str) or not value):
+                    raise ConfigError(["ITFLOW_API_KEY: invalid value."])
+                continue
+            valid_type = (
+                isinstance(value, bool)
+                if key == "read_only"
+                else isinstance(value, str)
+                if key in {"itflow_base_url", "itflow_host_header"}
+                else (value is None or isinstance(value, list))
+                if key == "allowed_project_ids"
+                else isinstance(value, list)
+            )
+            if (
+                not valid_type
+                or (
+                    isinstance(value, list)
+                    and key in {"allowed_client_ids", "allowed_project_ids"}
+                    and any(not isinstance(item, int) or isinstance(item, bool) for item in value)
+                )
+                or (
+                    key == "allowed_sources"
+                    and isinstance(value, list)
+                    and any(not isinstance(item, str) for item in value)
+                )
+            ):
+                raise ConfigError([f"{key}: invalid value."])
+            values[key] = value
+        if self.boot_settings.read_only and values.get("read_only") is False:
+            raise ConfigError(["MCP_READ_ONLY: server.env requires read-only mode."])
+        current = await self.load_settings_mapping()
+        url_changed = values.get("itflow_base_url") != current.get("itflow_base_url")
+        supplied_key = proposal.get("itflow_api_key")
+        if url_changed and (not isinstance(supplied_key, str) or not supplied_key):
+            raise ConfigError(["ITFLOW_API_KEY: required when changing ITFLOW_BASE_URL."])
+        settings, _ = await self.runtime_generation(
+            self.boot_settings,
+            self.boot_environment,
+            settings_override=values,
+            api_key_override=supplied_key if isinstance(supplied_key, str) else None,
+        )
+        return values, supplied_key if isinstance(supplied_key, str) else None, settings
+
+    async def save_settings_proposal(
+        self, values: Mapping[str, object], api_key: str | None, actor: str, source: str
+    ) -> None:
+        """Commit settings, an optional encrypted API key, and audit as one transaction."""
+        envelope = (
+            encrypt_secret(self.secret_key, "itflow_api_key", "primary", api_key)
+            if api_key is not None
+            else None
+        )
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> None:
+            for key, value in values.items():
+                db.execute(
+                    "INSERT INTO mcp_settings(key,value_json) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                    (key, json.dumps(value, separators=(",", ":"))),
+                )
+            if envelope is not None:
+                db.execute(
+                    "INSERT INTO mcp_secrets(key,identity_name,algorithm,version,key_id,nonce,"
+                    "ciphertext) VALUES('itflow_api_key',NULL,?,?,?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET algorithm=excluded.algorithm,"
+                    "version=excluded.version,key_id=excluded.key_id,nonce=excluded.nonce,"
+                    "ciphertext=excluded.ciphertext",
+                    envelope,
+                )
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "settings.updated",
+                    source,
+                    json.dumps({"fields": sorted(values)}, separators=(",", ":")),
+                ),
+            )
+
+        await self.database.admin_write(write)
+
+    async def rotate_secret_key(self, new_master: bytes) -> int:
+        """Re-encrypt every recoverable secret atomically and adopt the new key."""
+
+        def rotate(db: sqlite3.Connection) -> int:
+            rows = db.execute(
+                "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
+                "FROM mcp_secrets"
+            ).fetchall()
+            replacements: list[tuple[tuple[str, int, str, bytes, bytes], str]] = []
+            for row in rows:
+                stored_key, identity_name = row[0], row[1]
+                secret_type = stored_key.rsplit(":", 1)[-1] if identity_name else stored_key
+                row_key = str(identity_name) if identity_name else "primary"
+                clear = decrypt_secret(self.secret_key, secret_type, row_key, tuple(row[2:]))
+                replacements.append(
+                    (encrypt_secret(new_master, secret_type, row_key, clear), stored_key)
+                )
+            for envelope, stored_key in replacements:
+                db.execute(
+                    "UPDATE mcp_secrets SET algorithm=?,version=?,key_id=?,nonce=?,ciphertext=? "
+                    "WHERE key=?",
+                    (*envelope, stored_key),
+                )
+            return len(replacements)
+
+        count = await self.database.admin_write(rotate)
+        self.secret_key = new_master
+        return count
+
+    async def create_identity(
+        self,
+        name: str,
+        role: str,
+        client_ids: list[int],
+        project_ids: list[int] | None,
+        ticket_ids: list[int] | None,
+        actor: str,
+        source: str,
+    ) -> str:
+        """Create an identity and atomically store only its token fingerprint."""
+        from ..config import hash_token
+
+        token = secrets.token_urlsafe(32)
+        digest = hash_token(token)
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO identities(name,role,token_sha256,client_ids_json,project_ids_json,"
+                "ticket_ids_json) VALUES(?,?,?,?,?,?)",
+                (
+                    name,
+                    role,
+                    digest,
+                    json.dumps(client_ids),
+                    None if project_ids is None else json.dumps(project_ids),
+                    None if ticket_ids is None else json.dumps(ticket_ids),
+                ),
+            )
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "identity.created",
+                    source,
+                    json.dumps({"name": name, "role": role}, separators=(",", ":")),
+                ),
+            )
+
+        await self.database.admin_write(write)
+        return token
+
+    async def revoke_identity(self, name: str, actor: str, source: str) -> bool:
+        """Disable an identity and write a redacted audit event atomically."""
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> bool:
+            cursor = db.execute(
+                "UPDATE identities SET enabled=0 WHERE name=? AND enabled=1", (name,)
+            )
+            if cursor.rowcount != 1:
+                return False
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "identity.revoked",
+                    source,
+                    json.dumps({"name": name}, separators=(",", ":")),
+                ),
+            )
+            return True
+
+        return await self.database.admin_write(write)

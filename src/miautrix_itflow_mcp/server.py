@@ -21,8 +21,9 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
-from .config import Settings
+from .config import Settings, SettingsSnapshot
 from .ports import AppContext
+from .runtime import RuntimeSnapshot
 
 logger = logging.getLogger(__name__)
 _SOURCE_LOG_INTERVAL_SECONDS = 60.0
@@ -52,12 +53,17 @@ def current_identity_name() -> str | None:
 class StaticTokenVerifier(TokenVerifier):
     """Verify configured static Bearer tokens without OAuth discovery metadata."""
 
-    def __init__(self, settings: Settings) -> None:
-        self._credentials = settings.credentials
+    def __init__(self, settings: Settings | SettingsSnapshot | RuntimeSnapshot) -> None:
+        self._settings = settings
 
     async def verify_token(self, token: str) -> AccessToken | None:
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        for credential in self._credentials:
+        settings = (
+            self._settings.current()
+            if isinstance(self._settings, (SettingsSnapshot, RuntimeSnapshot))
+            else self._settings
+        )
+        for credential in settings.credentials:
             if hmac.compare_digest(digest, credential.token_sha256):
                 return AccessToken(token=token, client_id=credential.identity_name, scopes=[])
         return None
@@ -161,9 +167,15 @@ def _normalized_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
 class _BearerIdentityMiddleware:
     """Use the SDK TokenVerifier at the transport edge without advertising OAuth."""
 
-    def __init__(self, app: ASGIApp, verifier: TokenVerifier) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        verifier: TokenVerifier,
+        runtime: RuntimeSnapshot | None = None,
+    ) -> None:
         self.app = app
         self.verifier = verifier
+        self.runtime = runtime
 
     def _log_refusal(self) -> None:
         global _bearer_log_window_started, _bearer_logged_in_window
@@ -206,9 +218,64 @@ class _BearerIdentityMiddleware:
             return
         marker = _request_identity.set(access.client_id)
         try:
-            await self.app(scope, receive, send)
+            if self.runtime is None:
+                await self.app(scope, receive, send)
+            else:
+                with self.runtime.bind_identity(access.client_id):
+                    await self.app(scope, receive, send)
         finally:
             _request_identity.reset(marker)
+
+
+class _RequestGenerationMiddleware:
+    """Pin one settings and client-pool generation for the complete authenticated request."""
+
+    def __init__(self, app: ASGIApp, runtime: RuntimeSnapshot) -> None:
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        async with self.runtime.pin():
+            await self.app(scope, receive, send)
+
+
+def _is_panel_path(path: str) -> bool:
+    return path in {"/", "/login", "/logout", "/api"} or path.startswith(("/api/", "/static/"))
+
+
+class _PanelHostOriginMiddleware:
+    """Apply the MCP host and origin allowlists to every enabled panel route."""
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self.app = app
+        self.allowed_hosts = settings.allowed_hosts
+        self.allowed_origins = settings.allowed_origins
+
+    @staticmethod
+    def _matches(value: str, patterns: tuple[str, ...]) -> bool:
+        if value in patterns:
+            return True
+        return any(
+            pattern.endswith(":*") and value.startswith(pattern[:-1]) for pattern in patterns
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not _is_panel_path(str(scope.get("path", ""))):
+            await self.app(scope, receive, send)
+            return
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        host = headers.get(b"host", b"").decode("latin-1")
+        origin = headers.get(b"origin", b"").decode("latin-1")
+        if not host or not self._matches(host, self.allowed_hosts):
+            await Response("Invalid Host header", status_code=421)(scope, receive, send)
+            return
+        if origin and not self._matches(origin, self.allowed_origins):
+            await Response("Invalid Origin header", status_code=403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 async def _healthz(_request: Any) -> JSONResponse:
@@ -259,7 +326,21 @@ def transport_security(settings: Settings) -> TransportSecuritySettings:
     )
 
 
-def create_http_app(mcp: MCPServer, settings: Settings) -> ASGIApp:
+async def _panel_requires_session(_request: Any) -> JSONResponse:
+    """Reject panel requests safely until persistent panel storage is available."""
+    return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+
+async def _panel_not_found(_request: Any) -> Response:
+    return Response(status_code=404)
+
+
+def create_http_app(
+    mcp: MCPServer,
+    settings: Settings,
+    runtime: RuntimeSnapshot | None = None,
+    admin_storage: Any | None = None,
+) -> ASGIApp:
     """Build Streamable HTTP at /mcp, a private token gate, and a detail-free healthz."""
     app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
@@ -271,5 +352,38 @@ def create_http_app(mcp: MCPServer, settings: Settings) -> ASGIApp:
     # Keep the SDK middleware stack (including Host/Origin validation) around this route.
     app.routes.insert(0, Route("/mcp", _get_not_supported, methods=["GET"]))
     app.routes.append(Route("/healthz", _healthz, methods=["GET"]))
-    authenticated = _BearerIdentityMiddleware(app, StaticTokenVerifier(settings))
-    return _AllowedSourceMiddleware(authenticated, settings)
+    gui_enabled = bool(getattr(settings, "gui_enabled", False))
+    if gui_enabled:
+        if admin_storage is None:
+            app.routes.extend(
+                [
+                    Route("/", _panel_requires_session, methods=["GET"]),
+                    Route("/login", _panel_requires_session, methods=["GET", "POST"]),
+                    Route("/logout", _panel_requires_session, methods=["GET", "POST"]),
+                    Route("/api", _panel_requires_session, methods=["GET", "POST"]),
+                    Route(
+                        "/api/{path:path}",
+                        _panel_requires_session,
+                        methods=["GET", "POST", "PATCH", "DELETE"],
+                    ),
+                    Route("/static/{path:path}", _panel_not_found, methods=["GET"]),
+                ]
+            )
+        else:
+            from .panel import Panel
+
+            app.state.allowed_origins = settings.allowed_origins
+            app.routes.extend(Panel(admin_storage).routes())
+    verifier = StaticTokenVerifier(runtime or settings)
+    authenticated = _BearerIdentityMiddleware(app, verifier, runtime)
+    generation_pinned = (
+        _RequestGenerationMiddleware(authenticated, runtime)
+        if runtime is not None
+        else authenticated
+    )
+    panel_checked = (
+        _PanelHostOriginMiddleware(generation_pinned, settings)
+        if gui_enabled
+        else generation_pinned
+    )
+    return _AllowedSourceMiddleware(panel_checked, settings)

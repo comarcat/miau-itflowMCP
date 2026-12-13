@@ -2,26 +2,40 @@
 
 from __future__ import annotations
 
-from .config import Settings
+from .config import Settings, SettingsSnapshot
 from .errors import AppError, ErrorCode
 from .models import MUTATIONS, Identity, Role, Scope, ToolName, role_allows
 from .ports import ProjectRegistry
+from .runtime import RuntimeSnapshot
 
 
 class DefaultPolicy:
     """Apply ARCHITECTURE.md section 6 using ITFlow-read scope."""
 
-    def __init__(self, settings: Settings, projects: ProjectRegistry) -> None:
+    def __init__(
+        self,
+        settings: Settings | SettingsSnapshot | RuntimeSnapshot,
+        projects: ProjectRegistry,
+    ) -> None:
         self._settings = settings
         self._projects = projects
 
+    def _current_settings(self) -> Settings:
+        return (
+            self._settings.current()
+            if isinstance(self._settings, (SettingsSnapshot, RuntimeSnapshot))
+            else self._settings
+        )
+
     def authorize_tool(self, identity: Identity, tool: ToolName) -> None:
-        if not role_allows(identity.role, tool) or (tool in MUTATIONS and self._settings.read_only):
+        settings = self._current_settings()
+        if not role_allows(identity.role, tool) or (tool in MUTATIONS and settings.read_only):
             raise AppError(ErrorCode.FORBIDDEN, "This operation is not permitted.")
 
     def allows(self, identity: Identity, scope: Scope) -> bool:
+        settings = self._current_settings()
         if (
-            scope.client_id not in self._settings.allowed_client_ids
+            scope.client_id not in settings.allowed_client_ids
             or scope.client_id not in identity.client_ids
         ):
             return False
@@ -29,9 +43,9 @@ class DefaultPolicy:
         if project_id is None and ticket_id is None:
             return True
         created = project_id is not None and self._projects.is_created_by_mcp(project_id)
-        if self._settings.allowed_project_ids is not None:
+        if settings.allowed_project_ids is not None:
             if project_id is not None:
-                if project_id not in self._settings.allowed_project_ids and not created:
+                if project_id not in settings.allowed_project_ids and not created:
                     return False
             elif ticket_id is None or ticket_id not in (identity.ticket_ids or frozenset()):
                 return False

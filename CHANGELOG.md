@@ -4,6 +4,61 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.5.0] — 2026-12-13
+
+Versión **menor** y, por D-36, **sin rollback**: el instalador rechaza volver por debajo de 1.5.
+**Todavía no está instalada en el servidor.** La red de seguridad del upgrade es la snapshot de
+Proxmox más emitir tokens nuevos, no un comando.
+
+### Añadido
+- Almacén administrativo en SQLite: tablas `identities`, `admin_users`, `mcp_settings`,
+  `mcp_secrets` y `admin_audit`. Los secretos **recuperables** se cifran con AES-GCM y clave
+  `MCP_SECRET_KEY` del entorno, con HKDF por tipo de secreto; las huellas y los hashes de contraseña
+  no se cifran, porque no son recuperables (D-39).
+- Panel de administración bajo `MCP_GUI_ENABLED`, apagado por defecto: autenticación por formulario
+  con scrypt, sesión en memoria con cookie firmada `HttpOnly` `Secure` `SameSite=Strict`, CSRF
+  exigido en cabecera **y** cuerpo más comprobación de `Origin`, y bloqueo por intentos.
+- Administración de usuarios del panel: listar, cambiar el correo, restablecer la contraseña —lo que
+  cierra todas las sesiones de ese usuario— y ver su auditoría (D-61). **El panel no crea
+  administradores**: el único camino es el subcomando `admin-create` del instalador (D-60).
+- Acuñar y revocar identidades MCP desde el panel. El token se muestra **una sola vez**, en la
+  respuesta de creación; solo se guarda su huella `sha256`, y el valor no vuelve a aparecer en
+  ninguna respuesta, en `admin_audit` ni en un registro. Revocar surte efecto por recarga en
+  caliente, sin reiniciar la unidad.
+- Configuración editable desde el panel con techos duros: `MCP_READ_ONLY=true` en el entorno no se
+  puede abrir, las allowlists solo pueden ser un subconjunto del entorno, y las redes admitidas no
+  pueden quedar vacías ni exceder /16 o /48. Cambiar la dirección de ITFlow obliga a reintroducir la
+  API key (D-40). El panel **no tiene validador propio**: reusa el del arranque, que es lo que
+  garantiza que nunca guarda algo que impediría arrancar.
+- Subcomando de rotación de `MCP_SECRET_KEY`: recifra los secretos en una transacción, de modo que
+  siguen descifrándose y la clave anterior deja de servir.
+- El `upgrade` **migra la configuración heredada a SQLite y la verifica**: cada identidad de
+  `identities.toml` tiene que aparecer en la base con la misma huella y la API key descifrada tiene
+  que coincidir con la del archivo. Si algo no cuadra, **la migración falla y 1.5 no se activa**.
+  Los originales quedan intactos y renombrados a `.migrated`, para que el owner los borre a mano: el
+  instalador no destruye lo que acaba de leer. Corre siempre, también con el panel apagado (D-35).
+- El instalador **genera `MCP_SECRET_KEY`** si no existe, 32 bytes en base64, y la respeta si ya
+  está. La clave nunca entra en la base, ni en un registro, ni en la salida del instalador.
+- `itflow_health` informa de la **fuente activa** de la API key, de la dirección y del `Host`:
+  `server.env` o la base. Cierra la pregunta «¿de dónde salió este valor?» sin entrar a la base.
+
+### Cambiado
+- El `rollback` a una versión **anterior a 1.5 se rechaza**, con un mensaje que lo explica. Antes lo
+  permitiría y dejaría una base que 1.0.x no entiende. El respaldo previo al `upgrade` se sigue
+  tomando, porque sirve para análisis forense y para reconstruir a mano.
+- Al migrar, el instalador **anota `ITFLOW_BASE_URL` e `ITFLOW_HOST_HEADER` en `server.env`** en vez
+  de dejarlas con aspecto de activas. No las borra: la semilla de arranque las necesita (D-45).
+- Una escritura de configuración sigue la secuencia completa de la sección 9 del diseño: validar,
+  `BEGIN IMMEDIATE`, escribir, auditar, `COMMIT`, recargar, y **comprobar que la generación activa es
+  la esperada**. Si no lo es, el panel lo muestra como «hay cambios guardados sin cargar», nunca en
+  silencio. Un cambio a la vez: la segunda pestaña recibe un conflicto explícito, no una mezcla.
+- `cryptography` pasa de dependencia transitiva a directa (D-39). No entra ningún paquete nuevo en el
+  árbol: el conjunto de `uv.lock` es idéntico al de 1.2.0.
+
+### Sin resolver
+- El panel **no muestra ningún contenido de ITFlow** (D-41), y esa invariante se prueba en los dos
+  sentidos: una cookie del panel nunca autoriza `/mcp`, y un token Bearer nunca autoriza `/api/`.
+
 ## [1.2.0] — 2026-12-13
 
 Versión **menor**: añade tres herramientas de credenciales, apagadas por defecto.

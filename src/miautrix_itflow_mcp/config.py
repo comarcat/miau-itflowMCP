@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import os
 import re
+import sqlite3
+import threading
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -70,6 +73,8 @@ KNOWN_VARIABLES = frozenset(
         "MCP_ALLOWED_SOURCES",
         "MCP_TLS_CERT_FILE",
         "MCP_TLS_KEY_FILE",
+        "MCP_GUI_ENABLED",
+        "MCP_SECRET_KEY",
     }
 )
 
@@ -179,11 +184,31 @@ class Settings:
     accepts loopback and ``bind`` itself."""
     itflow_host_header: str = ""
     """Host header Apache uses to select the ITFlow virtual host."""
+    gui_enabled: bool = False
     itflow_decrypt_password: Secret | None = None
 
     def identity_named(self, name: str) -> Identity | None:
         """Return the identity called ``name``, if any."""
         return next((i for i in self.identities if i.name == name), None)
+
+
+class SettingsSnapshot:
+    """Atomically publish complete immutable settings generations to runtime consumers."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._lock = threading.Lock()
+        self._settings = settings
+        self._generation = 0
+
+    def current(self) -> Settings:
+        with self._lock:
+            return self._settings
+
+    def replace(self, settings: Settings) -> int:
+        with self._lock:
+            self._settings = settings
+            self._generation += 1
+            return self._generation
 
 
 def _is_loopback(host: str) -> bool:
@@ -281,23 +306,16 @@ def _csv(raw: str) -> list[str]:
     return [p.strip() for p in raw.split(",") if p.strip()]
 
 
-def _load_identities(
-    path: Path, problems: _Problems
-) -> tuple[tuple[Identity, ...], tuple[TokenCredential, ...]]:
-    """Parse the identities file.
+def validate_identity_mapping(
+    document: Mapping[str, object],
+) -> tuple[tuple[Identity, ...], tuple[TokenCredential, ...], tuple[str, ...]]:
+    """Validate parsed identity data without reading files or process state.
 
     In each identity ``project_ids`` and ``ticket_ids`` form a union (section 6, point 3):
     both absent means no extra restriction; otherwise either one grants access. An
     executor must have at least one non-empty.
     """
-    try:
-        document = tomllib.loads(path.read_text(encoding="utf-8"))
-    except OSError:
-        problems.add("MCP_IDENTITIES_FILE: the file cannot be read.")
-        return (), ()
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
-        problems.add("MCP_IDENTITIES_FILE: the file is not valid UTF-8 TOML.")
-        return (), ()
+    problems = _Problems()
 
     for key in document:
         if key != "identity":
@@ -306,7 +324,7 @@ def _load_identities(
     entries = document.get("identity")
     if not isinstance(entries, list) or not entries:
         problems.add("Identities file: at least one [[identity]] table is required.")
-        return (), ()
+        return (), (), tuple(problems.items)
 
     identities: list[Identity] = []
     credentials: list[TokenCredential] = []
@@ -388,7 +406,17 @@ def _load_identities(
                 )
             )
             credentials.append(TokenCredential(name, token_hash.lower()))
-    return tuple(identities), tuple(credentials)
+    return tuple(identities), tuple(credentials), tuple(problems.items)
+
+
+def _read_identity_mapping(path: Path) -> tuple[Mapping[str, object] | None, str | None]:
+    try:
+        document = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None, "MCP_IDENTITIES_FILE: the file cannot be read."
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return None, "MCP_IDENTITIES_FILE: the file is not valid UTF-8 TOML."
+    return document, None
 
 
 def _read_key_file(
@@ -404,7 +432,118 @@ def _read_key_file(
         return None
 
 
+def validate_settings_mapping(
+    values: Mapping[str, str],
+    identity_document: Mapping[str, object] | None,
+    api_key_value: str | None,
+    file_checks: Mapping[str, bool],
+    *,
+    identity_file_problem: str | None = None,
+    api_key_file_problem: str | None = None,
+) -> Settings:
+    """Validate already-parsed settings and identity mappings without I/O or process state."""
+    return _validate_settings(
+        values,
+        identity_document,
+        api_key_value,
+        file_checks,
+        identity_file_problem,
+        api_key_file_problem,
+    )
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
+    """Read boot inputs, then delegate all rules to the pure mapping validator."""
+    source = os.environ if env is None else env
+    values = {k: v.strip() for k, v in source.items() if v is not None and v.strip() != ""}
+    identity_document: Mapping[str, object] | None = None
+    identity_file_problem: str | None = None
+    identity_path = values.get("MCP_IDENTITIES_FILE")
+    if identity_path is not None:
+        loaded, identity_file_problem = _read_identity_mapping(Path(identity_path))
+        if loaded is not None:
+            identity_document = loaded
+        elif values.get("MCP_DB_PATH") and Path(str(identity_path) + ".migrated").is_file():
+            identity_document = _read_migrated_identity_mapping(Path(values["MCP_DB_PATH"]))
+            if identity_document is not None:
+                identity_file_problem = None
+    api_key_value: str | None = None
+    api_key_file_problem: str | None = None
+    key_path = values.get("ITFLOW_API_KEY_FILE")
+    if key_path is not None and not values.get("ITFLOW_API_KEY"):
+        problems = _Problems()
+        api_key_value = _read_key_file(Path(key_path), problems)
+        api_key_file_problem = problems.items[0] if problems.items else None
+    file_checks: dict[str, bool] = {}
+    if ca_path := values.get("ITFLOW_CA_FILE"):
+        file_checks["ITFLOW_CA_FILE"] = Path(ca_path).is_file()
+    if db_path := values.get("MCP_DB_PATH"):
+        file_checks["MCP_DB_PATH"] = Path(db_path).resolve().parent.is_dir()
+    if cert_path := values.get("MCP_TLS_CERT_FILE"):
+        try:
+            Path(cert_path).read_bytes()
+            file_checks["MCP_TLS_CERT_FILE"] = True
+        except OSError:
+            file_checks["MCP_TLS_CERT_FILE"] = False
+    if key_path := values.get("MCP_TLS_KEY_FILE"):
+        try:
+            key_file = Path(key_path)
+            file_checks["MCP_TLS_KEY_FILE:permissions"] = not (
+                os.name == "posix" and key_file.stat().st_mode & 0o077
+            )
+            file_checks["MCP_TLS_KEY_FILE"] = True
+            key_file.read_bytes()
+        except OSError:
+            file_checks["MCP_TLS_KEY_FILE"] = False
+    return validate_settings_mapping(
+        values,
+        identity_document,
+        api_key_value,
+        file_checks,
+        identity_file_problem=identity_file_problem,
+        api_key_file_problem=api_key_file_problem,
+    )
+
+
+def _read_migrated_identity_mapping(database_path: Path) -> Mapping[str, object] | None:
+    """Read imported identities for load_settings after the legacy file was renamed."""
+    try:
+        with sqlite3.connect(f"file:{database_path}?mode=ro", uri=True) as database:
+            complete = database.execute(
+                "SELECT 1 FROM mcp_settings WHERE key IN "
+                "('legacy_import_complete','legacy_import_staged')"
+            ).fetchone()
+            if complete is None:
+                return None
+            rows = database.execute(
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
+                "FROM identities WHERE enabled=1 ORDER BY name"
+            ).fetchall()
+        return {
+            "identity": [
+                {
+                    "name": row[0],
+                    "role": row[1],
+                    "token_sha256": row[2],
+                    "client_ids": json.loads(row[3]),
+                    **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
+                    **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
+                }
+                for row in rows
+            ]
+        }
+    except (OSError, sqlite3.Error, json.JSONDecodeError, TypeError):
+        return None
+
+
+def _validate_settings(
+    raw_values: Mapping[str, str],
+    identity_document: Mapping[str, object] | None,
+    key_file_value: str | None,
+    file_checks: Mapping[str, bool],
+    identity_file_problem: str | None,
+    api_key_file_problem: str | None,
+) -> Settings:
     """Load and validate the settings.
 
     Args:
@@ -418,9 +557,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     Raises:
         ConfigError: with every problem found. Values are never echoed.
     """
-    source = os.environ if env is None else env
     problems = _Problems()
-    values = {k: v for k, v in source.items() if v is not None and v.strip() != ""}
+    values = {k: v for k, v in raw_values.items() if v is not None and v.strip() != ""}
 
     for name in sorted(values):
         if name.startswith(("ITFLOW_", "MCP_")) and name not in KNOWN_VARIABLES:
@@ -484,7 +622,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if get("ITFLOW_API_KEY") and get("ITFLOW_API_KEY_FILE"):
         problems.add("ITFLOW_API_KEY and ITFLOW_API_KEY_FILE: define only one of them.")
     elif get("ITFLOW_API_KEY_FILE"):
-        key_value = _read_key_file(Path(values["ITFLOW_API_KEY_FILE"].strip()), problems)
+        key_value = key_file_value
+        if api_key_file_problem is not None:
+            problems.add(api_key_file_problem)
     elif get("ITFLOW_API_KEY"):
         key_value = get("ITFLOW_API_KEY")
     else:
@@ -513,7 +653,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     ca_file: Path | None = None
     if (raw_ca := get("ITFLOW_CA_FILE")) is not None:
         ca_file = Path(raw_ca)
-        if not ca_file.is_file():
+        if not file_checks.get("ITFLOW_CA_FILE", False):
             problems.add("ITFLOW_CA_FILE: the file does not exist.")
 
     def _timeout(raw: str) -> float | None:
@@ -559,6 +699,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             problems.add("MCP_TRANSPORT: must be 'stdio' or 'http'.")
 
     read_only = parse("MCP_READ_ONLY", _parse_bool, "must be true or false", True)
+    gui_enabled = parse("MCP_GUI_ENABLED", _parse_bool, "must be true or false", False)
 
     client_ids: frozenset[int] = frozenset()
     if (raw_clients := required("MCP_ALLOWED_CLIENT_IDS")) is not None:
@@ -580,7 +721,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
 
     db_raw = required("MCP_DB_PATH")
     db_path = Path(db_raw) if db_raw is not None else Path()
-    if db_raw is not None and not db_path.resolve().parent.is_dir():
+    if db_raw is not None and not file_checks.get("MCP_DB_PATH", False):
         problems.add("MCP_DB_PATH: the parent directory does not exist.")
 
     bind = get("MCP_BIND") or DEFAULT_BIND
@@ -617,16 +758,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         problems.add("MCP_TLS_CERT_FILE and MCP_TLS_KEY_FILE: define both or neither.")
     elif raw_cert is not None and raw_key is not None:
         tls_cert, tls_key = Path(raw_cert), Path(raw_key)
-        try:
-            tls_cert.read_bytes()
-        except OSError:
+        if not file_checks.get("MCP_TLS_CERT_FILE", False):
             problems.add("MCP_TLS_CERT_FILE: the file does not exist or cannot be read.")
-        try:
-            if os.name == "posix" and tls_key.stat().st_mode & 0o077:
-                problems.add("MCP_TLS_KEY_FILE: permissions must be 0600 or stricter.")
-            else:
-                tls_key.read_bytes()
-        except OSError:
+        if not file_checks.get("MCP_TLS_KEY_FILE:permissions", True):
+            problems.add("MCP_TLS_KEY_FILE: permissions must be 0600 or stricter.")
+        if not file_checks.get("MCP_TLS_KEY_FILE", False):
             problems.add("MCP_TLS_KEY_FILE: the file does not exist or cannot be read.")
     if exposed and tls_cert is None:
         problems.add(
@@ -670,12 +806,15 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         problems.add("MCP_ALLOWED_ORIGINS: entries must look like https://host[:port].")
 
     # --- Identities ---------------------------------------------------------------
-    identities: tuple[Identity, ...] = ()
-    credentials: tuple[TokenCredential, ...] = ()
     identities_raw = required("MCP_IDENTITIES_FILE")
     identities_file = Path(identities_raw) if identities_raw is not None else Path()
-    if identities_raw is not None:
-        identities, credentials = _load_identities(identities_file, problems)
+    if identity_file_problem is not None:
+        problems.add(identity_file_problem)
+    identities: tuple[Identity, ...] = ()
+    credentials: tuple[TokenCredential, ...] = ()
+    if identity_document is not None:
+        identities, credentials, identity_problems = validate_identity_mapping(identity_document)
+        problems.items.extend(identity_problems)
 
     stdio_identity = get("MCP_STDIO_IDENTITY")
     if transport == "stdio":
@@ -712,4 +851,5 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         tls_cert_file=tls_cert,
         tls_key_file=tls_key,
         allowed_sources=tuple(sources),
+        gui_enabled=gui_enabled,
     )

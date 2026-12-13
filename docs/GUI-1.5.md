@@ -399,11 +399,45 @@ Cada uno con evidencia medida, como A01–A18. Un caso que no se pueda medir no 
 | G29 | Revisión de dependencias | solo `cryptography` se añade, sin vulnerabilidades conocidas |
 | G30 | `upgrade` con el panel desactivado | ningún cambio observable para Claude Code ni Codex |
 
-### Evidencia ya medida
+### Evidencia medida, criterio por criterio
 
-| ID | Medición | Fecha |
-|---|---|---|
-| G29 | Comparado el conjunto de paquetes de `uv.lock` entre `main` y `comarcat/gui-1-5`: **idéntico**, sin un solo paquete nuevo. `cryptography` ya estaba resuelto en `main` como transitiva en **51.0.1**, y pasa a directa con `>=44,<52`, rango que admite exactamente la versión ya fijada. Los avisos públicos más recientes de `cryptography` se corrigen en 49.0.0 y 50.0.0, ambas anteriores; ninguno nombra 51.0.1 | 2026-12-13 |
+Todo en la rama `comarcat/gui-1-5`, medido el 2026-12-13 por el arquitecto y no tomado del reporte del worker.
+En `d743705` (ronda 4): `pytest` 1168 aprobadas y 17 omitidas con salida 0. En `0768db6` (ronda 5):
+`pytest` **1175 aprobadas y 17 omitidas** con salida 0, `ruff check` 0, `ruff format --check` 0 con
+97 ficheros, `mypy --strict` 0 sobre 27 ficheros.
+
+| ID | Prueba que lo mide |
+|---|---|
+| G07 | `test_g07_identity_token_is_returned_once_and_never_audited` — comprueba la huella, y que el token no está en `admin_audit`, ni en cinco respuestas posteriores, ni en los registros, **ni su longitud** |
+| G08 | `test_g08_revocation_reloads_runtime_and_removes_identity` |
+| G11 | `test_g11_allowlist_above_environment_ceiling_changes_nothing` |
+| G12 | `test_g12_environment_read_only_cannot_be_opened` |
+| G13 | `test_g13_empty_and_wide_source_networks_are_rejected` |
+| G14 | `test_g14_invalid_settings_leave_database_and_active_generation_unchanged` |
+| G15 | `test_g15_database_failure_rolls_back_settings_and_audit` |
+| G16 | `test_g16_simultaneous_settings_requests_conflict_instead_of_merging` |
+| G23 | `test_g23_missing_encryption_key_names_variable_without_echoing_it` y `test_g23_missing_key_prevents_server_context_start` |
+| G24 | `test_g24_secret_rotation_reencrypts_and_rejects_old_key` y `test_g24_rotation_cli_reciphers_secret_for_new_environment_key` |
+| G25 | `test_g25_itflow_address_change_requires_a_reentered_key` |
+| G29 | Comparado el conjunto de paquetes de `uv.lock` entre `main` y esta rama: **idéntico**, sin un solo paquete nuevo. `cryptography` ya estaba resuelto en `main` como transitiva en **51.0.1**, y pasa a directa con `>=44,<52`, rango que admite exactamente la versión ya fijada. Los avisos públicos más recientes del paquete se corrigen en 49.0.0 y 50.0.0, ambas anteriores; ninguno nombra 51.0.1 |
+
+| G19 | `test_installer_migrates_legacy_inputs_and_generates_secret_key` (ronda 5) |
+| G20 | `test_upgrade_does_not_activate_15_when_legacy_verification_fails` (ronda 5) |
+| G21 | `test_rollback_refuses_a_pre_15_release_before_database_restore` (ronda 5) |
+
+La ronda 5 añade además `test_secret_key_is_preserved_when_already_present`. Las cuatro **corren en
+Windows**, no se omiten: comprobado ejecutándolas por nombre, 4 aprobadas, 0 omitidas. El resto del
+fichero `tests/deploy/` sí omite 12 casos por rutas y enlaces POSIX, y ninguno de ellos es de esta
+ronda.
+
+**Pendiente, y por qué:** G22 exige un volcado hexadecimal del fichero de base **en el servidor**,
+así que no se puede cerrar antes de instalar.
+
+**Una deuda de trazabilidad que conviene no olvidar:** los criterios de la ronda 3 —G01 a G06, G09,
+G10, G17, G18, G26 a G28 y G30— están cubiertos por pruebas cuyos nombres **no llevan el ID del
+criterio**, así que hoy nadie puede ir del criterio a la prueba sin leer el fichero entero. La tabla
+de arriba solo nombra lo que se puede mapear. Antes de la aceptación de 1.5 hay que cerrar esa
+correspondencia, o la tabla miente por omisión.
 
 ## 15. Decisiones
 

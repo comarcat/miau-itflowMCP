@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import ipaddress
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import miautrix_itflow_mcp.server as server_module
+from miautrix_itflow_mcp.config import hash_token, load_settings
 from miautrix_itflow_mcp.server import (
     _AllowedSourceMiddleware,
     create_http_app,
@@ -40,6 +43,7 @@ def _settings(
         allowed_origins=(),
         allowed_sources=sources,
         credentials=(TokenCredential("reader", "a" * 64),),
+        gui_enabled=False,
     )
 
 
@@ -138,6 +142,86 @@ async def test_source_filter_is_outermost_for_mcp_and_healthz() -> None:
     denied_health, body, _ = await _request(app, peer=("10.12.0.5", 1234), path="/healthz")
     assert denied_mcp == denied_health == 403
     assert body == b"" and body_reads == 0
+
+
+def _route_table(app: ASGIApp) -> list[tuple[str, tuple[str, ...]]]:
+    current = app
+    while hasattr(current, "app"):
+        current = current.app
+    return [
+        (route.path, tuple(sorted(route.methods or ())))
+        for route in current.routes
+        if isinstance(route, Route)
+    ]
+
+
+@pytest.mark.anyio
+async def test_disabled_gui_adds_no_routes_and_preserves_current_route_table(
+    tmp_path: Path,
+) -> None:
+    identity_file = tmp_path / "identities.toml"
+    identity_file.write_text(
+        "[[identity]]\nname='reader'\nrole='reader'\n"
+        f"token_sha256='{hash_token('FAKE-route-table-token')}'\nclient_ids=[0]\n",
+        encoding="utf-8",
+    )
+    environment = {
+        "ITFLOW_BASE_URL": "https://itflow.invalid",
+        "ITFLOW_HOST_HEADER": "itflow.invalid",
+        "ITFLOW_API_KEY": "FAKE-process-api-key",
+        "MCP_IDENTITIES_FILE": str(identity_file),
+        "MCP_STDIO_IDENTITY": "reader",
+        "MCP_ALLOWED_CLIENT_IDS": "0",
+        "MCP_DB_PATH": str(tmp_path / "operations.sqlite3"),
+        "MCP_TRANSPORT": "http",
+    }
+    assert "MCP_GUI_ENABLED" not in environment
+    settings = load_settings(environment)
+    assert settings.gui_enabled is False
+    context = SimpleNamespace(settings=settings, api=None, runner=None)
+    app = create_http_app(create_server(context), settings)  # type: ignore[arg-type]
+    assert _route_table(app) == [
+        ("/mcp", ("GET", "HEAD")),
+        ("/mcp", ()),
+        ("/healthz", ("GET", "HEAD")),
+    ]
+    status, body, _ = await _request(app, peer=("127.0.0.1", 9000), path="/")
+    assert status == 404 and body == b"Not Found"
+
+
+@pytest.mark.anyio
+async def test_panel_routes_share_host_origin_checks_and_ignore_mcp_bearer_tokens() -> None:
+    from miautrix_itflow_mcp.config import hash_token
+
+    settings = _settings()
+    settings.gui_enabled = True
+    settings.allowed_hosts = ("panel.example",)
+    settings.allowed_origins = ("https://panel.example",)
+    settings.credentials = (type(settings.credentials[0])("reader", hash_token("valid-token")),)
+    context = SimpleNamespace(settings=settings, api=None, runner=None)
+    app = create_http_app(create_server(context), settings)  # type: ignore[arg-type]
+
+    invalid_host, _, _ = await _request(
+        app,
+        peer=("127.0.0.1", 9000),
+        path="/api/settings",
+        headers=[(b"host", b"attacker.example")],
+    )
+    invalid_origin, _, _ = await _request(
+        app,
+        peer=("127.0.0.1", 9000),
+        path="/api/settings",
+        headers=[(b"host", b"panel.example"), (b"origin", b"https://attacker.example")],
+    )
+    bearer_panel, body, _ = await _request(
+        app,
+        peer=("127.0.0.1", 9000),
+        path="/api/settings",
+        headers=[(b"host", b"panel.example"), (b"authorization", b"Bearer valid-token")],
+    )
+    assert invalid_host == 421
+    assert invalid_origin == 403
+    assert bearer_panel == 401 and body == b'{"error":"unauthorized"}'
 
 
 @pytest.mark.anyio

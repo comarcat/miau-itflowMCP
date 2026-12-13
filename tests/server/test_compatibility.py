@@ -18,6 +18,7 @@ class _Api:
         self.calls: list[tuple[ReadEndpoint, Mapping[str, int | str] | None]] = []
         self.failures: dict[ReadEndpoint, list[ErrorCode]] = {}
         self.delay = delay
+        self.compatibility_cache_key: object = "process"
 
     async def read(self, endpoint: ReadEndpoint, params=None):
         self.calls.append((endpoint, params))
@@ -83,6 +84,19 @@ async def test_c15_success_is_cached_and_reads_are_not_blocked() -> None:
         (ReadEndpoint.TASKS, {"task_id": 1}),
     ]
     assert operation_runner.mutations == 2
+
+
+@pytest.mark.anyio
+async def test_c15_support_cache_is_scoped_to_identity_and_generation() -> None:
+    api, operation_runner = _Api(), _Runner()
+    runner = C15Runner(operation_runner, api)  # type: ignore[arg-type]
+
+    assert (await runner.mutate(ToolName.CREATE_PROJECT, "first", {}, _prepare)).ok
+    api.compatibility_cache_key = ("agent-b", 0)
+    assert (await runner.mutate(ToolName.CREATE_PROJECT, "second", {}, _prepare)).ok
+    api.compatibility_cache_key = ("reader", 1)
+    assert (await runner.mutate(ToolName.CREATE_PROJECT, "third", {}, _prepare)).ok
+    assert len(api.calls) == 6
 
 
 @pytest.mark.anyio

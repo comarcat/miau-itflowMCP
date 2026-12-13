@@ -14,7 +14,15 @@ from ..endpoints import ReadEndpoint, WriteEndpoint
 from ..entities import Approval, Project, Task, Ticket, as_itflow_id
 from ..errors import AppError, ErrorCode
 from ..models import Identity, OperationId, Scope, ToolName, ToolResult
-from ..ports import AppContext, Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity
+from ..ports import (
+    AppContext,
+    Plan,
+    ReadOutcome,
+    ScopedItem,
+    Step,
+    VerifiedEntity,
+    current_settings,
+)
 from ..text import contains_ref, strip_operation_refs, to_itflow_html
 from . import register_tool
 
@@ -626,7 +634,7 @@ def _ensure_approvals_clear(task: Task) -> None:
 
 
 async def _request_approval(app: AppContext, args: _RequestApproval) -> ToolResult:
-    approver = app.settings.itflow_approver_user_id
+    approver = current_settings(app).itflow_approver_user_id
     if approver is None:
         raise AppError(ErrorCode.PRECONDITION_FAILED, "No ITFlow approver is configured.")
 

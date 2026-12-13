@@ -1,0 +1,967 @@
+"""Session authentication and administrative HTTP routes for the local panel."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import ssl
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from importlib.resources import files
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs
+
+import httpx
+from starlette.requests import Request
+from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.routing import Route
+
+from .config import ConfigError, validate_identity_mapping
+
+if TYPE_CHECKING:
+    from .storage.admin import AdminStorage
+
+_COOKIE = "mcp_admin_session"
+_IDLE_SECONDS = 30 * 60
+_ABSOLUTE_SECONDS = 8 * 60 * 60
+_PASSWORD_BYTES = 16
+_SCRYPT_N = 1 << 15
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+
+
+def password_hash(password: str) -> str:
+    """Hash a panel password using the single supported scrypt format."""
+    if len(password) < _PASSWORD_BYTES:
+        raise ValueError("Password must contain at least 16 characters.")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        maxmem=64 * 1024 * 1024,
+    )
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, encoded: str) -> bool:
+    try:
+        algorithm, n, r, p, salt_hex, digest_hex = encoded.split("$")
+        if algorithm != "scrypt":
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        actual = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=int(n),
+            r=int(r),
+            p=int(p),
+            dklen=len(expected),
+            maxmem=64 * 1024 * 1024,
+        )
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError, MemoryError):
+        return False
+
+
+def _verify_unknown_password(password: str) -> bool:
+    """Spend the same scrypt work for an unknown username without a dummy account."""
+    salt = secrets.token_bytes(16)
+    actual = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        dklen=64,
+        maxmem=64 * 1024 * 1024,
+    )
+    return hmac.compare_digest(actual, secrets.token_bytes(64))
+
+
+@dataclass(slots=True)
+class _Session:
+    session_id: str
+    username: str
+    csrf: str
+    created: float
+    touched: float
+    version: int
+
+
+class Panel:
+    """Own in-memory sessions and login throttling for one process lifetime."""
+
+    def __init__(self, admin: AdminStorage) -> None:
+        self.admin = admin
+        self._sessions: dict[str, _Session] = {}
+        self._failures: dict[tuple[str, str], tuple[int, float]] = {}
+        self._lock = asyncio.Lock()
+        self._configuration_lock = asyncio.Lock()
+
+    def _sign(self, session_id: str) -> str:
+        signature = hmac.digest(self.admin.secret_key, session_id.encode(), "sha256")
+        return f"{session_id}.{base64.urlsafe_b64encode(signature).decode().rstrip('=')}"
+
+    def _decode_cookie(self, value: str) -> str | None:
+        try:
+            session_id, signature = value.split(".", 1)
+            expected = self._sign(session_id).split(".", 1)[1]
+            if not hmac.compare_digest(signature, expected):
+                return None
+            return session_id
+        except (ValueError, TypeError):
+            return None
+
+    def _set_cookie(self, response: Response, session: _Session) -> None:
+        response.set_cookie(
+            _COOKIE,
+            self._sign(session.session_id),
+            httponly=True,
+            secure=True,
+            samesite="strict",
+            path="/",
+            max_age=_ABSOLUTE_SECONDS,
+        )
+
+    async def session(self, request: Request, *, touch: bool = True) -> _Session | None:
+        value = request.cookies.get(_COOKIE, "")
+        session_id = self._decode_cookie(value)
+        if session_id is None:
+            return None
+        now = time.monotonic()
+        async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return None
+            if now - session.touched >= _IDLE_SECONDS or now - session.created >= _ABSOLUTE_SECONDS:
+                self._sessions.pop(session_id, None)
+                return None
+            rows = await self.admin.database.admin_read(
+                lambda db: db.execute(
+                    "SELECT username,enabled,session_version FROM admin_users",
+                ).fetchall()
+            )
+            if rows is not None:
+                row: sqlite3.Row | None = next(
+                    (
+                        item
+                        for item in rows
+                        if hmac.compare_digest(str(item[0]).encode(), session.username.encode())
+                    ),
+                    None,
+                )
+            else:
+                row = None
+            if row is None or not row[1] or int(row[2]) != session.version:
+                self._sessions.pop(session_id, None)
+                return None
+            if touch:
+                session.touched = now
+            return session
+
+    def invalidate_user_sessions(self, username: str) -> None:
+        for session_id, session in tuple(self._sessions.items()):
+            if hmac.compare_digest(session.username, username):
+                self._sessions.pop(session_id, None)
+
+    @staticmethod
+    def _clear_cookie(response: Response) -> Response:
+        response.delete_cookie(_COOKIE, path="/", secure=True, httponly=True, samesite="strict")
+        return response
+
+    async def login(self, request: Request) -> Response:
+        if not await self._origin_ok(request):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        form = parse_qs(
+            (await request.body()).decode("utf-8", errors="ignore"), keep_blank_values=True
+        )
+        username = form.get("username", [""])[0]
+        password = form.get("password", [""])[0]
+        if len(password) < _PASSWORD_BYTES:
+            password = "\0" * _PASSWORD_BYTES
+            valid_length = False
+        else:
+            valid_length = True
+        address = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        username_key = hmac.digest(
+            self.admin.secret_key, username.casefold().encode(), "sha256"
+        ).hex()
+        key_user = ("user", username_key)
+        key_address = ("address", address)
+        async with self._lock:
+            user_state = self._failures.get(key_user, (0, 0.0))
+            address_state = self._failures.get(key_address, (0, 0.0))
+            if now < max(user_state[1], address_state[1]):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        rows = await self.admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT username,email,password_hash,enabled,session_version FROM admin_users"
+            ).fetchall()
+        )
+        matched: sqlite3.Row | None = None
+        for row in rows:
+            same_name = hmac.compare_digest(str(row[0]).encode(), username.encode())
+            if same_name:
+                matched = row
+        password_ok = (
+            _verify_password(password, str(matched[2]))
+            if matched is not None
+            else _verify_unknown_password(password)
+        )
+        valid = matched is not None and bool(matched[3]) and valid_length and password_ok
+        if not valid:
+            timestamp = datetime.now(UTC).isoformat()
+
+            def record_failure(db: sqlite3.Connection) -> None:
+                if matched is not None:
+                    db.execute(
+                        "UPDATE admin_users SET last_failed_at=?,last_failed_source=? "
+                        "WHERE username=?",
+                        (timestamp, address, matched[0]),
+                    )
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        timestamp,
+                        "unknown",
+                        "admin.login_failed",
+                        address,
+                        json.dumps({"username": username}, separators=(",", ":")),
+                    ),
+                )
+
+            await self.admin.database.admin_write(record_failure)
+            async with self._lock:
+                for key in (key_user, key_address):
+                    count, _deadline = self._failures.get(key, (0, 0.0))
+                    count += 1
+                    delay = 0.0 if count < 5 else min(900.0, float(2 ** (count - 4)))
+                    self._failures[key] = (count, now + delay)
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        if matched is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        timestamp = datetime.now(UTC).isoformat()
+        await self.admin.database.admin_write(
+            lambda db: (
+                db.execute(
+                    "UPDATE admin_users SET last_login_at=?,last_login_source=? WHERE username=?",
+                    (timestamp, address, matched[0]),
+                ),
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        timestamp,
+                        str(matched[0]),
+                        "admin.login_succeeded",
+                        address,
+                        json.dumps({"username": str(matched[0])}, separators=(",", ":")),
+                    ),
+                ),
+            )
+        )
+        async with self._lock:
+            self._failures.pop(key_user, None)
+            self._failures.pop(key_address, None)
+            session = _Session(
+                secrets.token_urlsafe(32),
+                str(matched[0]),
+                secrets.token_urlsafe(32),
+                now,
+                now,
+                int(matched[4]),
+            )
+            self._sessions[session.session_id] = session
+        response = JSONResponse({"csrf_token": session.csrf})
+        self._set_cookie(response, session)
+        return response
+
+    async def _origin_ok(self, request: Request) -> bool:
+        origin = request.headers.get("origin", "")
+        allowed = getattr(request.app.state, "allowed_origins", ())
+        return bool(origin) and (
+            origin in allowed
+            or any(item.endswith(":*") and origin.startswith(item[:-1]) for item in allowed)
+        )
+
+    async def _authorized(
+        self, request: Request, *, mutating: bool = False
+    ) -> tuple[_Session | None, Response | None]:
+        session = await self.session(request)
+        if session is None:
+            return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+        if mutating:
+            if not await self._origin_ok(request):
+                return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+            header_token = request.headers.get("x-csrf-token", "")
+            body = await request.body()
+            body_token = ""
+            if request.headers.get("content-type", "").startswith("application/json"):
+                try:
+                    supplied_body = json.loads(body).get("csrf_token", "")
+                    if isinstance(supplied_body, str):
+                        body_token = supplied_body
+                except (ValueError, AttributeError):
+                    pass
+            elif request.headers.get("content-type", "").startswith(
+                "application/x-www-form-urlencoded"
+            ):
+                parsed = parse_qs(body.decode("utf-8", errors="ignore"))
+                body_token = parsed.get("csrf_token", [""])[0]
+            if not (
+                hmac.compare_digest(header_token, session.csrf)
+                and hmac.compare_digest(body_token, session.csrf)
+            ):
+                return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+        return session, None
+
+    async def root(self, request: Request) -> Response:
+        session = await self.session(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        return await self._static("index.html")
+
+    async def login_page(self, _request: Request) -> Response:
+        return await self._static("login.html")
+
+    async def _static(self, name: str) -> Response:
+        resource = files("miautrix_itflow_mcp").joinpath("static", name)
+        return Response(
+            resource.read_bytes(),
+            media_type={".html": "text/html", ".css": "text/css", ".js": "text/javascript"}[
+                name[name.rfind(".") :]
+            ],
+        )
+
+    async def static(self, request: Request) -> Response:
+        name = request.path_params.get("path", "")
+        if name not in {"panel.css", "panel.js"}:
+            return Response(status_code=404)
+        return await self._static(name)
+
+    async def logout(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        timestamp = datetime.now(UTC).isoformat()
+        source = request.client.host if request.client else "unknown"
+        await self.admin.database.admin_write(
+            lambda db: db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (timestamp, session.username, "admin.logout", source, "{}"),
+            )
+        )
+        async with self._lock:
+            self._sessions.pop(session.session_id, None)
+        return self._clear_cookie(JSONResponse({"ok": True}))
+
+    async def logout_page(self, _request: Request) -> Response:
+        return RedirectResponse("/", status_code=303)
+
+    async def api_not_found(self, request: Request) -> Response:
+        _session, error = await self._authorized(request)
+        return error if error is not None else Response(status_code=404)
+
+    async def _audit_read(self, actor: str, action: str, source: str, detail: str = "{}") -> None:
+        timestamp = datetime.now(UTC).isoformat()
+        await self.admin.database.admin_write(
+            lambda db: db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (timestamp, actor, action, source, detail),
+            )
+        )
+
+    async def users(self, request: Request) -> Response:
+        session, error = await self._authorized(request)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        source = request.client.host if request.client else "unknown"
+        await self._audit_read(session.username, "admin.users_listed", source)
+        rows = await self.admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT username,email,enabled,last_login_at,last_login_source,last_failed_at,"
+                "last_failed_source FROM admin_users ORDER BY username"
+            ).fetchall()
+        )
+        history = await self.admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT action,actor,detail_json,timestamp FROM admin_audit "
+                "WHERE action IN ('admin.created','admin.password_reset') "
+                "ORDER BY id DESC LIMIT 1000"
+            ).fetchall()
+        )
+        history_by_user: dict[str, dict[str, str]] = {}
+        for event in history:
+            try:
+                name = str(json.loads(event[2])["username"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            fields = history_by_user.setdefault(name, {})
+            if event[0] == "admin.created":
+                fields.setdefault("created_at", str(event[3]))
+                fields.setdefault("created_by", str(event[1]))
+            elif event[0] == "admin.password_reset":
+                fields.setdefault("last_password_reset_at", str(event[3]))
+                fields.setdefault("last_password_reset_by", str(event[1]))
+        now = time.monotonic()
+        async with self._lock:
+            for session_id, active in tuple(self._sessions.items()):
+                if (
+                    now - active.touched >= _IDLE_SECONDS
+                    or now - active.created >= _ABSOLUTE_SECONDS
+                ):
+                    self._sessions.pop(session_id, None)
+        enriched: list[dict[str, Any]] = []
+        for row in rows:
+            name = str(row[0])
+            name_key = hmac.digest(self.admin.secret_key, name.casefold().encode(), "sha256").hex()
+            failures, user_deadline = self._failures.get(("user", name_key), (0, 0.0))
+            address_failures, address_deadline = (
+                self._failures.get(("address", str(row[6])), (0, 0.0)) if row[6] else (0, 0.0)
+            )
+            blocked_for = max(0.0, user_deadline - now, address_deadline - now)
+            enriched.append(
+                {
+                    "username": name,
+                    "email": row[1],
+                    "enabled": bool(row[2]),
+                    "last_login_at": row[3],
+                    "last_login_source": row[4],
+                    "last_failed_at": row[5],
+                    "last_failed_source": row[6],
+                    "failed_attempts": max(failures, address_failures),
+                    "blocked": blocked_for > 0,
+                    "blocked_until": (
+                        datetime.now(UTC) + timedelta(seconds=blocked_for)
+                    ).isoformat()
+                    if blocked_for
+                    else None,
+                    "failure_counter_note": "In-memory counter; resets when the process restarts.",
+                    "active_sessions": sum(
+                        hmac.compare_digest(session.username, name)
+                        for session in self._sessions.values()
+                    ),
+                    **history_by_user.get(name, {}),
+                }
+            )
+        return JSONResponse({"users": enriched})
+
+    async def session_info(self, request: Request) -> Response:
+        session, error = await self._authorized(request)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"csrf_token": session.csrf})
+
+    async def delete_administrator(self, actor: str, username: str, source: str) -> None:
+        """Delete under one immediate transaction with self and last-user guards."""
+        if hmac.compare_digest(username, actor):
+            timestamp = datetime.now(UTC).isoformat()
+            await self.admin.database.admin_write(
+                lambda db: db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        timestamp,
+                        actor,
+                        "admin.delete_rejected",
+                        source,
+                        json.dumps({"username": username, "reason": "self"}, separators=(",", ":")),
+                    ),
+                )
+            )
+            raise PermissionError("self")
+        timestamp = datetime.now(UTC).isoformat()
+
+        def delete_user(db: sqlite3.Connection) -> bool:
+            existing = db.execute(
+                "SELECT username FROM admin_users WHERE username=? AND enabled=1", (username,)
+            ).fetchone()
+            if existing is None:
+                raise LookupError
+            count = int(
+                db.execute("SELECT count(*) FROM admin_users WHERE enabled=1").fetchone()[0]
+            )
+            if count <= 1:
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        timestamp,
+                        actor,
+                        "admin.delete_rejected",
+                        source,
+                        json.dumps(
+                            {"username": username, "reason": "last_administrator"},
+                            separators=(",", ":"),
+                        ),
+                    ),
+                )
+                return False
+            cursor = db.execute(
+                "DELETE FROM admin_users WHERE username=? AND enabled=1", (username,)
+            )
+            if cursor.rowcount != 1:
+                raise LookupError
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "admin.deleted",
+                    source,
+                    json.dumps({"username": username}, separators=(",", ":")),
+                ),
+            )
+            return True
+
+        deleted = await self.admin.database.admin_write(delete_user)
+        if not deleted:
+            raise RuntimeError("last administrator")
+        self.invalidate_user_sessions(username)
+
+    async def user_action(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        username = request.path_params["username"]
+        action = request.path_params.get("action", "delete")
+        if request.method == "DELETE":
+            body: dict[str, Any] = {}
+        else:
+            try:
+                body = await request.json()
+            except (ValueError, json.JSONDecodeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+        source = request.client.host if request.client else "unknown"
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if action == "email":
+            email = body.get("email")
+            if not isinstance(email, str) or len(email) > 320 or "\n" in email:
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+
+            def update_email(db: sqlite3.Connection) -> None:
+                cursor = db.execute(
+                    "UPDATE admin_users SET email=? WHERE username=?", (email, username)
+                )
+                if cursor.rowcount != 1:
+                    raise LookupError
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        now,
+                        session.username,
+                        "admin.email_changed",
+                        source,
+                        json.dumps({"username": username}),
+                    ),
+                )
+
+            try:
+                await self.admin.database.admin_write(update_email)
+            except LookupError:
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+        elif action == "password":
+            password = body.get("password")
+            if not isinstance(password, str) or len(password) < _PASSWORD_BYTES:
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            encoded = password_hash(password)
+
+            def reset_password(db: sqlite3.Connection) -> None:
+                cursor = db.execute(
+                    "UPDATE admin_users SET password_hash=?,session_version=session_version+1 "
+                    "WHERE username=?",
+                    (encoded, username),
+                )
+                if cursor.rowcount != 1:
+                    raise LookupError
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        now,
+                        session.username,
+                        "admin.password_reset",
+                        source,
+                        json.dumps({"username": username}),
+                    ),
+                )
+
+            try:
+                await self.admin.database.admin_write(reset_password)
+            except LookupError:
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            self.invalidate_user_sessions(username)
+        elif action == "delete":
+            try:
+                await self.delete_administrator(session.username, username, source)
+            except PermissionError:
+                return JSONResponse(
+                    {"error": "cannot delete current administrator"}, status_code=409
+                )
+            except RuntimeError:
+                return JSONResponse(
+                    {"error": "cannot delete the last administrator"}, status_code=409
+                )
+            except LookupError:
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+        else:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"ok": True})
+
+    async def audit(self, request: Request) -> Response:
+        session, error = await self._authorized(request)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        try:
+            offset = max(0, int(request.query_params.get("offset", "0")))
+            limit = min(100, max(1, int(request.query_params.get("limit", "50"))))
+        except ValueError:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        source = request.client.host if request.client else "unknown"
+        await self._audit_read(
+            session.username,
+            "admin.audit_viewed",
+            source,
+            json.dumps({"limit": limit, "offset": offset}, separators=(",", ":")),
+        )
+        page = await self.admin.database.admin_read(
+            lambda db: {
+                "admin": [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT id,timestamp,actor,action,source,detail_json FROM admin_audit "
+                        "ORDER BY id DESC LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ],
+                "operations": [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT id,timestamp,identity,tool,operation_id,client_id,project_id,"
+                        "ticket_id,"
+                        "entity_id,outcome,error_code,correlation_id,duration_ms FROM audit "
+                        "ORDER BY id DESC LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ],
+            }
+        )
+        return JSONResponse(page)
+
+    async def identities(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=request.method == "POST")
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        source = request.client.host if request.client else "unknown"
+        if request.method == "GET":
+            rows = await self.admin.database.admin_read(
+                lambda db: [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT name,role,client_ids_json,project_ids_json,ticket_ids_json,enabled "
+                        "FROM identities ORDER BY name"
+                    ).fetchall()
+                ]
+            )
+            return JSONResponse(
+                {
+                    "identities": [
+                        {
+                            "name": row["name"],
+                            "role": row["role"],
+                            "client_ids": json.loads(row["client_ids_json"]),
+                            "project_ids": json.loads(row["project_ids_json"])
+                            if row["project_ids_json"]
+                            else None,
+                            "ticket_ids": json.loads(row["ticket_ids_json"])
+                            if row["ticket_ids_json"]
+                            else None,
+                            "enabled": bool(row["enabled"]),
+                        }
+                        for row in rows
+                    ]
+                }
+            )
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            try:
+                body = await request.json()
+                name, role = body["name"], body["role"]
+                clients, projects, tickets = (
+                    body["client_ids"],
+                    body.get("project_ids"),
+                    body.get("ticket_ids"),
+                )
+                if not isinstance(name, str) or not isinstance(role, str):
+                    raise ValueError
+                mapping = {
+                    "identity": [
+                        {
+                            "name": name,
+                            "role": role,
+                            "token_sha256": "0" * 64,
+                            "client_ids": clients,
+                            **({} if projects is None else {"project_ids": projects}),
+                            **({} if tickets is None else {"ticket_ids": tickets}),
+                        }
+                    ]
+                }
+                _identities, _credentials, problems = validate_identity_mapping(mapping)
+                if problems:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            try:
+                token = await self.admin.create_identity(
+                    name, role, clients, projects, tickets, session.username, source
+                )
+            except sqlite3.IntegrityError:
+                return JSONResponse({"error": "conflict"}, status_code=409)
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"name": name, "token": token}, status_code=201)
+
+    async def identity_action(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            source = request.client.host if request.client else "unknown"
+            changed = await self.admin.revoke_identity(
+                request.path_params["name"], session.username, source
+            )
+            if not changed:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"ok": True})
+
+    async def identity_api_key(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            try:
+                body = await request.json()
+                value = body.get("api_key")
+                if value is not None and not isinstance(value, str):
+                    raise ValueError
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            name = request.path_params["name"]
+            exists = await self.admin.database.admin_read(
+                lambda db: db.execute(
+                    "SELECT 1 FROM identities WHERE name=? AND enabled=1", (name,)
+                ).fetchone()
+            )
+            if exists is None:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            source = request.client.host if request.client else "unknown"
+            timestamp = datetime.now(UTC).isoformat()
+            if value is None:
+                await self.admin.database.admin_write(
+                    lambda db: (
+                        db.execute(
+                            "DELETE FROM mcp_secrets WHERE key=?",
+                            (f"identity:{name}:itflow_api_key",),
+                        ),
+                        db.execute(
+                            "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                            "VALUES(?,?,?,?,?)",
+                            (
+                                timestamp,
+                                session.username,
+                                "identity.api_key_reset",
+                                source,
+                                json.dumps({"name": name}, separators=(",", ":")),
+                            ),
+                        ),
+                    )
+                )
+            else:
+                await self.admin.store_identity_api_key(
+                    name, value, actor=session.username, source=source
+                )
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"ok": True})
+
+    @staticmethod
+    def _settings_match(actual: Any, expected: Any) -> bool:
+        from dataclasses import fields
+
+        return all(
+            (
+                hmac.compare_digest(
+                    actual.itflow_api_key.reveal(), expected.itflow_api_key.reveal()
+                )
+                if item.name == "itflow_api_key"
+                else getattr(actual, item.name) == getattr(expected, item.name)
+            )
+            for item in fields(expected)
+        )
+
+    @classmethod
+    def _runtime_matches(cls, snapshot: Any, expected: Any, expected_keys: dict[str, str]) -> bool:
+        compare_keys = getattr(snapshot, "identity_api_keys_match", None)
+        return (
+            cls._settings_match(snapshot.current(), expected)
+            and callable(compare_keys)
+            and compare_keys(expected_keys)
+        )
+
+    async def settings(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=request.method == "PATCH")
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if request.method == "GET":
+            values = await self.admin.load_settings_mapping()
+            visible = {
+                key: values[key]
+                for key in (
+                    "read_only",
+                    "allowed_client_ids",
+                    "allowed_project_ids",
+                    "allowed_sources",
+                    "itflow_base_url",
+                    "itflow_host_header",
+                )
+                if key in values
+            }
+            return JSONResponse({"settings": visible})
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            try:
+                proposal = await request.json()
+                if not isinstance(proposal, dict):
+                    raise ValueError
+                proposal.pop("csrf_token", None)
+                values, api_key, expected = await self.admin.validate_settings_proposal(proposal)
+            except (ValueError, json.JSONDecodeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            except ConfigError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            source = request.client.host if request.client else "unknown"
+            await self.admin.save_settings_proposal(values, api_key, session.username, source)
+            try:
+                boot_settings = self.admin.boot_settings
+                boot_environment = self.admin.boot_environment
+                if boot_settings is None or boot_environment is None:
+                    raise RuntimeError("Administration reload is not attached to a running server.")
+                expected, expected_keys = await self.admin.runtime_generation(
+                    boot_settings, boot_environment
+                )
+                await self.admin.reload()
+            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            snapshot = self.admin.snapshot
+            if snapshot is None:
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            if not self._runtime_matches(snapshot, expected, expected_keys):
+                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+            return JSONResponse({"ok": True})
+
+    def routes(self) -> list[Route]:
+        return [
+            Route("/", self.root, methods=["GET"]),
+            Route("/login", self.login_page, methods=["GET"]),
+            Route("/login", self.login, methods=["POST"]),
+            Route("/logout", self.logout, methods=["POST"]),
+            Route("/logout", self.logout_page, methods=["GET"]),
+            Route("/api", self.api_not_found, methods=["GET", "POST", "PATCH", "DELETE"]),
+            Route("/api/users", self.users, methods=["GET"]),
+            Route("/api/identities", self.identities, methods=["GET", "POST"]),
+            Route("/api/identities/{name:str}/revoke", self.identity_action, methods=["POST"]),
+            Route("/api/identities/{name:str}/api-key", self.identity_api_key, methods=["PATCH"]),
+            Route("/api/settings", self.settings, methods=["GET", "PATCH"]),
+            Route("/api/session", self.session_info, methods=["GET"]),
+            Route("/api/users/{username:str}", self.user_action, methods=["DELETE"]),
+            Route(
+                "/api/users/{username:str}/{action:str}",
+                self.user_action,
+                methods=["POST", "PATCH", "DELETE"],
+            ),
+            Route("/api/audit", self.audit, methods=["GET"]),
+            Route(
+                "/api/{path:path}", self.api_not_found, methods=["GET", "POST", "PATCH", "DELETE"]
+            ),
+            Route("/static/{path:path}", self.static, methods=["GET"]),
+        ]

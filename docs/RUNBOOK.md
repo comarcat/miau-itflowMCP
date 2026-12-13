@@ -382,6 +382,13 @@ sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py sta
 > estaba activo (ERR-040), y hasta la ronda 10 una reversión podía podar la generación TLS que
 > acababa de restaurar (ERR-039). Los dos están cerrados y verificados.
 
+> **Desde 1.5 no hay rollback, y el instalador lo impide.** Un `rollback` cuya versión de destino
+> sea anterior a 1.5 se **rechaza** con un mensaje que lo explica, porque 1.0.x no entiende la base
+> que 1.5 deja. El respaldo previo al `upgrade` se sigue tomando, y sirve para análisis forense y
+> para reconstruir a mano, no para volver con un comando. **La red de seguridad real de 1.5 es la
+> snapshot de Proxmox antes del upgrade, más emitir tokens nuevos.** Los comandos de abajo siguen
+> siendo válidos entre versiones 1.5 en adelante.
+
 Para volver a la versión anterior:
 
 ```bash
@@ -485,3 +492,37 @@ Instalado y verificado en el LXC 10.11.1.30 el 2026-12-12. Lo medido ahi:
 | Reinicio de la unidad | vuelve activa y responde 200 |
 
 Sigue sin probarse ahi: la escritura productiva, el rollback en este LXC, la interaccion real con Claude Code y Codex, y A01-A18 del checklist de UAT. Hermes queda fuera por D-24.
+
+## 14. Después de migrar a 1.5: dónde vive cada valor
+
+El `upgrade` a 1.5 importa la configuración a SQLite **siempre**, incluso con el panel apagado
+(`MCP_GUI_ENABLED=false`), por D-35. Después de esa importación dos variables de `server.env`
+**dejan de tener efecto**, y el servidor no avisa en tiempo de ejecución:
+
+| Variable | Antes de migrar | Después de migrar |
+|---|---|---|
+| `ITFLOW_BASE_URL` | manda el fichero | manda la base (`mcp_settings`), por D-40 |
+| `ITFLOW_HOST_HEADER` | manda el fichero | manda la base (`mcp_settings`), por D-40 |
+| `ITFLOW_API_KEY_FILE` | manda el fichero | manda la base (`mcp_secrets`), cifrada |
+| `MCP_READ_ONLY` | manda el fichero | **sigue mandando el fichero**: es el techo, y lo guardado solo puede ser un subconjunto |
+| Allowlists de clientes y proyectos | ídem | ídem |
+| `MCP_ALLOWED_SOURCES` (en `network.env`) | ídem | ídem |
+| `MCP_SECRET_KEY` | — | en el entorno, **nunca** en la base |
+
+**Por qué importa:** quien depure un reapuntado fallido va a editar `server.env`, reiniciar, y ver
+que nada cambia. Para que esa tarde no ocurra, el instalador **anota esas dos líneas al migrar** en
+vez de dejarlas con aspecto de activas, y no las borra, porque la semilla de arranque las necesita.
+
+**Cómo comprobarlo sin entrar a la base:** `itflow_health` informa de la fuente activa de la key, de
+la dirección y del `Host`. Si dice `mcp_settings`, el fichero ya no manda.
+
+Y un detalle que el runbook antes no decía: la configuración de red **no está en `server.env`**. Vive
+en `/etc/miautrix-itflow-mcp/network.env`, que la unidad carga después y que por tanto gana. Validar
+solo `server.env` valida una configuración que el servicio no usa.
+
+### Lo que sigue exigiendo SSH, y no se hace desde el panel
+
+TLS, puerto, dirección de escucha, `MCP_SECRET_KEY` y la creación del primer administrador
+(`admin-create`). El panel **no crea administradores** (D-60) y **no reinicia el servicio**: recarga
+en caliente, porque dar a un panel la capacidad de reiniciar una unidad de systemd convierte un panel
+comprometido en ejecución de comandos como root.

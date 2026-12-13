@@ -33,6 +33,7 @@ from .ports import (
     ReadOutcome,
     VerifiedEntity,
 )
+from .runtime import GenerationLease, RuntimeSnapshot
 from .storage import Database
 from .storage.database import load_warnings
 from .text import operation_ref
@@ -70,12 +71,14 @@ class OperationRunner:
         api: ITFlowApi,
         database: Database,
         *,
+        runtime: RuntimeSnapshot | None = None,
         shutdown_timeout: float = 10.0,
     ) -> None:
         self.identities = identities
         self.policy = policy
         self.api = api
         self.database = database
+        self.runtime = runtime
         self.shutdown_timeout = shutdown_timeout
         self._owned: set[asyncio.Task[ToolResult]] = set()
         self._audits: set[asyncio.Task[bool]] = set()
@@ -93,8 +96,11 @@ class OperationRunner:
         scope: Scope | None = None
         entity_id: int | None = None
         admitted = False
+        runtime_tokens = None
         try:
             identity = self.identities.current()
+            if self.runtime is not None:
+                runtime_tokens = self.runtime.begin_operation(identity.name)
             self.policy.authorize_tool(identity, tool)
             self._admit_identity(identity)
             admitted = True
@@ -155,17 +161,21 @@ class OperationRunner:
         finally:
             if identity is not None and admitted:
                 self._release_identity(identity)
-            await self._audit_owned(
-                identity,
-                tool,
-                None,
-                None,
-                _audit_outcome(error) if error else "succeeded",
-                error,
-                started,
-                scope,
-                entity_id,
-            )
+            try:
+                await self._audit_owned(
+                    identity,
+                    tool,
+                    None,
+                    None,
+                    _audit_outcome(error) if error else "succeeded",
+                    error,
+                    started,
+                    scope,
+                    entity_id,
+                )
+            finally:
+                if runtime_tokens is not None and self.runtime is not None:
+                    await self.runtime.end_operation(runtime_tokens)
 
     async def mutate(
         self,
@@ -182,8 +192,11 @@ class OperationRunner:
         stored_warnings: tuple[str, ...] = ()
         invocation_audit_key: str | None = None
         admitted = False
+        runtime_tokens = None
         try:
             identity = self.identities.current()
+            if self.runtime is not None:
+                runtime_tokens = self.runtime.begin_operation(identity.name)
             self.policy.authorize_tool(identity, tool)
             self._admit_identity(identity)
             admitted = True
@@ -360,19 +373,29 @@ class OperationRunner:
             if plan is None:
                 raise AppError(ErrorCode.INTERNAL, "The operation plan is unavailable.")
 
-            task = asyncio.create_task(
-                self._reserve_and_complete(
-                    identity,
-                    tool,
-                    operation_id,
-                    payload_hash,
-                    plan,
-                    started,
-                    replay_deadline if attempted_before_prepare else None,
-                    invocation_audit_key,
-                ),
-                context=contextvars.Context(),
+            owned = self._reserve_and_complete(
+                identity,
+                tool,
+                operation_id,
+                payload_hash,
+                plan,
+                started,
+                replay_deadline if attempted_before_prepare else None,
+                invocation_audit_key,
             )
+            task_lease: GenerationLease | None = None
+            task_context = contextvars.Context()
+            if self.runtime is not None:
+                task_context, task_lease = self.runtime.task_context(identity.name)
+
+            async def run_owned() -> ToolResult:
+                try:
+                    return await owned
+                finally:
+                    if task_lease is not None:
+                        await task_lease.release()
+
+            task = asyncio.create_task(run_owned(), context=task_context)
             owned_task = task
             self._owned.add(task)
             task.add_done_callback(self._observe_owned)
@@ -485,6 +508,8 @@ class OperationRunner:
         finally:
             if admitted and identity is not None:
                 self._release_identity(identity)
+            if runtime_tokens is not None and self.runtime is not None:
+                await self.runtime.end_operation(runtime_tokens)
 
     def _admit_identity(self, identity: Identity) -> None:
         now = time.monotonic()

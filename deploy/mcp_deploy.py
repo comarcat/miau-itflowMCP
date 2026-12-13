@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime
 import hashlib
@@ -12,6 +13,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import sqlite3
 import ssl
@@ -388,6 +390,110 @@ def parse_env(raw: bytes) -> dict[str, str]:
     return values
 
 
+def ensure_secret_key(server_env: bytes) -> tuple[bytes, bool]:
+    """Preserve a valid configured key or add a new random 32-byte base64 key."""
+    values = parse_env(server_env)
+    existing = values.get("MCP_SECRET_KEY")
+    if existing:
+        try:
+            decoded = base64.b64decode(existing, validate=True)
+        except (ValueError, base64.binascii.Error):
+            raise DeployError("MCP_SECRET_KEY está configurada pero no es válida.") from None
+        if len(decoded) != 32:
+            raise DeployError("MCP_SECRET_KEY está configurada pero no es válida.")
+        return server_env, False
+    key = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+    suffix = b"" if not server_env or server_env.endswith(b"\n") else b"\n"
+    return server_env + suffix + f"MCP_SECRET_KEY={key}\n".encode("ascii"), True
+
+
+def comment_database_owned_itflow_values(system: System) -> None:
+    """Retain the original seeds while marking URL and Host as SQLite-managed."""
+    path = system.p.etc / "server.env"
+    original = system.read(path)
+    updated: list[bytes] = []
+    changed = False
+    for line in original.splitlines(keepends=True):
+        content = line.rstrip(b"\r\n")
+        ending = line[len(content) :]
+        stripped = content.lstrip()
+        for variable in (b"ITFLOW_BASE_URL", b"ITFLOW_HOST_HEADER"):
+            if stripped.startswith(variable + b"="):
+                content = b"# MCP 1.5: active value is in SQLite; retained seed: " + stripped
+                changed = True
+                break
+        updated.append(content + ending)
+    if changed:
+        system.write(path, b"".join(updated), 0o600)
+
+
+def migrate_legacy_configuration(system: System, release: Path) -> None:
+    """Import and verify legacy identities and key before the 1.5 release starts."""
+    env_path = system.p.etc / "server.env"
+    network_path = system.p.etc / "network.env"
+    server_env, generated = ensure_secret_key(system.read(env_path))
+    if generated or server_env != system.read(env_path):
+        system.write(env_path, server_env, 0o600)
+    environment = parse_env(server_env)
+    environment.update(parse_env(system.read(network_path)))
+    identity_path = environment.get("MCP_IDENTITIES_FILE")
+    api_key_path = environment.get("ITFLOW_API_KEY_FILE")
+    if not identity_path or not api_key_path:
+        raise DeployError("La migración 1.5 requiere MCP_IDENTITIES_FILE e ITFLOW_API_KEY_FILE.")
+    environment["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    script = "\n".join(
+        (
+            "import asyncio, os, sys",
+            "from pathlib import Path",
+            "from miautrix_itflow_mcp.config import load_settings",
+            "from miautrix_itflow_mcp.storage import Database",
+            "from miautrix_itflow_mcp.storage.admin import AdminStorage",
+            "from miautrix_itflow_mcp.storage.admin import secret_key_from_environment",
+            "async def migrate():",
+            "    env = dict(os.environ)",
+            "    database = Database(env['MCP_DB_PATH'])",
+            "    await database.start()",
+            "    try:",
+            "        state = await database.admin_read(lambda db: db.execute("
+            '"SELECT key FROM mcp_settings WHERE key IN ('
+            "'legacy_import_complete','legacy_import_staged') ORDER BY CASE key "
+            "WHEN 'legacy_import_complete' THEN 0 ELSE 1 END LIMIT 1\").fetchone())",
+            "        admin = AdminStorage(database, secret_key_from_environment("
+            "env.get('MCP_SECRET_KEY'))) ",
+            "        identities = Path(env['MCP_IDENTITIES_FILE'])",
+            "        api_key = Path(env['ITFLOW_API_KEY_FILE'])",
+            "        if state is not None and state[0] == 'legacy_import_staged':",
+            "            await admin.resume_import(identities, api_key)",
+            "        elif state is None:",
+            "            settings = load_settings(env)",
+            "            await admin.import_legacy(settings, identities, api_key)",
+            "    finally:",
+            "        await database.close()",
+            "try:",
+            "    asyncio.run(migrate())",
+            "except BaseException:",
+            "    sys.stderr.write('Legacy configuration migration failed.\\n')",
+            "    raise SystemExit(1)",
+        )
+    )
+    system.run(
+        [
+            "runuser",
+            "--preserve-environment",
+            "-u",
+            USER,
+            "--",
+            str(release / "venv/bin/python"),
+            "-I",
+            "-c",
+            script,
+        ],
+        env=environment,
+        timeout=120,
+    )
+    comment_database_owned_itflow_values(system)
+
+
 def verify_bundle(directory: Path) -> str:
     checksum = directory / "SHA256SUMS"
     if not checksum.is_file() or not checksum.read_text().strip():
@@ -525,6 +631,8 @@ def activate(system: System, release: Path, *, start: bool = True) -> None:
         return
     try:
         migrate_database(system, release)
+        if bundle_schema(release) >= 5:
+            migrate_legacy_configuration(system, release)
         if record is not None:
             record.update({"phase": "service-starting", "updated_at": system.now()})
             system.write(
@@ -681,6 +789,7 @@ def install(
     release = release_name(bundle, digest)
     server_env_path = system.p.etc / "server.env"
     server_env = system.read(server_env_path) or system.read(bundle / "server.env.example")
+    server_env, secret_key_added = ensure_secret_key(server_env)
     dest = system.p.base / "releases" / release
     if not system.user_exists():
         system.run(
@@ -704,6 +813,8 @@ def install(
         system.mode(path, mode)
     system.owner(system.p.etc, "root", USER)
     system.owner(system.p.state)
+    if secret_key_added or not server_env_path.exists():
+        system.write(server_env_path, server_env, 0o600)
     system.p.tls_root.mkdir(parents=True, exist_ok=True, mode=0o750)
     system.owner(system.p.tls_root, "root", USER)
     system.mode(system.p.tls_root, 0o750)
@@ -762,8 +873,6 @@ def install(
         except BaseException:
             system.remove(temp)
             raise
-    if not (system.p.etc / "server.env").exists():
-        system.write(server_env_path, server_env, 0o600)
     if not (system.p.etc / "network.env").exists():
         system.write(system.p.etc / "network.env", b"MCP_BIND=127.0.0.1\nMCP_PORT=8765\n", 0o600)
     current = system.p.base / "current"
@@ -1550,6 +1659,9 @@ def upgrade(system: System, bundle: Path, was_active: bool | None = None) -> Non
         "phase": "prepared",
     }
     try:
+        if bundle_schema(new) >= 5:
+            migrate_database(system, new)
+            migrate_legacy_configuration(system, new)
         system.mark(
             "upgrade",
             desired=new.name,
@@ -1615,6 +1727,8 @@ def rollback_plan(
     previous = system.p.base / "releases" / target_name
     if not previous.is_dir() or previous.parent != system.p.base / "releases":
         raise DeployError("La versión anterior no existe dentro de releases.")
+    if bundle_schema(current) >= 5 and bundle_schema(previous) < 5:
+        raise DeployError("No se permite rollback a una versión anterior a 1.5.0.")
     current_schema = database_helper(system, current, "schema", database_path(system)).get("schema")
     restore = current_schema != metadata.get("schema")
     if restore:
@@ -1913,6 +2027,9 @@ def start_service(system: System) -> None:
                 )
             return
         reset_failed_if_needed(system)
+        release = (system.p.base / "current").resolve()
+        if bundle_schema(release) >= 5:
+            migrate_legacy_configuration(system, release)
         system.run(["systemctl", "start", SERVICE])
         system.health(system.p.etc / "network.env")
         system.run(["systemctl", "enable", SERVICE])
@@ -2050,6 +2167,23 @@ def dispatch(system: System, args: argparse.Namespace) -> None:
         boot_guard(system)
     elif args.command == "guarded-run":
         guarded_run(system)
+    elif args.command == "admin-create":
+        values = parse_env(system.read(system.p.etc / "server.env"))
+        if not values.get("MCP_DB_PATH") or not values.get("MCP_SECRET_KEY"):
+            raise DeployError("MCP_DB_PATH o MCP_SECRET_KEY no está configurado.")
+        os.environ.update(values)
+        interpreter = system.p.base / "current/venv/bin/python"
+        os.execv(  # noqa: S606 -- fixed interpreter in the installed virtual environment.
+            str(interpreter),
+            [
+                str(interpreter),
+                "-m",
+                "miautrix_itflow_mcp",
+                "admin-create",
+                args.username,
+                args.email,
+            ],
+        )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -2067,6 +2201,9 @@ def parser() -> argparse.ArgumentParser:
         "guarded-run",
     ):
         commands.add_parser(name)
+    p = commands.add_parser("admin-create")
+    p.add_argument("username")
+    p.add_argument("email")
     p = commands.add_parser("install")
     p.add_argument("--bundle", type=Path, required=True)
     p = commands.add_parser("upgrade")
@@ -2108,6 +2245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "start",
             "backup",
             "uninstall",
+            "admin-create",
         }
         if args.command == "rollback" and args.preview:
             mutating = False
@@ -2118,7 +2256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if mutating or args.command == "check":
             require_root(system)
-        if mutating:
+        if mutating and args.command != "admin-create":
             if args.command == "install":
                 verify_bundle(args.bundle)
                 env = system.read(system.p.etc / "server.env")
@@ -2131,7 +2269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "preflight":
             preflight(system)
         with system.lock() if mutating else contextlib.nullcontext():
-            if mutating and args.command != "clear-interrupted":
+            if mutating and args.command not in {"clear-interrupted", "admin-create"}:
                 record = system.operation_record()
                 active_start_with_pending_operation = (
                     args.command == "start" and system.active() and record is not None

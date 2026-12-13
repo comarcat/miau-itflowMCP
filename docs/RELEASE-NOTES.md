@@ -1,5 +1,33 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.5.0 — 2026-12-13
+
+Licencia: AGPL-3.0-or-later · Versión **menor**, **sin rollback**, **aún no instalada**.
+
+Esta versión mueve la configuración del servidor a SQLite y añade un panel de administración, que
+viene **apagado** (`MCP_GUI_ENABLED=false`). Con el panel apagado el upgrade migra los datos y **no
+abre ninguna ruta nueva**: el comportamiento para Claude Code y Codex es idéntico al de 1.2.
+
+Lo que el panel permite cuando se enciende: administrar los usuarios del propio panel —incluida su
+auditoría por usuario—, acuñar y revocar identidades MCP, y editar la configuración de ITFlow. Lo
+que **no** permite, a propósito: crear administradores, reiniciar el servicio, levantar los techos de
+`server.env`, y mostrar cualquier contenido de ITFlow.
+
+**Tres cosas que hay que leer antes de actualizar, y no después:**
+
+1. **No hay vuelta atrás.** El instalador rechaza un `rollback` por debajo de 1.5, porque 1.0.x no
+   entiende la base que 1.5 deja. La red de seguridad es la **snapshot de Proxmox** antes del
+   upgrade, más emitir tokens nuevos. El respaldo previo se sigue tomando, pero sirve para análisis
+   forense, no para volver con un comando.
+2. **La migración corre siempre** y verifica lo que importó. Si una huella o la API key no coinciden
+   con el archivo original, **falla y 1.5 no se activa**. Los originales quedan como `.migrated`.
+3. **Después de migrar, `ITFLOW_BASE_URL` e `ITFLOW_HOST_HEADER` dejan de mandar**: el valor efectivo
+   viene de la base. El instalador anota esas dos líneas para que no parezcan activas, e
+   `itflow_health` dice de dónde sale cada valor. Los techos —`MCP_READ_ONLY`, las allowlists y las
+   redes admitidas— **siguen mandando desde el entorno**.
+
+Dependencias: `cryptography` pasa de transitiva a directa. No entra ningún paquete nuevo en el árbol.
+
 ## 1.2.0 — 2026-12-13
 
 Licencia: AGPL-3.0-or-later · Versión **menor**: añade herramientas opcionales de credenciales.

@@ -44,10 +44,14 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .config import Settings
 from .endpoints import ReadEndpoint, WriteEndpoint
+
+if TYPE_CHECKING:
+    from .runtime import RuntimeSnapshot
+    from .storage.admin import AdminStorage
 from .errors import AppError
 from .models import Identity, Scope, ToolName, ToolResult
 
@@ -283,10 +287,11 @@ class Plan:
 class ITFlowApi(Protocol):
     """Typed access to the ITFlow API. Implemented by ``client.HttpxITFlowApi``.
 
-    Only members of the endpoint enums can be called. The key travels in the
-    ``X-API-Key`` header and the optional credentials decrypt password in credential
-    request bodies; both are supplied by the client, never by a caller, and never appear
-    in errors, logs or ``repr``.
+    Only members of the endpoint enums can be called. The runtime implementation selects
+    the client for the authenticated identity and pinned generation. The key travels in the
+    ``X-API-Key`` header and the optional credentials decrypt password in credential request
+    bodies; both are supplied by the client, never by a caller, and never appear in errors,
+    logs or ``repr``.
     """
 
     async def read(
@@ -437,10 +442,18 @@ class Runner(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AppContext:
-    """Everything a tools module receives in ``register(mcp, app)``."""
+    """Core tool context plus the optional administration store used by the HTTP panel."""
 
     settings: Settings
     api: ITFlowApi
     policy: Policy
     runner: Runner
     identities: IdentityProvider
+    runtime: RuntimeSnapshot | None = None
+    admin_storage: AdminStorage | None = None
+
+
+def current_settings(app: AppContext) -> Settings:
+    """Return settings from the request-pinned generation when runtime reload is enabled."""
+    runtime = getattr(app, "runtime", None)
+    return runtime.current() if runtime is not None else app.settings
