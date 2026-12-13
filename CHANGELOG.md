@@ -4,6 +4,49 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.0.3] — 2026-12-12
+
+Versión de corrección. Los tres defectos que arregla los encontró **usar el MCP para gestionar su
+propio desarrollo en ITFlow**, no la batería de pruebas, y dos de ellos existían por la misma
+causa que ERR-051: el doble de pruebas era más indulgente que ITFlow.
+
+### Corregido
+- La verificación de `complete_task` **no podía confirmar nunca**. ITFlow responde una lectura con
+  todos los escalares como cadenas, así que comparar `ticket_reply_ticket_id` contra un entero
+  nunca casaba: cada compleción correcta devolvía `verification: pending` con dos avisos de
+  «ITFlow stored a different value». Lo grave no era el aviso, sino que una discrepancia real se
+  leía exactamente igual que una escritura correcta: el instrumento no medía. `_as_id` parsea un
+  identificador venga como entero o como cadena (ERR-054).
+- Las descripciones de `create_work_package` y `update_work_package` decían «MCP references are
+  retained», que invita al llamante a escribir una referencia que el servidor borra. Lo que se
+  conserva es la que **el servidor** añade; una escrita por el llamante se elimina, y eso es
+  deliberado, porque esa cadena es como el MCP reencuentra su propia escritura para verificarla.
+  Ahora lo dicen así (ERR-053).
+
+### Mitigado, no resuelto
+- El ejecutor de migraciones parte el SQL por `;` y ejecuta cada trozo, así que un cuerpo de
+  trigger, un bloque `BEGIN`/`END` o un `;` dentro de un literal no sobrevive. Hoy no rompe nada:
+  las tres migraciones son DDL plano. `executescript` no es la salida, porque hace COMMIT de la
+  transacción pendiente y deshace el `BEGIN IMMEDIATE` del que depende la atomicidad. El límite
+  queda escrito donde está el código y una prueba guardiana falla nombrando el fichero y el
+  motivo, en vez de las 340 pruebas en cascada que costó descubrirlo. El arreglo real —un partidor
+  que respete literales y bloques— queda para la ronda que de verdad necesite un trigger (ERR-052).
+
+### Sin cambios, y a propósito
+- El borrado silencioso de una referencia escrita por el llamante **se queda como está**. Se
+  evaluó añadir un aviso y rechazar la llamada; ninguna de las dos entra. El aviso no tiene canal:
+  el borrado ocurre dentro de validadores de pydantic, antes de que exista un resultado donde
+  ponerlo, y dárselo implicaría cambiar la forma del contrato de entrada. Y rechazar rompería un
+  contrato **deliberado y con pruebas propias** que exigen que una llamada con una referencia del
+  llamante tenga éxito con el texto limpio. El arquitecto había recomendado el aviso tras
+  tropezar dos veces con el defecto; al medir el costo, retiró la recomendación.
+
+### Pendiente, declarado
+- Que el fake de pruebas devuelva cadenas como ITFlow. Es la causa estructural de ERR-054 y de la
+  mitad de ERR-051, y la deuda más rentable abierta: toca el doble que usan 1083 pruebas y
+  probablemente rompa decenas de golpe, y cada rotura es un sitio donde hoy se mide con una regla
+  que no existe en producción.
+
 ## [1.0.2] — 2026-12-12
 
 Versión de corrección, y la más importante de las tres. Arregla **ERR-051**: en producción, desde

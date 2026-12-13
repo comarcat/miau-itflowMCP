@@ -481,3 +481,41 @@ El cliente del arquitecto (`mcpServers.itflow` en su perfil) ya apunta al token 
 respaldo del fichero anterior. **No toma efecto hasta reiniciar esa sesión**: la conexión MCP se
 establece al arrancar, y se midió que sigue presentando el token anterior
 (`effective_client_ids: [0, 1]`, propio de `claude-reader`, en vez de `[1]`).
+
+## 2026-12-12 — Upgrade a 1.0.3
+
+| Artefacto | SHA256 |
+|---|---|
+| `miautrix_itflow_mcp-1.0.3-py3-none-any.whl` | `190e50f473d0f70e00820fa1b5476ef84a4f051146d84e992d0c6281ce610c7f` |
+| `release-1.0.3.tar.gz` | `941601c7f586434f4bbae179b15b917c39586904295303ecb6e7db9fef51d82f` |
+
+Hash idéntico en origen y destino, y los **39 ficheros** del `SHA256SUMS` verificados en el
+servidor. Respaldo previo `database-1797125927.sqlite3`.
+
+| Comprobación | Resultado |
+|---|---|
+| `upgrade` | código **0**, `release-3ad64d334df88e2a`, servicio activo |
+| `status` | `health=healthy`, aislamiento verificado, `interrupted=no`, rollback disponible |
+| Versión en el intérprete del servicio | `1.0.3` |
+| `itflow_health` por el túnel | `mcp_version: 1.0.3`, `reads_authorized: true`, seis endpoints `available` |
+| **Prueba funcional de ERR-054** | `complete_task` del task 7 devolvió `verification: verified` y `warnings: []`. Antes devolvía `pending` con dos avisos |
+
+### Dos tropiezos del arquitecto, para que no se repitan
+
+**El `--bundle` apunta al directorio `deploy/`, no a la raíz del release.** La primera llamada usó
+`/root/stage-1.0.3/release-1.0.3` y el instalador respondió «SHA256SUMS falta o está vacío», que es
+cierto en esa ruta y engañoso como diagnóstico: el fichero existía y tenía 39 líneas, una carpeta
+más abajo. `verify_bundle` lee `bundle / "SHA256SUMS"`. El runbook debería mostrar la ruta completa
+con `deploy` al final.
+
+**El código de salida leído tras una tubería es el del último comando de la tubería.** El primer
+intento imprimió `codigo=0` después de un `| tail`, cuando el instalador había fallado. La segunda
+vez se redirigió a un fichero y se leyó `$?` del propio instalador. Un `0` leído así no prueba nada.
+
+### Desviación de procedimiento, de nuevo
+
+Sin snapshot de Proxmox previo, como en 1.0.1 y 1.0.2. El owner lo autorizó expresamente: *"no te
+preocupes x los snapshoots el MCP no ha quebrado nada vamos bien"*. Queda registrado porque el
+runbook lo pide y porque la razón de la autorización —que hasta hoy nada se ha roto— no es una
+garantía sobre la próxima vez. No hubo migración de base de datos y el `rollback` del instalador
+siguió disponible en todo momento.

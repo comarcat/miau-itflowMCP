@@ -1,5 +1,60 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.0.3 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Corrección **recomendada para quien use tareas**.
+
+Las 26 herramientas, los endpoints y los contratos siguen iguales. No hay migración de base de
+datos y los clientes conectados no necesitan tocar nada.
+
+### Por qué actualizar
+
+En 1.0.0, 1.0.1 y 1.0.2, **`complete_task` nunca podía confirmar lo que escribía**. ITFlow
+responde una lectura con todos los escalares como cadenas —`ticket_reply_ticket_id` llega como
+`'9'`, no como `9`— y la verificación los comparaba contra enteros. Así que toda compleción
+correcta volvía con `verification: pending` y dos avisos de «ITFlow stored a different value».
+
+Lo que importa no es el aviso: es que **una discrepancia real se leía exactamente igual que una
+escritura correcta**. El instrumento que existe para medir no medía. Es la misma clase de defecto
+que el arnés de pruebas roto de la ronda 12 del instalador, y la misma clase que ERR-051.
+
+### Cómo se encontró, que es lo más útil de esta versión
+
+Los tres defectos aparecieron **usando el MCP para gestionar su propio desarrollo en ITFlow**:
+uno al escribir una migración de 1.5, uno al redactar los paquetes de trabajo, y este al cerrar
+las fases. Ninguno lo habría encontrado la batería de pruebas, y dos de ellos existían porque el
+doble de pruebas era más indulgente que ITFlow.
+
+Esa es la causa estructural que queda abierta y declarada: el fake guarda los identificadores como
+enteros donde ITFlow devuelve cadenas. Mientras eso siga así, hay sitios de la batería que miden
+con una regla que no existe en producción.
+
+### Qué trae
+
+| Cambio | Efecto |
+|---|---|
+| `_as_id` en la verificación de `complete_task` | una compleción correcta vuelve `verified` y sin avisos; una discrepancia real vuelve a distinguirse (ERR-054) |
+| Descripciones de `create_work_package` y `update_work_package` | ya no invitan a escribir un `MCP-REF` que el servidor borra (ERR-053) |
+| Prueba guardiana de las migraciones | una migración con un trigger o un `;` dentro de un literal falla nombrando el fichero, en vez de 340 pruebas en cascada (ERR-052) |
+
+### Lo que no cambia, y por qué
+
+El borrado silencioso de una referencia escrita por el llamante se queda igual. El arquitecto
+había recomendado añadir un aviso tras tropezar dos veces con el defecto; al medir el costo
+retiró la recomendación. El aviso no tiene canal, porque el borrado ocurre dentro de validadores
+de pydantic antes de que exista un resultado donde ponerlo. Y rechazar la llamada rompería un
+contrato deliberado, con pruebas propias que exigen que una llamada con una referencia del
+llamante tenga éxito con el texto limpio.
+
+### Verificación
+
+| Comprobación | Resultado |
+|---|---|
+| Pruebas | 1083 pasadas, 17 omitidas por ser propias de POSIX |
+| `ruff check` y `ruff format --check` | limpios, 87 ficheros |
+| `mypy --strict` | 23 ficheros, sin incidencias |
+| Regresión de ERR-054 | verificada borrando el arreglo: falla exactamente por este defecto |
+
 ## 1.0.2 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Corrección **recomendada para cualquier instalación**.
