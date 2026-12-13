@@ -4,6 +4,7 @@ import argparse
 import ast
 import contextlib
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -32,12 +34,14 @@ from deploy.mcp_deploy import (  # noqa: E402
     dispatch,
     isolation_paths,
     migrate_database,
+    migrate_legacy_configuration,
     parse_env,
     parser,
     prune_tls_generations,
     read_database_schema,
     release_unit,
     remove_legacy_tls_files,
+    rollback_plan,
     service_check,
     start_service,
     upgrade,
@@ -87,6 +91,190 @@ def test_env_parser_accepts_values_and_rejects_shell_syntax() -> None:
     }
     with pytest.raises(DeployError):
         parse_env(b"MCP_BIND=$(touch /tmp/no)\n")
+
+
+def test_installer_migrates_legacy_inputs_and_generates_secret_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deploy import mcp_deploy
+    from miautrix_itflow_mcp.storage.admin import decrypt_secret, secret_key_from_environment
+
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    state = tmp_path / "state"
+    db_path = state / "mcp.sqlite3"
+    identities = etc / "identities.toml"
+    token = "FAKE-installer-migration-token"
+    identities.write_text(
+        "[[identity]]\nname='legacy-reader'\nrole='reader'\n"
+        f"token_sha256='{hashlib.sha256(token.encode()).hexdigest()}'\nclient_ids=[0]\n",
+        encoding="utf-8",
+    )
+    identity_source = identities.read_bytes()
+    key_file = etc / "itflow-key"
+    key_file.write_text("FAKE-installer-api-key", encoding="utf-8")
+    key_source = key_file.read_bytes()
+    (etc / "server.env").write_text(
+        f"MCP_DB_PATH={db_path.as_posix()}\nMCP_IDENTITIES_FILE={identities.as_posix()}\n"
+        f"ITFLOW_API_KEY_FILE={key_file.as_posix()}\nITFLOW_BASE_URL=https://legacy.invalid\n"
+        "ITFLOW_HOST_HEADER=legacy.invalid\nMCP_STDIO_IDENTITY=legacy-reader\n"
+        "MCP_GUI_ENABLED=false\n",
+        encoding="utf-8",
+    )
+    (etc / "network.env").write_text(
+        "MCP_ALLOWED_CLIENT_IDS=0\nMCP_READ_ONLY=true\n", encoding="utf-8"
+    )
+    system = System(Paths(etc=etc, state=state))
+    calls: list[list[str]] = []
+    system.write = lambda path, data, _mode=0o644: path.write_bytes(data)  # type: ignore[method-assign]
+
+    def run(argv, *, env=None, **_kwargs):
+        calls.append(list(argv))
+        script = argv[-1]
+        source = f"import sys; sys.path.insert(0, {str(ROOT / 'src')!r});\n" + script
+        with patch.dict(os.environ, dict(env or {}), clear=True):
+            exec(compile(source, "migration-test", "exec"), {})  # noqa: S102 -- exercise installer script.
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    system.run = run  # type: ignore[method-assign]
+    release = tmp_path / "release"
+    release.mkdir()
+    monkeypatch.setattr(mcp_deploy, "USER", "fake-service-user")
+    migrate_legacy_configuration(system, release)
+
+    env_data = parse_env((etc / "server.env").read_bytes())
+    master = secret_key_from_environment(env_data["MCP_SECRET_KEY"])
+    assert len(master) == 32
+    assert (etc / "server.env").read_text().count("MCP_SECRET_KEY=") == 1
+    assert "# MCP 1.5: active value is in SQLite; retained seed: ITFLOW_BASE_URL=" in (
+        (etc / "server.env").read_text()
+    )
+    assert "# MCP 1.5: active value is in SQLite; retained seed: ITFLOW_HOST_HEADER=" in (
+        (etc / "server.env").read_text()
+    )
+    assert not identities.exists() and not key_file.exists()
+    assert Path(f"{identities}.migrated").is_file()
+    assert Path(f"{key_file}.migrated").is_file()
+    assert Path(f"{identities}.migrated").read_bytes() == identity_source
+    assert Path(f"{key_file}.migrated").read_bytes() == key_source
+    import sqlite3
+
+    with sqlite3.connect(db_path) as connection:
+        identity = connection.execute(
+            "SELECT token_sha256,client_ids_json FROM identities WHERE name='legacy-reader'"
+        ).fetchone()
+        envelope = connection.execute(
+            "SELECT algorithm,version,key_id,nonce,ciphertext FROM mcp_secrets "
+            "WHERE key='itflow_api_key' AND identity_name IS NULL"
+        ).fetchone()
+        settings = dict(connection.execute("SELECT key,value_json FROM mcp_settings"))
+        raw = db_path.read_bytes()
+    assert identity == (hashlib.sha256(token.encode()).hexdigest(), "[0]")
+    assert decrypt_secret(master, "itflow_api_key", "primary", tuple(envelope)) == (
+        "FAKE-installer-api-key"
+    )
+    assert b"FAKE-installer-api-key" not in raw
+    assert master not in raw
+    assert env_data["MCP_SECRET_KEY"].encode("ascii") not in raw
+    assert settings["read_only"] == "true"
+    assert json.loads(settings["itflow_base_url"]) == "https://legacy.invalid"
+    assert json.loads(settings["itflow_host_header"]) == "legacy.invalid"
+    boot_environment = parse_env((etc / "server.env").read_bytes())
+    boot_environment.update(parse_env((etc / "network.env").read_bytes()))
+    Path(f"{identities}.migrated").unlink()
+    Path(f"{key_file}.migrated").unlink()
+    with patch.dict(os.environ, boot_environment, clear=True):
+        from miautrix_itflow_mcp.__main__ import _legacy_import_complete, _settings_from_database
+
+        assert _legacy_import_complete(str(db_path))
+        active = _settings_from_database()
+    assert active.itflow_base_url == "https://legacy.invalid"
+    assert active.itflow_api_key.reveal() == "FAKE-installer-api-key"
+    output = capsys.readouterr()
+    assert "FAKE-installer-api-key" not in output.out + output.err
+    assert all("FAKE-installer-api-key" not in str(call) for call in calls)
+
+
+def test_secret_key_is_preserved_when_already_present() -> None:
+    from deploy.mcp_deploy import ensure_secret_key
+
+    encoded = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+    value, generated = ensure_secret_key(f"MCP_SECRET_KEY={encoded}\n".encode())
+    assert value == f"MCP_SECRET_KEY={encoded}\n".encode()
+    assert generated is False
+
+
+def test_rollback_refuses_a_pre_15_release_before_database_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deploy import mcp_deploy
+
+    base = tmp_path / "opt"
+    current = base / "current"
+    previous = base / "releases" / "release-0123456789abcdef"
+    current.mkdir(parents=True)
+    previous.mkdir(parents=True)
+    etc = tmp_path / "etc"
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir()
+    (deploy_dir / "rollback.json").write_text(
+        json.dumps({"previous": previous.name, "schema": 4}), encoding="utf-8"
+    )
+    system = System(Paths(base=base, etc=etc, deploy=deploy_dir))
+    monkeypatch.setattr(mcp_deploy, "bundle_schema", lambda release: 5 if release == current else 4)
+    monkeypatch.setattr(
+        mcp_deploy,
+        "database_helper",
+        lambda *_args, **_kwargs: pytest.fail("database restore planning must not run"),
+    )
+    with pytest.raises(DeployError, match=r"anterior a 1\.5\.0"):
+        rollback_plan(system, yes=True)
+
+
+def test_upgrade_does_not_activate_15_when_legacy_verification_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deploy import mcp_deploy
+
+    base = tmp_path / "opt"
+    current = base / "current"
+    current.mkdir(parents=True)
+    releases = base / "releases"
+    new = releases / "release-0123456789abcdef"
+    new.mkdir(parents=True)
+    system = System(Paths(base=base, etc=tmp_path / "etc", state=tmp_path / "state"))
+    activated: list[Path] = []
+    backups: list[bool] = []
+
+    def take_backup(*_args: Any) -> dict[str, object]:
+        backups.append(True)
+        return {"name": "saved.sqlite", "schema": 4, "sha256": "a" * 64}
+
+    monkeypatch.setattr(mcp_deploy, "require_root", lambda _system: None)
+    monkeypatch.setattr(mcp_deploy, "install", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(mcp_deploy, "verify_bundle", lambda _bundle: "digest")
+    monkeypatch.setattr(mcp_deploy, "release_name", lambda *_args: new.name)
+    monkeypatch.setattr(mcp_deploy, "bundle_schema", lambda _release: 5)
+    monkeypatch.setattr(mcp_deploy, "migrate_database", lambda *_args: None)
+    monkeypatch.setattr(
+        mcp_deploy,
+        "backup",
+        take_backup,
+    )
+    monkeypatch.setattr(
+        mcp_deploy,
+        "migrate_legacy_configuration",
+        lambda *_args: (_ for _ in ()).throw(DeployError("verification failed")),
+    )
+    monkeypatch.setattr(mcp_deploy, "restore_database", lambda *_args: None)
+    monkeypatch.setattr(mcp_deploy, "activate", lambda _system, release: activated.append(release))
+    monkeypatch.setattr(system, "active", lambda: False)
+    monkeypatch.setattr(system, "stop_and_drain", lambda *_args: None)
+    with pytest.raises(DeployError, match="verification failed"):
+        upgrade(system, tmp_path / "bundle", was_active=False)
+    assert backups == [True]
+    assert activated == [current]
+    assert new not in activated
 
 
 @pytest.mark.skipif(os.name == "nt", reason="deployment symlinks are POSIX paths")

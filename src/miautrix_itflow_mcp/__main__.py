@@ -9,6 +9,7 @@ import getpass
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -16,6 +17,7 @@ import signal
 import sqlite3
 import ssl
 import sys
+import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
@@ -103,8 +105,100 @@ def _environment_for_settings(settings: Settings, environment: Mapping[str, str]
 
 
 def _settings_from_database() -> Settings:
-    """Load process-owned settings after the identity file has been migrated."""
-    return load_settings(os.environ)
+    """Load active database-owned connection values after migration."""
+    database_path = os.environ.get("MCP_DB_PATH")
+    if not database_path:
+        raise ConfigError(["MCP_DB_PATH: required to load migrated settings."])
+    try:
+        connection = sqlite3.connect(f"{Path(database_path).resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            settings_rows = connection.execute(
+                "SELECT key,value_json FROM mcp_settings WHERE key IN "
+                "('legacy_import_complete','itflow_base_url','itflow_host_header')"
+            ).fetchall()
+            secret_row = connection.execute(
+                "SELECT algorithm,version,key_id,nonce,ciphertext FROM mcp_secrets "
+                "WHERE key='itflow_api_key' AND identity_name IS NULL"
+            ).fetchone()
+            identity_rows = connection.execute(
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
+                "FROM identities WHERE enabled=1 ORDER BY name"
+            ).fetchall()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        raise ConfigError(["MCP_DB_PATH: migrated settings could not be read."]) from None
+    try:
+        stored = {str(key): json.loads(value) for key, value in settings_rows}
+    except (TypeError, ValueError):
+        raise ConfigError(["MCP_DB_PATH: migrated connection settings are invalid."]) from None
+    if stored.get("legacy_import_complete") is None:
+        raise ConfigError(["MCP_IDENTITIES_FILE: one-way import is incomplete."])
+    if not isinstance(stored.get("itflow_base_url"), str) or not isinstance(
+        stored.get("itflow_host_header"), str
+    ):
+        raise ConfigError(["MCP_DB_PATH: migrated connection settings are invalid."])
+    if secret_row is None:
+        raise ConfigError(["MCP_SECRET_KEY: encrypted API key is missing from SQLite."])
+    from .storage.admin import decrypt_secret, secret_key_from_environment
+
+    master_key = secret_key_from_environment(os.environ.get("MCP_SECRET_KEY"))
+    api_key = decrypt_secret(master_key, "itflow_api_key", "primary", tuple(secret_row))
+    environment = _environment_for_bootstrap(os.environ, stored, api_key)
+    identity_value = environment.get("MCP_IDENTITIES_FILE")
+    if not identity_value:
+        raise ConfigError(["MCP_IDENTITIES_FILE: required to load migrated identities."])
+    identity_path = Path(identity_value)
+    if identity_path.is_file():
+        return load_settings(environment)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".toml",
+            prefix="mcp-identities-",
+            dir=Path(database_path).parent,
+            delete=False,
+        ) as identity_file:
+            temporary_path = Path(identity_file.name)
+            for row in identity_rows:
+                identity_file.write("[[identity]]\n")
+                identity_file.write(f"name = {json.dumps(row[0])}\n")
+                identity_file.write(f"role = {json.dumps(row[1])}\n")
+                identity_file.write(f"token_sha256 = {json.dumps(row[2])}\n")
+                identity_file.write(f"client_ids = {row[3]}\n")
+                if row[4] is not None:
+                    identity_file.write(f"project_ids = {row[4]}\n")
+                if row[5] is not None:
+                    identity_file.write(f"ticket_ids = {row[5]}\n")
+                identity_file.write("\n")
+        os.chmod(temporary_path, 0o600)
+        environment["MCP_IDENTITIES_FILE"] = str(temporary_path)
+        return load_settings(environment)
+    except OSError:
+        raise ConfigError(
+            ["MCP_IDENTITIES_FILE: migrated identities could not be loaded."]
+        ) from None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _legacy_import_complete(database_path: str) -> bool:
+    """Return whether SQLite records a fully verified legacy import."""
+    try:
+        uri = f"{Path(database_path).resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True)
+        try:
+            row = connection.execute(
+                "SELECT value_json FROM mcp_settings WHERE key='legacy_import_complete'"
+            ).fetchone()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        return False
+    return row is not None and row[0] == "true"
 
 
 def _environment_for_bootstrap(
@@ -112,6 +206,11 @@ def _environment_for_bootstrap(
 ) -> dict[str, str]:
     values = {key: value.strip() for key, value in environment.items()}
     values.pop("ITFLOW_API_KEY_FILE", None)
+    identity_path = values.get("MCP_IDENTITIES_FILE")
+    if identity_path and not Path(identity_path).is_file():
+        migrated_identity_path = Path(f"{identity_path}.migrated")
+        if migrated_identity_path.is_file():
+            values["MCP_IDENTITIES_FILE"] = str(migrated_identity_path)
     values["ITFLOW_API_KEY"] = api_key
     for env_name, db_name in (
         ("ITFLOW_BASE_URL", "itflow_base_url"),
@@ -520,7 +619,10 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
             elif import_state is not None and import_state[0] == "legacy_import_staged":
                 if not isinstance(identities_file, Path):
                     raise ConfigError(["MCP_IDENTITIES_FILE: required for import recovery."])
-                await admin.resume_import(identities_file, None)
+                api_key_path = os.environ.get("ITFLOW_API_KEY_FILE")
+                await admin.resume_import(
+                    identities_file, Path(api_key_path) if api_key_path else None
+                )
             if identities_file_exists or import_state is not None:
                 active_settings, identity_api_keys = await admin.runtime_generation(
                     settings, _environment_for_settings(settings, os.environ)
@@ -660,13 +762,7 @@ def main() -> int:
         settings = load_settings()
     except ConfigError as exc:
         database_path = os.environ.get("MCP_DB_PATH")
-        identities_path = os.environ.get("MCP_IDENTITIES_FILE")
-        migrated_sources = bool(
-            database_path
-            and Path(database_path).is_file()
-            and identities_path
-            and Path(f"{identities_path}.migrated").is_file()
-        )
+        migrated_sources = bool(database_path and _legacy_import_complete(database_path))
         if not migrated_sources:
             sys.stderr.write(f"{exc}\n")
             return 2

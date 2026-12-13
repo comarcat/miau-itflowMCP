@@ -151,14 +151,14 @@ class AdminStorage:
         )
         if marker is not None:
             return
-        await asyncio.to_thread(self._check_rename_targets, identities_path, None)
+        await asyncio.to_thread(self._check_rename_targets, identities_path, api_key_path)
         staged = await self.database.admin_read(
             lambda db: db.execute(
                 "SELECT value_json FROM mcp_settings WHERE key='legacy_import_staged'"
             ).fetchone()
         )
         if staged is not None:
-            await asyncio.to_thread(self._finish_renames, identities_path, None)
+            await asyncio.to_thread(self._finish_renames, identities_path, api_key_path)
             await self.database.admin_write(
                 lambda db: db.execute(
                     "INSERT INTO mcp_settings(key,value_json) "
@@ -170,7 +170,18 @@ class AdminStorage:
         identities, credentials, problems = validate_identity_mapping(identity_data)
         if problems:
             raise ConfigError(list(problems))
-        # The process API key remains process-owned. Legacy identities have no per-user key.
+        api_key = settings.itflow_api_key.reveal()
+        if api_key_path is not None:
+            try:
+                file_api_key = await asyncio.to_thread(
+                    lambda: api_key_path.read_text(encoding="utf-8").strip()
+                )
+            except (OSError, UnicodeDecodeError):
+                raise ConfigError(["ITFLOW_API_KEY_FILE: the file cannot be read."]) from None
+            if not secrets.compare_digest(file_api_key, api_key):
+                raise ConfigError(["ITFLOW_API_KEY_FILE: it differs from validated configuration."])
+            api_key = file_api_key
+        api_key_envelope = encrypt_secret(self.secret_key, "itflow_api_key", "primary", api_key)
         settings_rows = {
             "read_only": settings.read_only,
             "allowed_client_ids": sorted(settings.allowed_client_ids),
@@ -210,6 +221,11 @@ class AdminStorage:
                     "INSERT INTO mcp_settings(key,value_json) VALUES(?,?)",
                     (key, json.dumps(value, separators=(",", ":"))),
                 )
+            db.execute(
+                "INSERT INTO mcp_secrets(key,identity_name,algorithm,version,key_id,nonce,"
+                "ciphertext) VALUES('itflow_api_key',NULL,?,?,?,?,?)",
+                api_key_envelope,
+            )
             stored = db.execute(
                 "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
                 "FROM identities ORDER BY name"
@@ -231,12 +247,21 @@ class AdminStorage:
             )
             if sorted(tuple(row) for row in stored) != expected:
                 raise ConfigError(["MCP_IDENTITIES_FILE: imported identity verification failed."])
+            envelope_row = db.execute(
+                "SELECT algorithm,version,key_id,nonce,ciphertext FROM mcp_secrets "
+                "WHERE key='itflow_api_key' AND identity_name IS NULL"
+            ).fetchone()
+            if envelope_row is None or not secrets.compare_digest(
+                decrypt_secret(self.secret_key, "itflow_api_key", "primary", tuple(envelope_row)),
+                api_key,
+            ):
+                raise ConfigError(["ITFLOW_API_KEY_FILE: imported key verification failed."])
             db.execute(
                 "INSERT INTO mcp_settings(key,value_json) VALUES('legacy_import_staged','true')"
             )
 
         await self.database.admin_write(insert)
-        await asyncio.to_thread(self._finish_renames, identities_path, None)
+        await asyncio.to_thread(self._finish_renames, identities_path, api_key_path)
         await self.database.admin_write(
             lambda db: db.execute(
                 "INSERT INTO mcp_settings(key,value_json) VALUES('legacy_import_complete','true')"
@@ -259,7 +284,7 @@ class AdminStorage:
         )
         if staged is None:
             raise ConfigError(["MCP_IDENTITIES_FILE: one-way import has not been staged."])
-        await asyncio.to_thread(self._finish_renames, identities_path, None)
+        await asyncio.to_thread(self._finish_renames, identities_path, api_key_path)
         await self.database.admin_write(
             lambda db: db.execute(
                 "INSERT INTO mcp_settings(key,value_json) VALUES('legacy_import_complete','true')"
@@ -458,13 +483,14 @@ class AdminStorage:
         identity_api_keys: dict[str, str] = {}
         for row in secret_rows:
             key, identity_name = row[0], row[1]
-            if key == "itflow_api_key" and identity_name is None and api_key_override is None:
-                api_key = decrypt_secret(
-                    self.secret_key,
-                    "itflow_api_key",
-                    "primary",
-                    (row[2], row[3], row[4], row[5], row[6]),
-                )
+            if key == "itflow_api_key" and identity_name is None:
+                if api_key_override is None:
+                    api_key = decrypt_secret(
+                        self.secret_key,
+                        "itflow_api_key",
+                        "primary",
+                        (row[2], row[3], row[4], row[5], row[6]),
+                    )
                 continue
             if (
                 not isinstance(identity_name, str)
@@ -574,6 +600,33 @@ class AdminStorage:
             raise ConfigError(["MCP_SECRET_KEY: secret envelope cannot be decrypted."])
         row_key = identity_name if identity_name is not None else "primary"
         return decrypt_secret(self.secret_key, key, row_key, tuple(row[:5]))
+
+    async def health_sources(self) -> dict[str, str]:
+        """Report only whether effective connection values come from SQLite or the environment."""
+        sources = await self.database.admin_read(
+            lambda db: (
+                db.execute(
+                    "SELECT key FROM mcp_settings WHERE key IN "
+                    "('legacy_import_complete','itflow_base_url','itflow_host_header')"
+                ).fetchall(),
+                db.execute(
+                    "SELECT 1 FROM mcp_secrets WHERE key='itflow_api_key' AND identity_name IS NULL"
+                ).fetchone(),
+            )
+        )
+        setting_keys = {str(row[0]) for row in sources[0]}
+        migrated = "legacy_import_complete" in setting_keys
+        return {
+            "itflow_api_key_source": "mcp_secrets" if sources[1] is not None else "server.env",
+            "itflow_base_url_source": (
+                "mcp_settings" if migrated and "itflow_base_url" in setting_keys else "server.env"
+            ),
+            "itflow_host_header_source": (
+                "mcp_settings"
+                if migrated and "itflow_host_header" in setting_keys
+                else "server.env"
+            ),
+        }
 
     async def load_identity_api_keys(self) -> dict[str, str]:
         """Decrypt each configured identity key for one atomic runtime generation."""

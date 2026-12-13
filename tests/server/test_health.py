@@ -67,6 +67,7 @@ def _app(api: _Api, *, read_only: bool = True) -> AppContext:
             runner=_Runner(),
             identities=_Identities(),
             policy=_Policy(),
+            admin_storage=None,
         ),
     )
 
@@ -167,6 +168,32 @@ async def test_health_reports_configured_read_only_mode() -> None:
     async with Client(server) as client:
         result = await client.call_tool("itflow_health", {})
     assert result.structured_content["data"]["read_only"] is False
+
+
+@pytest.mark.anyio
+async def test_health_reports_active_sources_for_itflow_connection_values() -> None:
+    app = _app(_Api())
+    object.__setattr__(
+        app,
+        "admin_storage",
+        SimpleNamespace(
+            health_sources=lambda: _sources(),
+        ),
+    )
+    async with Client(create_server(app)) as client:
+        result = await client.call_tool("itflow_health", {})
+    data = result.structured_content["data"]
+    assert data["itflow_api_key_source"] == "mcp_secrets"
+    assert data["itflow_base_url_source"] == "mcp_settings"
+    assert data["itflow_host_header_source"] == "mcp_settings"
+
+
+async def _sources() -> dict[str, str]:
+    return {
+        "itflow_api_key_source": "mcp_secrets",
+        "itflow_base_url_source": "mcp_settings",
+        "itflow_host_header_source": "mcp_settings",
+    }
 
 
 @pytest.mark.anyio

@@ -449,7 +449,7 @@ async def test_g25_itflow_address_change_requires_a_reentered_key(tmp_path: Path
             },
             headers=_headers(csrf),
         )
-        assert changed.status_code == 200
+        assert changed.status_code == 200, changed.text
         assert runtime.current().itflow_base_url == "https://other.example.invalid"
         assert new_key not in changed.text
         stored = await admin.database.admin_read(

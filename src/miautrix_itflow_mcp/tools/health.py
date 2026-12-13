@@ -129,6 +129,16 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
         warnings: list[str] = []
         if all_denied:
             warnings.append(_ALL_READS_DENIED)
+        admin_storage = getattr(app, "admin_storage", None)
+        sources = (
+            await admin_storage.health_sources()
+            if admin_storage is not None
+            else {
+                "itflow_api_key_source": "server.env",
+                "itflow_base_url_source": "server.env",
+                "itflow_host_header_source": "server.env",
+            }
+        )
         return ReadOutcome.unscoped(
             "health",
             {
@@ -137,6 +147,7 @@ async def _health(app: AppContext, _args: _Args) -> ToolResult:
                 "mcp_version": __version__,
                 "transport": settings.transport,
                 "itflow_route": _itflow_route(settings.itflow_base_url),
+                **sources,
                 "read_only": settings.read_only,
                 "credentials_configured": getattr(settings, "itflow_decrypt_password", None)
                 is not None,

@@ -62,15 +62,32 @@ async def test_import_verifies_encrypts_and_renames_legacy_sources(tmp_path: Pat
         lambda: (
             not identities.exists()
             and Path(f"{identities}.migrated").is_file()
-            and key_file.is_file()
-            and not Path(f"{key_file}.migrated").exists()
+            and not key_file.exists()
+            and Path(f"{key_file}.migrated").is_file()
         )
     )
     assert renamed
     assert (await storage.load_identity_mapping())["identity"][0]["name"] == "fake-reader"
-    assert await asyncio.to_thread(
-        lambda: key_file.is_file() and not Path(f"{key_file}.migrated").exists()
+    assert await asyncio.to_thread(lambda: Path(f"{key_file}.migrated").is_file())
+    encrypted_key = await database.admin_read(
+        lambda db: db.execute(
+            "SELECT algorithm,version,key_id,nonce,ciphertext FROM mcp_secrets "
+            "WHERE key='itflow_api_key' AND identity_name IS NULL"
+        ).fetchone()
     )
+    assert encrypted_key is not None
+    assert (
+        decrypt_secret(
+            base64.b64decode(MASTER_KEY), "itflow_api_key", "primary", tuple(encrypted_key)
+        )
+        == FAKE_API_KEY
+    )
+    assert FAKE_API_KEY.encode() not in settings.db_path.read_bytes()
+    assert await storage.health_sources() == {
+        "itflow_api_key_source": "mcp_secrets",
+        "itflow_base_url_source": "mcp_settings",
+        "itflow_host_header_source": "mcp_settings",
+    }
     assert (await storage.load_settings_mapping())["allowed_client_ids"] == [0]
     await storage.store_identity_api_key("fake-reader", "FAKE-per-identity-key", "2027-01-31")
     assert (
@@ -98,7 +115,7 @@ async def test_import_verifies_encrypts_and_renames_legacy_sources(tmp_path: Pat
         assert FAKE_TOKEN.encode() not in raw_database
         assert b"FAKE-per-identity-key" not in raw_database
         assert connection.execute(
-            "SELECT identity_name,expires_at FROM mcp_secrets"
+            "SELECT identity_name,expires_at FROM mcp_secrets WHERE identity_name IS NOT NULL"
         ).fetchone() == ("fake-reader", "2027-01-31")
     await database.close()
 
@@ -156,7 +173,66 @@ async def test_failed_identity_verification_preserves_sources(
 
 
 @pytest.mark.anyio
-async def test_import_recovers_after_only_the_identity_file_was_renamed(
+async def test_corrupt_import_verification_rolls_back_and_keeps_sources(tmp_path: Path) -> None:
+    environment, identities, key_file = _legacy_inputs(tmp_path)
+    settings = load_settings(environment)
+    database = Database(settings.db_path)
+    await database.start()
+    await database.admin_write(
+        lambda db: db.execute(
+            "CREATE TRIGGER corrupt_imported_identity AFTER INSERT ON identities "
+            "BEGIN UPDATE identities SET token_sha256='wrong' WHERE name=NEW.name; END"
+        )
+    )
+    storage = AdminStorage(database, base64.b64decode(MASTER_KEY))
+    with pytest.raises(ConfigError, match="verification failed"):
+        await storage.import_legacy(settings, identities, key_file)
+    counts = await database.admin_read(
+        lambda db: (
+            db.execute("SELECT count(*) FROM identities").fetchone()[0],
+            db.execute("SELECT count(*) FROM mcp_secrets").fetchone()[0],
+            db.execute("SELECT count(*) FROM mcp_settings").fetchone()[0],
+        )
+    )
+    assert counts == (0, 0, 0)
+    assert identities.is_file() and key_file.is_file()
+    assert await asyncio.to_thread(
+        lambda: (
+            not Path(f"{identities}.migrated").exists()
+            and not Path(f"{key_file}.migrated").exists()
+        )
+    )
+    await database.close()
+
+
+@pytest.mark.anyio
+async def test_corrupt_imported_api_key_fails_verification_atomically(tmp_path: Path) -> None:
+    environment, identities, key_file = _legacy_inputs(tmp_path)
+    settings = load_settings(environment)
+    database = Database(settings.db_path)
+    await database.start()
+    await database.admin_write(
+        lambda db: db.execute(
+            "CREATE TRIGGER corrupt_imported_key AFTER INSERT ON mcp_secrets "
+            "BEGIN UPDATE mcp_secrets SET ciphertext=x'00' WHERE key=NEW.key; END"
+        )
+    )
+    storage = AdminStorage(database, base64.b64decode(MASTER_KEY))
+    with pytest.raises(ConfigError):
+        await storage.import_legacy(settings, identities, key_file)
+    assert await database.admin_read(
+        lambda db: (
+            db.execute("SELECT count(*) FROM identities").fetchone()[0],
+            db.execute("SELECT count(*) FROM mcp_secrets").fetchone()[0],
+            db.execute("SELECT count(*) FROM mcp_settings").fetchone()[0],
+        )
+    ) == (0, 0, 0)
+    assert identities.is_file() and key_file.is_file()
+    await database.close()
+
+
+@pytest.mark.anyio
+async def test_import_recovers_after_sources_were_renamed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     environment, identities, key_file = _legacy_inputs(tmp_path)
@@ -179,21 +255,14 @@ async def test_import_recovers_after_only_the_identity_file_was_renamed(
         await storage.import_legacy(settings, identities, key_file)
     monkeypatch.setattr(database, "admin_write", original_write)
     assert await asyncio.to_thread(
-        lambda: Path(f"{identities}.migrated").is_file() and key_file.is_file()
+        lambda: Path(f"{identities}.migrated").is_file() and Path(f"{key_file}.migrated").is_file()
     )
-    await database.close()
-    monkeypatch.setenv("MCP_SECRET_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
-    from miautrix_itflow_mcp.__main__ import _build_context
-
-    async with _build_context(load_settings(environment)):
-        pass
-    database = Database(settings.db_path)
-    await database.start()
+    await storage.resume_import(identities, key_file)
     assert await asyncio.to_thread(
         lambda: (
             Path(f"{identities}.migrated").is_file()
-            and key_file.is_file()
-            and not Path(f"{key_file}.migrated").exists()
+            and not key_file.exists()
+            and Path(f"{key_file}.migrated").is_file()
         )
     )
     complete = await database.admin_read(
