@@ -1314,3 +1314,36 @@ async def test_A03_request_approval_shared_mutation_suite(tmp_path: Path) -> Non
         approver=2,
     ) as kit:
         await run_mutation_suite(_approval_case(kit), kit)
+
+
+@pytest.mark.anyio
+async def test_A03_complete_task_confirms_when_itflow_answers_ids_as_strings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real ITFlow answers every scalar of a read as a string, and the fake answers ids as
+    ints, so the verifier compared ``'9'`` against ``9`` and warned on every correct
+    completion in production while every test passed (ERR-054). The measurement is the
+    whole point of the tool, so a verifier that can never confirm is worse than none.
+    """
+    async with ToolKit(tmp_path, role=Role.EXECUTOR, scopes={"client_ids": [17]}) as kit:
+        ticket = kit.fake.seed_ticket(ticket_client_id=17, ticket_project_id=None)
+        task = kit.fake.seed_task(task_ticket_id=ticket["ticket_id"], ticket_client_id=17)
+        create_reply = kit.fake._replies_create
+
+        def create_reply_with_string_ids(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+            response, status = create_reply(body)
+            row = kit.fake.rows["ticket_replies"][-1]
+            # Exactly what http://.../ticket_replies/read.php returns.
+            row["ticket_reply_ticket_id"] = str(row["ticket_reply_ticket_id"])
+            return response, status
+
+        monkeypatch.setattr(kit.fake, "_replies_create", create_reply_with_string_ids)
+        result = await kit.call(
+            "complete_task",
+            task_id=task["task_id"],
+            evidence="Evidence recorded with string identifiers upstream.",
+            operation_id="task-string-ids-00001",
+        )
+        assert result.ok
+        assert result.warnings == ()
+        assert result.verification is Verification.VERIFIED
