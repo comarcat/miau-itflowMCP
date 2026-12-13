@@ -1,6 +1,6 @@
 # Arquitectura y contratos de código
 
-Baseline de la tarea 0.2. Los módulos marcados **congelado** solo los cambia el arquitecto. Reglas de la API: [API-CONTRACT.md](API-CONTRACT.md). Seguridad: [SECURITY.md](SECURITY.md).
+Baseline de la tarea 0.2. Los módulos marcados **congelado** solo los cambia el arquitecto; la columna «Tarea» del punto 3 es autoría histórica y no asigna propiedad. Reglas de la API: [API-CONTRACT.md](API-CONTRACT.md). Seguridad: [SECURITY.md](SECURITY.md).
 
 ## 1. Plataforma
 
@@ -18,9 +18,28 @@ cliente MCP -> identidad -> permiso de herramienta -> preparar (lee ITFlow)
 
 Las lecturas siguen el mismo camino sin reserva ni POST. Ninguna herramienta llama a la API para escribir fuera del `OperationRunner`.
 
-## 3. Módulos y propietarios
+## 3. Módulos, y quién escribió cada uno
 
-| Ruta en `src/miautrix_itflow_mcp/` | Contenido | Tarea |
+**La columna «Tarea» es autoría histórica, no una cerradura.** Los números son tareas del plan de
+construcción original —0.2, 1.1, 1.2, 1.3, 2.x— y **no** versiones del producto; «Codex A/B/C/D» son
+los workers que escribieron cada módulo entonces. Un worker de hoy puede modificar cualquiera de
+estas filas sin pedir permiso por esta tabla.
+
+Escrito así porque la tabla frenó a un worker de la ronda 3 de la versión 1.5: leyó que `server.py`
+pertenecía a «1.3 Codex C» y `storage/` a «1.2 Codex B», entendió que eran versiones y que los
+módulos estaban asignados, y paró a preguntar antes de implementar. Leyó bien; el documento engañaba.
+
+**La única cerradura viva es la palabra «congelado»**, y solo alcanza a la primera fila. En esos
+módulos un worker puede *añadir* —un campo opcional con valor por defecto, una variable conocida
+nueva, un miembro de enum— y debe nombrar en su reporte cada fichero congelado que tocó. No puede
+cambiar la semántica de lo que ya existe: renombrar, cambiar un tipo, cambiar un valor por defecto o
+alterar una validación. Para eso, pregunta al arquitecto.
+
+`policy.py` no está congelado y aun así se trata con más cuidado que lo que está: el bloque del
+alcance restringido arregla un fallo de seguridad medido en producción (ERR-058) y tiene pruebas que
+lo fijan. No se toca sin decirlo.
+
+| Ruta en `src/miautrix_itflow_mcp/` | Contenido | Tarea que lo escribió |
 |---|---|---|
 | `errors.py`, `models.py`, `entities.py`, `endpoints.py`, `ports.py`, `config.py`, `text.py` | Contratos | 0.2, **congelado** |
 | `client.py` | `HttpxITFlowApi` | 1.1 Codex A |
