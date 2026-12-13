@@ -96,6 +96,25 @@ OptionalStr = Annotated[str | None, BeforeValidator(_nullable_str)]
 """String where an empty value means None."""
 
 
+def as_itflow_id(value: Any) -> int | None:
+    """Parse an ITFlow identifier, which a read answers as a string (ERR-054).
+
+    Lives here, and not beside the comparison that needs it, because the same helper was
+    written twice in two tool modules for the same defect class. A third copy is how the
+    class comes back: compare an ITFlow id through this, or through a parsed entity.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def _reference(prefix: Any, number: Any) -> str | None:
     if number is None or number == "":
         return None

@@ -10,7 +10,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 
 from ..endpoints import ReadEndpoint, WriteEndpoint
-from ..entities import Project, Reply, Task, Ticket
+from ..entities import Project, Reply, Task, Ticket, as_itflow_id
 from ..errors import AppError, ErrorCode
 from ..models import OperationId, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, Step, VerifiedEntity, WriteResult
@@ -850,7 +850,7 @@ async def _resolution_blockers(
 ) -> tuple[list[dict[str, Any]], bool]:
     blockers: list[dict[str, Any]] = []
     hidden = False
-    contact_id = _as_id(raw.get("ticket_contact_id"))
+    contact_id = as_itflow_id(raw.get("ticket_contact_id"))
     if ticket.has_contact is not False:
         blockers.append({"type": "contact", **({"id": contact_id} if contact_id else {})})
     task_rows = await app.api.read_all(
@@ -874,20 +874,6 @@ async def _resolution_blockers(
                     {"type": "approval", "id": approval.approval_id, "task_id": task.task_id}
                 )
     return blockers, hidden
-
-
-def _as_id(value: Any) -> int | None:
-    """Parse an ITFlow identifier, which read responses encode as strings."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        try:
-            return int(value.strip())
-        except ValueError:
-            return None
-    return None
 
 
 async def _resolve_work_package(app: AppContext, args: _ResolveArgs) -> ToolResult:

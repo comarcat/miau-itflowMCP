@@ -4,6 +4,20 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.1.2] — 2026-12-12
+
+### Corregido
+- Los bloqueadores de `resolve_work_package` devolvían el id del contacto como cadena (`"44"`),
+  así que comparar ese id contra un entero no casaba nunca. Ahora es un entero (ERR-056).
+
+### Interno, y es lo importante de esta versión
+- El doble de pruebas devuelve ahora **cadenas** en los escalares de toda lectura, incluidos los
+  valores anidados, que es lo que hace ITFlow. Esa indulgencia del doble es la causa común de
+  ERR-051 y de ERR-054, los dos encontrados a mano en producción y no por la suite. ERR-056 lo
+  encontró el doble el mismo día que cambió, sin buscarlo.
+- `as_itflow_id` vive ahora en `entities.py`. El mismo parser estaba escrito dos veces, en
+  `tasks.py` y en `tickets.py`, por el mismo defecto.
+
 ## [1.1.1] — 2026-12-12
 
 Versión de corrección de texto, sin cambio de comportamiento.

@@ -11,7 +11,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from ..endpoints import ReadEndpoint, WriteEndpoint
-from ..entities import Approval, Project, Task, Ticket
+from ..entities import Approval, Project, Task, Ticket, as_itflow_id
 from ..errors import AppError, ErrorCode
 from ..models import Identity, OperationId, Scope, ToolName, ToolResult
 from ..ports import AppContext, Plan, ReadOutcome, ScopedItem, Step, VerifiedEntity
@@ -357,20 +357,6 @@ async def _create_task(app: AppContext, args: _CreateTask) -> ToolResult:
     )
 
 
-def _as_id(value: Any) -> int | None:
-    """Parse an ITFlow identifier, which a read answers as a string (ERR-054)."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        try:
-            return int(value.strip())
-        except ValueError:
-            return None
-    return None
-
-
 def _task_differences(task: Task, body: Mapping[str, Any]) -> tuple[str, ...]:
     mapping = {
         "task_name": task.task_name,
@@ -525,8 +511,8 @@ async def _complete_task(app: AppContext, args: _CompleteTask) -> ToolResult:
                 "ticket_reply": note_body["ticket_reply"],
             }
             actual = {
-                "ticket_id": _as_id(note.get("ticket_reply_ticket_id")),
-                "client_id": _as_id(note.get("ticket_client_id")),
+                "ticket_id": as_itflow_id(note.get("ticket_reply_ticket_id")),
+                "client_id": as_itflow_id(note.get("ticket_client_id")),
                 "ticket_reply_type": note.get("ticket_reply_type"),
                 "ticket_reply": note.get("ticket_reply"),
             }
