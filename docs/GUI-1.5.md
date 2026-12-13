@@ -176,7 +176,18 @@ Conviene no mezclarlas, porque el panel administra las dos:
 | Lo administra | otro administrador, desde el menú | cualquier administrador |
 
 El menú de usuarios hace lo que el owner pidió: listarlos, cambiar el correo de contacto,
-restablecer la contraseña y rotar las keys. Reglas que no se negocian:
+restablecer la contraseña, rotar las keys y **ver su auditoría** —último inicio de sesión correcto y
+último intento fallido con fecha y dirección, intentos acumulados y bloqueo, cuándo se restableció
+la contraseña y qué administrador lo hizo, cuándo se creó el usuario y por quién, y cuántas sesiones
+tiene activas ahora (D-61)—. Reglas que no se negocian:
+
+- **El panel no crea usuarios administradores**, ni ahora ni más adelante (D-60). El único camino de
+  provisión es el subcomando `admin-create` del instalador, que es lo que la sección 10 ya decía.
+  Crear un administrador es la acción con la que un panel comprometido se multiplica, y dejarla
+  fuera no cuesta nada: para el TLS y para `MCP_SECRET_KEY` ya hay que entrar por SSH.
+- El contador de intentos y las sesiones viven **en memoria**, y la pantalla lo dice. Lo que se
+  persiste es el último intento fallido, no el contador. Mostrar un contador persistente sería
+  fingir una persistencia que el diseño rechazó a propósito.
 
 - **Nunca se muestra una contraseña ni una huella existente.** Restablecer es poner una nueva.
 - **Un administrador no puede borrarse a sí mismo**, ni dejar el sistema con cero administradores.
