@@ -1,0 +1,66 @@
+Resultados de las pruebas — Miautrix ITFlow MCP 1.6.0
+Ejecutado por el arquitecto el 2026-12-13 en Windows Server 2025, Python 3.13.
+Commit: 2c2cdcec89e28c6ce89fe63409f1f4966fce6c1b
+El codigo de salida se lee del propio comando, nunca de una tuberia.
+
+================ pytest ================
+....................................                                     [ 73%]
+tests\runner\test_warnings.py .......................                    [ 75%]
+tests\server\test_cli.py .....                                           [ 75%]
+tests\server\test_compatibility.py ........                              [ 76%]
+tests\server\test_health.py .......................                      [ 78%]
+tests\server\test_http.py .............                                  [ 79%]
+tests\server\test_runtime.py .....................s....ss                [ 81%]
+tests\server\test_runtime_generations.py ...                             [ 82%]
+tests\server\test_sources.py ..........                                  [ 82%]
+tests\server\test_stdio.py .                                             [ 82%]
+tests\server\test_tools.py .....                                         [ 83%]
+tests\server\test_wheel.py .                                             [ 83%]
+tests\server\test_wiring.py ......                                       [ 83%]
+tests\storage\test_admin.py ..........                                   [ 84%]
+tests\storage\test_database.py .....................                     [ 86%]
+tests\tasks\test_tasks.py ........................................       [ 89%]
+tests\tickets\test_tickets.py .......................................... [ 93%]
+..                                                                       [ 93%]
+tests\tickets\test_toolkit_suites.py ..                                  [ 93%]
+tests\toolkit_selftest\test_toolkit.py ................................. [ 96%]
+..........................................                               [100%]
+
+=========================== short test summary info ===========================
+SKIPPED [1] tests\contracts\test_config.py:141: POSIX permissions
+SKIPPED [1] tests\contracts\test_config.py:360: POSIX permissions
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:280: deployment symlinks are POSIX paths
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:349: deployment symlinks are POSIX paths
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:402: deployment symlinks are POSIX paths
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:468: deployment symlinks are POSIX paths
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:489: secure unlink uses POSIX directory descriptors
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:503: secure unlink uses POSIX directory descriptors
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:533: secure unlink uses POSIX directory descriptors
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:581: TLS generations use POSIX symlinks
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:654: TLS generations use POSIX symlinks
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:772: server isolation paths are POSIX paths
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:1113: deployment symlinks are POSIX paths
+SKIPPED [1] tests\deploy\test_mcp_deploy.py:1191: release scripts use POSIX shebangs
+SKIPPED [1] tests\server\test_runtime.py:423: Windows CTRL_BREAK is not reliably delivered a second time to subprocesses
+SKIPPED [2] tests\server\test_runtime.py:566: This test exercises POSIX SIGTERM and SIGINT handling.
+================ 1180 passed, 17 skipped in 221.30s (0:03:41) =================
+PYTEST_EXIT=0
+
+================ ruff check ================
+All checks passed!
+RUFF_EXIT=0
+
+================ ruff format --check ================
+98 files already formatted
+FMT_EXIT=0
+
+================ mypy --strict ================
+Success: no issues found in 27 source files
+MYPY_EXIT=0
+
+================ Nota sobre las 17 omitidas ================
+Las 17 pruebas omitidas lo son por el sistema operativo de esta maquina, no por estar rotas:
+rutas y enlaces POSIX, senales SIGTERM/SIGINT y shebangs. En el LXC Linux de produccion esas
+mismas pruebas si corren. Una omision que SI deberia preocupar a quien revise es distinta y
+esta documentada aparte: tests/panel/test_panel_ui.py se omite en silencio si Node.js no esta
+instalado, y en esta corrida NO se omitio.
