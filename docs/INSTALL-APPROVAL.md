@@ -482,6 +482,47 @@ respaldo del fichero anterior. **No toma efecto hasta reiniciar esa sesión**: l
 establece al arrancar, y se midió que sigue presentando el token anterior
 (`effective_client_ids: [0, 1]`, propio de `claude-reader`, en vez de `[1]`).
 
+## 2026-12-12 — Upgrade a 1.1.0 y a 1.1.1
+
+Autorizacion del owner: respondio **«Si, instalala ahora»** a la pregunta de si instalaba 1.1.0 en
+10.11.1.30. La 1.1.1 salio de un defecto que se vio **despues** de instalar 1.1.0 (ERR-055: la
+descripcion de `phase_id` decia que el servidor no puede listar las fases) y se instalo en la misma
+sesion, por ser solo texto y sin cambio de comportamiento.
+
+| Artefacto | SHA256 |
+|---|---|
+| `miautrix_itflow_mcp-1.1.0-py3-none-any.whl` | `a7ba6786cae90259af4c862f276952649698032ecad041ef9c9343fdda2728a3` |
+| `miautrix_itflow_mcp-1.1.1-py3-none-any.whl` | `92fdb06dc362cf2fcafb53a29fb16335320b75db72a5daf8632e7fde82267e00` |
+
+Los dos hashes se compararon en origen y en destino, y coincidieron antes de ejecutar el
+instalador. Los bundles traian los 39 ficheros del `SHA256SUMS`. Respaldo previo de 1.1.0:
+`database-1797128539.sqlite3`.
+
+| Comprobacion | 1.1.0 | 1.1.1 |
+|---|---|---|
+| `upgrade` | codigo **0**, `release-88e692de7ebc9795`, servicio activo | codigo **0**, `release-db3dffa9ae697473`, servicio activo |
+| `status` | `health=healthy`, aislamiento verificado, `interrupted=no`, rollback disponible | igual |
+| Version en el interprete del servicio | `1.1.0` | `1.1.1` |
+| `itflow_health` desde la sesion del arquitecto | — | `mcp_version: 1.1.1`, `reads_authorized: true`, seis endpoints `available` |
+
+### Prueba funcional de 1.1 en produccion
+
+`get_project(1)` devolvio las **tres fases** que el owner habia creado a mano, con sus nombres,
+su numero y sus cuentas de tickets: «Definicion y Version 1.0» cerrada el 2026-12-12 con 141194
+segundos, «Soporte 1.X y Pruebas» con tres tickets abiertos y «Desarrollo 1.5 GUI y Mejoras» con
+uno. Despues, `update_work_package(ticket_id=10, phase_id=2)` devolvio
+`verification: verified` y `ticket_project_phase_id: 2`. Es la primera vez que el MCP coloca un
+ticket en una fase, y lo hizo sobre su propio paquete de trabajo.
+
+El codigo de salida se leyo de un fichero, no de una tuberia, por lo aprendido en 1.0.3.
+
+### Desviacion de procedimiento
+
+Sin snapshot de Proxmox previo, como en 1.0.1, 1.0.2 y 1.0.3, con la autorizacion expresa del
+owner del 2026-12-12. Se anota igual: ninguna version ha roto nada, y eso no es una garantia sobre
+la siguiente. No hubo migracion de base de datos en ninguno de los dos upgrades y el `rollback`
+del instalador siguio disponible.
+
 ## 2026-12-12 — Upgrade a 1.0.3
 
 | Artefacto | SHA256 |
