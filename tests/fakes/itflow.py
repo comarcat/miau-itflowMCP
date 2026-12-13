@@ -1,6 +1,6 @@
 """Stateful fake for the ITFlow 26.12.9 MCP endpoint allowlist.
 
-Known approximations: invoice, fill-ins, category and phase; reply status
+Known approximations: invoice, fill-ins and category; reply status
 corner cases; 405/401 order; key in the body; truncation; flat 403. Behavior
 comments cite the read-only ITFlow source tree.
 """
@@ -824,7 +824,6 @@ class FakeITFlow:
                 "ticket_vendor_id",
                 "ticket_vendor_ticket_number",
                 "ticket_vendor_ticket_id",
-                "ticket_project_phase_id",
                 "ticket_category",
                 "ticket_ccs",
                 "ticket_template_fill_ins",
@@ -835,7 +834,6 @@ class FakeITFlow:
                 "ticket_vendor_id",
                 "ticket_vendor_ticket_number",
                 "ticket_vendor_ticket_id",
-                "ticket_project_phase_id",
                 "ticket_category",
                 "ticket_invoice_id",
             },
@@ -1083,6 +1081,15 @@ class FakeITFlow:
             f"{row.get('project_number', row.get('project_id'))}"
         )
 
+    def _phase_for(self, phase_id: int, project_id: int) -> bool:
+        # tickets/ticket_model.php:117-134 accepts ticket_project_phase_id and requires the
+        # phase to belong to the ticket's project; 0 removes it.
+        return any(
+            _intval(x.get("project_phase_id")) == phase_id
+            and _intval(x.get("project_phase_project_id")) == project_id
+            for x in self.rows["project_phases"]
+        )
+
     def _tickets_create(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
         # tickets/create.php:115-148 stores ticket_client_id and generates ticket_url_key;
         # lines 189-190 add ticket_reference and ticket_url at the response top level.
@@ -1115,6 +1122,12 @@ class FakeITFlow:
             return self._fail(
                 f"ticket_project_id {project} isn't one of the client's projects "
                 "or an internal one.",
+                400,
+            )
+        phase = _intval(b.get("ticket_project_phase_id", 0))
+        if phase and not self._phase_for(phase, project):
+            return self._fail(
+                f"ticket_project_phase_id {phase} isn't one of the project's phases.",
                 400,
             )
         status = _intval(b.get("ticket_status", 0))
@@ -1163,6 +1176,7 @@ class FakeITFlow:
                 "ticket_closed_at": None,
                 "ticket_assigned_to": assigned,
                 "ticket_billable": _intval(b.get("ticket_billable", 0)) if cid else 0,
+                "ticket_project_phase_id": phase,
             },
         )
         # tickets/create.php notification needs ticket_notify/contact;
@@ -1194,6 +1208,7 @@ class FakeITFlow:
             "ticket_priority",
             "ticket_assigned_to",
             "ticket_project_id",
+            "ticket_project_phase_id",
         )
         fields = {key: value for key, value in fields.items() if value is not None}
         # ticket_model.php appends <br>; invalid priority is silently ignored on update.
@@ -1225,6 +1240,15 @@ class FakeITFlow:
                     400,
                 )
             fields["ticket_project_id"] = project_id
+        if "ticket_project_phase_id" in fields:
+            phase_id = _intval(fields["ticket_project_phase_id"])
+            owner = _intval(fields.get("ticket_project_id", row.get("ticket_project_id", 0)))
+            if phase_id and not self._phase_for(phase_id, owner):
+                return self._fail(
+                    f"ticket_project_phase_id {phase_id} isn't one of the project's phases.",
+                    400,
+                )
+            fields["ticket_project_phase_id"] = phase_id
         fields = {k: v for k, v in fields.items() if row.get(k) != v}
         if not fields:
             return self._fail(UPDATE_FAILURE)

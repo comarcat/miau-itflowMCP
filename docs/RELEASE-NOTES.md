@@ -1,5 +1,40 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.1.0 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Versión **menor**: añade campos, no cambia ninguno.
+
+Las 26 herramientas y los endpoints siguen iguales. No hay migración de base de datos, no hay
+variables nuevas de entorno y ninguna llamada que funcionara antes cambia de comportamiento.
+
+### Qué cambia para quien lo usa
+
+Los proyectos de ITFlow se organizan en fases. Hasta ahora había que crear el paquete de trabajo
+y moverlo a su fase a mano en la interfaz, porque el MCP no leía ni escribía fases.
+
+- `get_project` devuelve ahora `phases` con el id, el número, el nombre, las fechas, el
+  presupuesto de horas, el cierre y las cuentas de tickets de cada fase. Ese `project_phase_id`
+  es el valor que toman las herramientas de paquete de trabajo.
+- `create_work_package` acepta `phase_id`: el ticket nace en la fase.
+- `update_work_package` acepta `phase_id`: mueve el ticket de fase, y `0` lo saca de todas.
+
+Las fases son de solo lectura. El MCP no crea, renombra, reordena ni cierra una fase, porque
+ITFlow no expone ninguna escritura de fases: eso se sigue haciendo en su interfaz.
+
+### Límites que conviene conocer
+
+- Si la fase no pertenece al proyecto, **ITFlow** rechaza la petición y no escribe nada: la
+  respuesta es `upstream_rejected` con `verification: not_applicable`. El MCP no reenvía el
+  mensaje de ITFlow, así que la pista está en el `phase_id` que se mandó.
+- Cuando el llamante no tiene permiso para ver todos los tickets del proyecto, cada fase conserva
+  su id y su nombre pero no sus cuentas, igual que ya ocurría con `stats` del proyecto.
+- `get_project_status` sigue siendo la vista compacta y no incluye fases.
+
+### Actualización
+
+Igual que cualquier versión: `mcp_deploy.py upgrade --bundle <release>/deploy`. Sin migración y
+con reversión disponible.
+
 ## 1.0.3 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Corrección **recomendada para quien use tareas**.

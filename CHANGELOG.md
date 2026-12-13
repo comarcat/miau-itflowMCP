@@ -4,6 +4,36 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.1.0] — 2026-12-12
+
+Fases de proyecto. ITFlow organiza los tickets de un proyecto en fases, se crean en su interfaz y
+no tienen endpoint propio, pero **la lectura del proyecto ya las devolvía** y nuestra entidad las
+descartaba. Ahora se leen, y un paquete de trabajo se puede crear o mover directamente en su fase,
+sin tocar la interfaz.
+
+### Añadido
+- `get_project` devuelve `phases`: `project_phase_id`, número, nombre, fechas, horas de
+  presupuesto, cierre y las cuentas de tickets de la fase. Son de **solo lectura**: el MCP no crea,
+  renombra, reordena ni borra una fase, porque ITFlow no expone ninguna escritura de fases.
+  Cuando el llamante no ve todos los tickets del proyecto, la fase conserva su id y su nombre pero
+  pierde sus cuentas, por la misma razón por la que ya se oculta `stats`.
+- `create_work_package` y `update_work_package` aceptan `phase_id`. En la actualización, `0` saca
+  al ticket de su fase; omitirlo deja la fase que tenga. La verificación compara la fase como un
+  campo más, así que una fase que ITFlow no guardara aparecería como `phase_id: ITFlow stored a
+  different value`.
+- La fase viaja en las lecturas que ya existían: `get_ticket` y `list_project_tickets` incluyen
+  `ticket_project_phase_id`.
+
+### Notas de contrato
+- El MCP **no valida** que la fase pertenezca al proyecto: ITFlow ya lo hace y rechaza la petición
+  sin escribir nada, y replicarlo exigiría una lista de fases que puede cambiar entre la lectura y
+  la escritura. Una fase ajena al proyecto devuelve `upstream_rejected` con
+  `verification: not_applicable`; el mensaje concreto de ITFlow no se reenvía, como en cualquier
+  otro rechazo de escritura.
+- El doble de pruebas marcaba `ticket_project_phase_id` como «no modelado» en las escrituras de
+  ticket. Ahora lo modela, con la validación de pertenencia de `tickets/ticket_model.php:117-134`,
+  que es lo que permite probar el rechazo.
+
 ## [1.0.3] — 2026-12-12
 
 Versión de corrección. Los tres defectos que arregla los encontró **usar el MCP para gestionar su

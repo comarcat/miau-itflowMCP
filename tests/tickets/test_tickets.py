@@ -1014,3 +1014,80 @@ async def test_invalid_ticket_values_fail_before_upstream_request(tmp_path):
         assert not invalid.ok and invalid.error
         assert invalid.error.code is ErrorCode.INVALID_INPUT
         assert len(kit.fake.requests) == baseline
+
+
+@pytest.mark.anyio
+async def test_A03_work_package_is_created_in_a_phase_and_can_be_moved_out(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        kit.fake.seed_client(client_id=17)
+        project = kit.fake.seed_project(project_id=71, project_client_id=17)
+        for phase_id, name in ((1, "Definition"), (2, "Build")):
+            kit.fake.seed(
+                "project_phases",
+                project_phase_id=phase_id,
+                project_phase_project_id=project["project_id"],
+                project_phase_name=name,
+            )
+
+        created = await kit.call(
+            "create_work_package",
+            project_id=project["project_id"],
+            subject="Phased work",
+            details="Body",
+            operation_id="phase-create-000001",
+            phase_id=1,
+        )
+
+        assert created.ok and created.data
+        assert created.verification is Verification.VERIFIED
+        assert created.data["ticket_project_phase_id"] == 1
+        post = next(row for row in kit.fake.requests if row["method"] == "POST")
+        assert post["body"]["ticket_project_phase_id"] == 1
+
+        moved = await kit.call(
+            "update_work_package",
+            ticket_id=created.data["ticket_id"],
+            operation_id="phase-update-000001",
+            phase_id=2,
+        )
+        assert moved.ok and moved.data
+        assert moved.verification is Verification.VERIFIED
+        assert moved.data["ticket_project_phase_id"] == 2
+
+        cleared = await kit.call(
+            "update_work_package",
+            ticket_id=created.data["ticket_id"],
+            operation_id="phase-update-000002",
+            phase_id=0,
+        )
+        assert cleared.ok and cleared.data
+        assert cleared.verification is Verification.VERIFIED
+        assert cleared.data["ticket_project_phase_id"] is None
+
+
+@pytest.mark.anyio
+async def test_A03_a_phase_of_another_project_is_refused_without_writing(tmp_path):
+    async with ToolKit(tmp_path, role="orchestrator") as kit:
+        kit.fake.seed_client(client_id=17)
+        project = kit.fake.seed_project(project_id=71, project_client_id=17)
+        other = kit.fake.seed_project(project_id=72, project_client_id=17)
+        kit.fake.seed(
+            "project_phases",
+            project_phase_id=5,
+            project_phase_project_id=other["project_id"],
+            project_phase_name="Elsewhere",
+        )
+
+        refused = await kit.call(
+            "create_work_package",
+            project_id=project["project_id"],
+            subject="Wrong phase",
+            details="Body",
+            operation_id="phase-refusal-00001",
+            phase_id=5,
+        )
+
+        assert not refused.ok and refused.error is not None
+        assert refused.error.code is ErrorCode.UPSTREAM_REJECTED
+        assert refused.verification is Verification.NOT_APPLICABLE
+        assert kit.fake.rows["tickets"] == []

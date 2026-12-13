@@ -155,6 +155,52 @@ class ProjectStats(_Entity):
     last_activity: Date = None
 
 
+class ProjectPhaseStats(_Entity):
+    """Numbers ITFlow computes for one phase.
+
+    ITFlow counts only tickets per phase, so the task and activity figures of
+    ``ProjectStats`` are absent here rather than zero.
+    """
+
+    tickets: int = 0
+    open: int = 0
+    done: int = 0
+    overdue: int = 0
+    seconds: int = 0
+    billable_seconds: int = 0
+    unbilled_seconds: int = 0
+
+
+class ProjectPhase(_Entity):
+    """A phase of a project (``phases`` in ``projects/read.php?project_id``).
+
+    Phases are created and ordered in the ITFlow UI; there is no phases endpoint, so the
+    MCP can read them here but never write them. ``project_phase_id`` is what
+    ``create_work_package`` and ``update_work_package`` take as ``phase_id``.
+    """
+
+    project_phase_id: int
+    project_phase_number: int | None = None
+    project_phase_name: str = ""
+    project_phase_start: Date = None
+    project_phase_due: Date = None
+    project_phase_budget_hours: float | None = None
+    project_phase_completed_at: Date = None
+    stats: ProjectPhaseStats | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        if row.get("project_phase_budget_hours") in ("", None):
+            row["project_phase_budget_hours"] = None
+        if row.get("project_phase_name") is None:
+            row["project_phase_name"] = ""
+        return row
+
+
 class Ticket(_Entity):
     """A ticket (``tickets/read.php``) or a ticket embedded in a project.
 
@@ -224,8 +270,7 @@ class Ticket(_Entity):
 class Project(_Entity):
     """A project (``projects/read.php``).
 
-    ``tickets`` and ``stats`` are present only when read by ``project_id``.
-    Phases are not exposed.
+    ``tickets``, ``phases`` and ``stats`` are present only when read by ``project_id``.
     """
 
     project_id: int
@@ -243,6 +288,7 @@ class Project(_Entity):
     project_completed_at: Date = None
     project_archived_at: Date = None
     tickets: tuple[Ticket, ...] = ()
+    phases: tuple[ProjectPhase, ...] = ()
     stats: ProjectStats | None = None
 
     @model_validator(mode="before")

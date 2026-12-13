@@ -98,7 +98,7 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - Los nombres de estado solo llegan al consultar por `ticket_id`.
 - Devuelve `ticket_url_key`, que da acceso al ticket sin iniciar sesión: **el MCP debe eliminarlo siempre**.
 
-**`tickets/create.php`** — `ticket_subject`*, `ticket_details`, `client_id`, `ticket_project_id`, `ticket_priority` (`Low`, `Medium`, `High`, `Urgent`), `ticket_assigned_to`, `ticket_billable` (0), `ticket_status`, `ticket_notify`
+**`tickets/create.php`** — `ticket_subject`*, `ticket_details`, `client_id`, `ticket_project_id`, `ticket_priority` (`Low`, `Medium`, `High`, `Urgent`), `ticket_assigned_to`, `ticket_billable` (0), `ticket_status`, `ticket_notify`, `ticket_project_phase_id`
 - La respuesta añade `ticket_reference` y `ticket_url`. **`ticket_url` da acceso al ticket sin iniciar sesión: el MCP debe eliminarlo.**
 - Sin `ticket_notify` no envía correos, SMS ni notificaciones, tampoco al asignado. **El MCP nunca envía este campo.**
 - En tickets de cliente asigna el contacto principal si no se indica uno.
@@ -106,12 +106,14 @@ Todos existen en 26.12.9. La columna 26.09.3 se conserva como referencia de vers
 - Una prioridad inválida se convierte en `Medium` sin avisar: el MCP valida antes.
 - Un `ticket_assigned_to` desconocido o inactivo se guarda como 0 (sin asignar) sin avisar, también en `update`: el MCP lo comprueba releyendo.
 - Devuelve 400 con `ticket_status` 4, 5, inactivo o desconocido.
+- `ticket_project_phase_id` debe ser una fase del proyecto del ticket (`tickets/ticket_model.php:117-134`); si no, devuelve 400 sin escribir. `0` significa sin fase. No hay endpoint de fases: se leen en `projects/read.php?project_id`.
 
-**`tickets/update.php`** — `ticket_id`*, `client_id`*, y `ticket_subject`, `ticket_details`, `ticket_priority`, `ticket_assigned_to`, `ticket_project_id`. Conserva.
+**`tickets/update.php`** — `ticket_id`*, `client_id`*, y `ticket_subject`, `ticket_details`, `ticket_priority`, `ticket_assigned_to`, `ticket_project_id`, `ticket_project_phase_id`. Conserva.
 - No cambia el estado. No modifica tickets cerrados.
 - Reenviar `ticket_details` añade un `<br>` cada vez: enviarlo solo si cambia.
 - Un contacto, activo o proveedor inválido borra el campo. El MCP no expone esos campos.
 - Si ningún valor cambia puede responder `success: "False"`: el MCP comprueba releyendo.
+- `ticket_project_phase_id` se valida igual que en `create`; omitido conserva la fase, `0` la quita.
 
 **`tickets/resolve.php`** — `ticket_id`*, `client_id`*
 - **ITFlow no comprueba tareas abiertas ni aprobaciones pendientes.** Esa comprobación es del MCP.
