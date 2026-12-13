@@ -520,6 +520,27 @@ Y un detalle que el runbook antes no decía: la configuración de red **no está
 en `/etc/miautrix-itflow-mcp/network.env`, que la unidad carga después y que por tanto gana. Validar
 solo `server.env` valida una configuración que el servicio no usa.
 
+### Crear el primer administrador del panel
+
+**El servicio tiene que estar detenido.** La base lleva un `flock` exclusivo durante toda la vida del
+proceso, asi que con el servicio activo `admin-create` falla con «Administrator could not be created
+safely» (ERR-062). La secuencia completa, en una sola sesion de SSH:
+
+```bash
+sudo systemctl stop miautrix-itflow-mcp.service
+sudo python3 -I /opt/miautrix-itflow-mcp/current/mcp_deploy.py admin-create <usuario> <correo>
+sudo systemctl start miautrix-itflow-mcp.service
+sudo python3 -I /opt/miautrix-itflow-mcp/current/mcp_deploy.py status
+```
+
+Pide la contrasena dos veces por terminal. **Minimo 16 caracteres**, y las dos entradas tienen que
+coincidir exactamente; si no, responde «Administrator could not be created: invalid input» sin decir
+cual de las dos cosas fallo (ERR-061). No la acepta por argumento, no la imprime y no queda en el
+historial del shell. Durante esos segundos el MCP no responde: Claude Code y Codex veran la conexion
+caida y se recuperan solos al arrancar.
+
+Los cambios de contrasena posteriores si se hacen desde el panel. Solo el primero necesita SSH.
+
 ### Lo que sigue exigiendo SSH, y no se hace desde el panel
 
 TLS, puerto, dirección de escucha, `MCP_SECRET_KEY` y la creación del primer administrador
