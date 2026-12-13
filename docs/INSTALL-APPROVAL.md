@@ -720,3 +720,52 @@ descifrado. Encenderlas es una decision del owner que sigue abierta.
 
 Ninguna. Es el primer upgrade de este proyecto sin desviaciones: snapshot tomada, sumas verificadas
 en destino, y comprobacion posterior con `status` y con mediciones propias.
+
+---
+
+## 2026-12-13 — Encendido del panel en produccion
+
+**Aprobacion del owner:** «enciende el panel».
+
+Cambio: una sola linea, `MCP_GUI_ENABLED=true` en `server.env`. `check` valido la configuracion con
+salida 0, reinicio con salida 0, y `status` despues: servicio activo, `health=healthy`, aislamiento
+verificado, sin interrupciones.
+
+| Ruta | Antes (panel apagado) | Ahora |
+|---|---|---|
+| `/` | 404 | **303** (redirige a `/login`) |
+| `/login` | 404 | **200** |
+| `/logout` | 404 | **303** |
+| `/api/users` | 404 | **401** |
+| `/api/session` | 404 | **401** |
+| `/static/panel.css` | 404 | **200** |
+| `/healthz` | 200 | **200**, sin cambio |
+
+**La puerta del MCP no se movio:** `itflow_health` sigue respondiendo con version 1.5.0, lecturas
+autorizadas y los seis endpoints `available`, despues de encender el panel.
+
+### La invariante de las dos puertas, medida en produccion
+
+| Prueba | Resultado |
+|---|---|
+| Cabecera `Authorization: Bearer` contra `/api/users` | **401** — un token del MCP no abre el panel |
+| Cookie de sesion fabricada contra `/api/users` | **401** — la firma no se puede falsificar |
+| `POST /login` sin token CSRF | **403**, rechazado antes de mirar credencial alguna |
+
+### Cero administradores, y eso es lo correcto
+
+`admin_users` tiene **0 filas**. Nadie puede entrar al panel todavia, ni el owner ni un atacante que
+llegue a `/login`. **No hay contrasena por defecto y no la puede poner el agente**: el primer
+administrador lo crea el owner por SSH con `admin-create`, que pide la contrasena por terminal y no
+la acepta por argumento ni la imprime. El agente no la conoce en ningun momento, que es la razon de
+que esa provision viva en el instalador y no en el panel (D-60).
+
+### Higiene
+
+La copia temporal de `server.env` que se tomo antes del cambio se borro en cuanto el cambio quedo
+verificado, porque contenia `MCP_SECRET_KEY` y el diseno prohibe dejar copias de material de clave.
+
+### Desviacion de procedimiento
+
+Sin snapshot previa a este cambio. Es una linea de configuracion reversible editando el mismo
+fichero y reiniciando, no una migracion, asi que la snapshot del upgrade sigue sirviendo.
