@@ -746,6 +746,24 @@ def main() -> int:
             sys.stderr.write(f"{message}\n")
             return 2
         except (ConfigError, OSError, RuntimeError, sqlite3.Error) as exc:
+            # ERR-062: one process per database is a deliberate design choice, so
+            # admin-create cannot open a database the running service already holds.
+            # Saying only "could not be created safely" costs the one person who is
+            # allowed to run this an afternoon, and denies an attacker nothing: the
+            # command already requires root on the machine.
+            if (
+                isinstance(exc, RuntimeError)
+                and str(exc) == "The database is already in use by another instance."
+            ):
+                sys.stderr.write(
+                    "The service is holding the database, so no administrator can be "
+                    "created while it runs.\n"
+                    "Stop it, create the administrator, and start it again:\n"
+                    "  systemctl stop miautrix-itflow-mcp.service\n"
+                    "  <this command>\n"
+                    "  systemctl start miautrix-itflow-mcp.service\n"
+                )
+                return 2
             sys.stderr.write(
                 f"{exc}\n"
                 if isinstance(exc, ConfigError)

@@ -213,3 +213,33 @@ def test_admin_create_names_password_confirmation_failure_without_echo_or_length
     assert second not in output.out + output.err
     assert str(len(first)) not in output.out + output.err
     assert str(len(second)) not in output.out + output.err
+
+
+def test_admin_create_names_the_running_service_when_the_database_is_locked(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """ERR-062: the lock message must tell root to stop the service first."""
+    database_path = tmp_path / "locked.sqlite3"
+    asyncio.run(_create_schema(database_path))
+    monkeypatch.setenv("MCP_DB_PATH", str(database_path))
+    monkeypatch.setenv("MCP_SECRET_KEY", SECRET)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["miautrix-itflow-mcp", "admin-create", "locked-admin", "admin@example.test"],
+    )
+    password = "fake-password-long-enough-here"
+    monkeypatch.setattr("sys.stdin", StringIO(password + "\n"))
+
+    async def refuse(self) -> None:
+        raise RuntimeError("The database is already in use by another instance.")
+
+    monkeypatch.setattr(Database, "start", refuse)
+
+    assert main() == 2
+    output = capsys.readouterr()
+    combined = output.out + output.err
+    assert "while it runs" in output.err
+    assert "systemctl stop miautrix-itflow-mcp.service" in output.err
+    assert "systemctl start miautrix-itflow-mcp.service" in output.err
+    assert "Administrator could not be created safely." not in output.err
+    assert password not in combined

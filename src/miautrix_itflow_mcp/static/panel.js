@@ -3,6 +3,9 @@
   const status = document.querySelector("#status");
   const loginForm = document.querySelector('form[action="/login"]');
   if (loginForm) {
+    // ERR-064: the sign-in page has #error, not #status. Writing the failure to
+    // #status threw on null and left the page looking as if nothing happened.
+    const loginError = document.querySelector("#error");
     loginForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const data = new URLSearchParams(new FormData(event.currentTarget));
@@ -12,7 +15,7 @@
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
       });
       if (response.ok) location.assign("/");
-      else showStatus("Sign-in failed.");
+      else if (loginError) loginError.textContent = "Sign-in failed.";
     });
     return;
   }

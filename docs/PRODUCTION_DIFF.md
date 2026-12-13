@@ -1,12 +1,14 @@
-# Diferencias entre 1.5.0 (instalada) y 1.6.0 (sin instalar)
+# Diferencias entre 1.5.0 (instalada) y 1.6.1 (sin instalar)
 
 | | |
 |---|---|
 | En produccion hoy | **1.5.0**, instalada el 2026-12-13 |
-| En `main`, empaquetada y verificada | **1.6.0** |
+| En `main`, empaquetada y verificada | **1.6.1**, bundle `dist/release-1.6.1`, 39/39 hashes `OK` con salida 0 |
+| **1.6.0** | **no se instala**: lleva ERR-064, una regresion del propio 1.6.0 |
 | Cambio de esquema de base | **ninguno**. `user_version` sigue en 5 |
 | Migracion de datos | **ninguna**. Ya corrio al instalar 1.5.0 |
-| Dependencias | **sin cambios**. El conjunto de `uv.lock` es identico |
+| Dependencias de **produccion** | **sin cambios**. El wheel y el bundle dependen solo de `[project.dependencies]`, que no se toco |
+| Dependencias de **desarrollo** | se anade `playwright` (y `greenlet`, su transitiva) para las pruebas en navegador. **No entra en el wheel ni en el bundle**, comprobado: el bundle lleva los mismos 39 ficheros |
 | Riesgo del upgrade | normal: solo cambia el release. Sigue sin haber rollback por D-36 |
 
 ## Lo que cambia para quien usa el sistema
@@ -30,10 +32,21 @@ MCP, ningun argumento y ningun endpoint de ITFlow. Las 26 herramientas activas s
   cualquier `rollback` por debajo de 1.5.
 - **ERR-061**: `admin-create` aplanaba cualquier fallo a «invalid input», dejando a quien ya es root
   sin saber si fue la longitud de la contrasena o que las dos entradas no coincidian.
+- **ERR-062**: `admin-create` con el servicio activo decia solo «could not be created safely». Ahora
+  nombra la causa y da los tres comandos.
+
+**Panel, corregido en 1.6.1:**
+
+- **ERR-064**: en 1.6.0 una contrasena equivocada dejaba la pagina de ingreso **muda** y lanzaba una
+  excepcion en el navegador. Encontrado por la primera prueba en navegador real. Si se hubiera
+  instalado 1.6.0, el sintoma habria sido indistinguible de ERR-063 para quien lo sufriera.
 
 ## Lo que NO cambia, y conviene decirlo
 
-- ERR-062 sigue abierto: `admin-create` sigue exigiendo el servicio detenido.
+- `admin-create` **sigue exigiendo el servicio detenido**. Lo que cambia es que ahora lo dice; el
+  requisito es consecuencia de un proceso por base de datos y se queda.
+- **Nadie ha ejercitado la recuperacion desde snapshot.** Movido a 2.0 por D-65.
+- **El panel expuesto sigue con una sola puerta.** La segunda barrera se movio a 2.0 por D-65.
 - S-22 y S-23 siguen abiertos.
 - Las herramientas de credenciales siguen inertes.
 - El certificado sigue emitido hasta 2041.

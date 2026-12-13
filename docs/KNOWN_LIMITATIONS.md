@@ -1,4 +1,4 @@
-# Limitaciones conocidas — 1.6.0
+# Limitaciones conocidas — 1.6.1
 
 Lo que el sistema **no** puede hacer hoy. Separado en lo que es deliberado y lo que es deuda,
 porque un revisor pierde el tiempo si no sabe cual es cual.
@@ -21,13 +21,13 @@ porque un revisor pierde el tiempo si no sabe cual es cual.
 | Limitacion | Impacto | Estado |
 |---|---|---|
 | El alcance de credenciales es **por cliente y nada mas fino** | Una identidad de solo lectura ve los metadatos de todas las credenciales de su cliente | S-22 abierto. Hoy inerte porque la funcion no esta configurada |
-| Detras del tunel, el bloqueo por direccion **no distingue atacantes** | El contador de 5 intentos es global en lugar de por origen; la auditoria registra el tunel | S-23. El bloqueo por usuario si funciona. Mitigacion: Cloudflare Access |
-| `admin-create` exige el **servicio detenido** y su mensaje no lo dice | Unos minutos perdidos por quien no lea el runbook | ERR-062 abierto |
+| Detras del tunel, el bloqueo por direccion **no distingue atacantes**, y el panel expuesto tiene **una sola puerta** | El contador de 5 intentos es global en lugar de por origen; la auditoria registra el tunel | S-23 abierto. El bloqueo por usuario si funciona. La segunda barrera se movio a 2.0 por D-65, con Cloudflare Access como opcion probable |
+| `admin-create` exige el **servicio detenido** | Ninguno hoy: el mensaje nombra la causa y da los tres comandos | ERR-062 cerrado en 1.6.1. El requisito sigue, por ser un proceso por base |
 | El nombre de la identidad MCP **no llega a ITFlow** | Toda escritura aparece firmada por el usuario dueno de la API key. La atribucion por agente vive solo en la auditoria del MCP | Previsto: una API key de ITFlow por identidad, ya soportada en la base y sin cuentas creadas |
 | **Un solo administrador del panel** | Si el owner pierde el acceso no hay segunda persona, y no hay recuperacion por correo | Decision pendiente |
-| Las pruebas de interfaz corren contra un **DOM falso** y se omiten sin Node | Pueden pasar con la pagina real rota | Mitigado a mano: los 27 identificadores existen en `index.html` |
-| El **estado del registro de defectos esta obsoleto** | Una docena de entradas dice «en correccion» para rondas que ya pasaron | Pendiente de un repaso entrada por entrada |
-| La **aceptacion A01-A18 nunca se rellano** | El sistema funciona en produccion sin aceptacion escrita | `docs/UAT-CHECKLIST.md` casi vacio |
+| Las pruebas en navegador real necesitan **Chromium**, que `uv sync` no descarga | Sin el, seis pruebas se omiten y RG16 queda con un hueco | Declarado, no escondido: la omision nombra `uv run playwright install chromium`. El arnes de DOM falso sigue, y ya se sabe que no basta: dejo pasar ERR-064 |
+| Nadie ha ejercitado la **recuperacion desde snapshot** con reconciliacion | Si hay que volver atras, no sabemos si el procedimiento funciona | Movido a 2.0 por D-65, decision del owner. Es la brecha de riesgo mas grande que queda |
+| La aceptacion A01-A18 esta **completa en simulacion y casi vacia en produccion** | 18 de 18 simuladas, **2 de 18 medidas contra el ITFlow real**; G5 se salto y G6 sigue sin firmar | Reconciliado en `docs/UAT-CHECKLIST.md` el 2026-12-13. Levantar la mitad de produccion exige ventanas del owner |
 
 ## Limites operativos medidos
 

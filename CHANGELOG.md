@@ -4,6 +4,46 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.6.1] — 2026-12-13
+
+Versión de **parche** que cierra 1.6.x contra el roadmap de producto 2.0 (D-64). No añade ninguna
+herramienta MCP, no cambia el esquema de base y no cambia nada para Claude Code ni Codex.
+
+**1.6.0 no debe instalarse**: lleva ERR-064.
+
+### Corregido
+- **ERR-064**: en 1.6.0 una contraseña equivocada dejaba la página de ingreso **muda**. La
+  reescritura de `panel.js` mandó el mensaje a `#status`, que solo existe en el tablero, mientras
+  que `login.html` tiene `#error`; el navegador lanzaba `Cannot set properties of null`. Es una
+  regresión que 1.6.0 introdujo y que habría salido a producción. **La encontró la primera prueba en
+  navegador real**, no una lectura del código.
+- **ERR-062**: `admin-create` ya no esconde que el servicio tiene la base tomada. Nombra la causa y
+  da los tres comandos —parar, crear, arrancar—. Negarle el detalle a quien ya es root en la máquina
+  no le quita nada a un atacante y le cuesta una tarde a la única persona autorizada.
+
+### Añadido
+- **Seis pruebas en navegador real** (`tests/panel/test_panel_browser.py`): levantan la aplicación
+  real en un oyente real y la manejan con Chromium. Cubren ingreso correcto y fallido, las
+  propiedades de la cookie tal como las reporta el navegador, la rejilla de auditoría con su
+  búsqueda, el token que se muestra una vez, y el cierre de sesión. El arnés de DOM falso se queda,
+  ahora sabiendo lo que no puede ver.
+- **Trazabilidad ejecutable de los 30 criterios del panel**
+  (`tests/panel/test_gui_criteria_traceability.py`): mapea G01–G30 a las pruebas que los miden y
+  comprueba que cada una existe, así que el mapa no puede quedarse obsoleto en silencio.
+- `playwright` como dependencia **solo de desarrollo**. No entra en el wheel ni en el bundle.
+
+### Cambiado
+- **Registro de defectos reconciliado**: las 11 entradas que seguían diciendo «en corrección» o
+  «encargado en la ronda 7/8/9/10» se verificaron contra el código una por una, cada una con su
+  línea citada. Ninguna entrada conserva el estado de una ronda pasada.
+- **`docs/UAT-CHECKLIST.md` reescrito para que no afirme de más**: ocho casillas estaban marcadas
+  con la línea de evidencia en blanco. Ahora cada criterio separa la mitad de simulación de la de
+  producción. El recuento honesto es 18 de 18 simuladas y **2 de 18 medidas contra ITFlow real**,
+  con G5 saltado y G6 sin firmar.
+- El roadmap de producto hasta 2.0 queda adoptado en `docs/ROADMAP-2.0.md` (D-64), y dos
+  entregables de 1.6.x —el ensayo de recuperación y la segunda barrera del panel— se mueven a 2.0
+  por decisión del owner (D-65).
+
 ## [1.6.0] — 2026-12-13
 
 Versión **menor** sobre la línea 1.5, que sigue sin rollback. Construye las pantallas que 1.5.0

@@ -406,6 +406,12 @@ En `d743705` (ronda 4): `pytest` 1168 aprobadas y 17 omitidas con salida 0. En `
 `pytest` **1175 aprobadas y 17 omitidas** con salida 0, `ruff check` 0, `ruff format --check` 0 con
 97 ficheros, `mypy --strict` 0 sobre 27 ficheros.
 
+> **Trazabilidad completa desde el 2026-12-13.** La tabla de abajo cubria quince de los treinta
+> criterios. Los treinta viven ahora en `tests/panel/test_gui_criteria_traceability.py`, que
+> ademas **comprueba que cada prueba citada existe**, de modo que renombrar o borrar una rompe la
+> suite en vez de dejar una tabla mintiendo. Para saber que prueba mide G17, basta
+> `grep G17 tests/`.
+
 | ID | Prueba que lo mide |
 |---|---|
 | G07 | `test_g07_identity_token_is_returned_once_and_never_audited` — comprueba la huella, y que el token no está en `admin_audit`, ni en cinco respuestas posteriores, ni en los registros, **ni su longitud** |
