@@ -1724,9 +1724,7 @@ def _pick(source: dict[str, Any], *keys: str) -> dict[str, Any]:
 def _stringify_read_rows(payload: dict[str, Any]) -> dict[str, Any]:
     """Match ITFlow's string representation for every scalar in read entities."""
     result = deepcopy(payload)
-    if isinstance(result.get("count"), (int, float)) and not isinstance(
-        result.get("count"), bool
-    ):
+    if isinstance(result.get("count"), (int, float)) and not isinstance(result.get("count"), bool):
         result["count"] = str(result["count"])
     rows = result.get("data")
     if isinstance(rows, list):
