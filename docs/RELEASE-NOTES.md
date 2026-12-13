@@ -1,5 +1,16 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.1.1 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Corrección de **texto**: ninguna llamada cambia de comportamiento.
+
+La descripción del parámetro `phase_id` afirmaba que el servidor no puede listar las fases. Puede:
+`get_project` las devuelve desde 1.1.0. Quien leyera solo esa frase podía concluir que tenía que
+sacar los ids de la interfaz de ITFlow. Ahora las dos descripciones remiten a `get_project` y
+dicen que las fases no se escriben desde el MCP.
+
+Actualizar es opcional si ya se sabe de dónde salen los ids.
+
 ## 1.1.0 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Versión **menor**: añade campos, no cambia ninguno.

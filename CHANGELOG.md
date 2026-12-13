@@ -4,6 +4,16 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.1.1] — 2026-12-12
+
+Versión de corrección de texto, sin cambio de comportamiento.
+
+### Corregido
+- La descripción del campo `phase_id` decía «the server cannot list phases», que es falso desde
+  1.1.0: `get_project` las devuelve. La misma llamada se contradecía, porque la descripción de la
+  herramienta ya remitía a `get_project`. Las dos descripciones ahora dicen dónde se leen las
+  fases y que no se escriben desde el MCP (ERR-055, misma clase que ERR-053).
+
 ## [1.1.0] — 2026-12-12
 
 Fases de proyecto. ITFlow organiza los tickets de un proyecto en fases, se crean en su interfaz y

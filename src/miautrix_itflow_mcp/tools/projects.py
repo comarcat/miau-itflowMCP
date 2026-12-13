@@ -749,7 +749,7 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         description=(
             f"Read one project, its ITFlow statistics and its phases; use "
             f"list_project_tickets for tickets. Phases are read-only here and are created in "
-            f"the ITFlow UI; their IDs are what the work-package tools take as phase_id. "
+            f"the ITFlow UI; this is where the work-package tools' phase_id values come from. "
             f"{common}"
         ),
         destructive=False,

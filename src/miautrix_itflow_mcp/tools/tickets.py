@@ -79,9 +79,9 @@ class _CreateWorkPackageArgs(_Args):
             ge=0,
             description=(
                 "Optional project phase ID for the ticket; 0 means no phase. "
-                "The phase must already exist and belong to this project: the server "
-                "cannot list phases, so ITFlow decides, and a phase from another project "
-                "is rejected without writing anything."
+                "Read the project's phases with get_project; they are created in the ITFlow "
+                "UI and cannot be written here. A phase that belongs to another project is "
+                "rejected by ITFlow without writing anything."
             ),
         ),
     ]
@@ -130,9 +130,9 @@ class _UpdateWorkPackageArgs(_Args):
             ge=0,
             description=(
                 "Replacement project phase ID; use 0 to remove the ticket from its phase. "
-                "The phase must already exist and belong to the ticket's project: the server "
-                "cannot list phases, so ITFlow decides, and a phase from another project "
-                "is rejected without writing anything."
+                "Read the project's phases with get_project; they are created in the ITFlow "
+                "UI and cannot be written here. A phase that belongs to another project is "
+                "rejected by ITFlow without writing anything."
             ),
         ),
     ]
