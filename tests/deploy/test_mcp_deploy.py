@@ -1147,6 +1147,47 @@ def test_status_reports_a_missing_rollback_backup(
     assert "rollback-target-backup=missing\n" in capsys.readouterr().out
 
 
+def test_status_reports_15_backup_as_forensic_only_without_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = Paths(
+        base=tmp_path / "opt",
+        etc=tmp_path / "etc",
+        state=tmp_path / "state",
+        deploy=tmp_path / "deploy",
+        unit=tmp_path / "unit.service",
+    )
+    current = paths.base / "current"
+    previous = paths.base / "releases" / "release-0123456789abcdef"
+    current.mkdir(parents=True)
+    previous.mkdir(parents=True)
+    paths.etc.mkdir()
+    paths.deploy.mkdir()
+    (paths.deploy / "rollback.json").write_text(
+        json.dumps({"backup": "backup.sqlite3", "previous": previous.name}), encoding="utf-8"
+    )
+    system = System(paths)
+    monkeypatch.setattr(system, "active", lambda: False)
+    system.run = lambda argv, **_kwargs: subprocess.CompletedProcess(  # type: ignore[method-assign]
+        argv, 0, b"", b""
+    )
+    monkeypatch.setattr(
+        "deploy.mcp_deploy.bundle_schema", lambda release: 5 if release == current else 4
+    )
+    monkeypatch.setattr(
+        "deploy.mcp_deploy.database_helper",
+        lambda *_args, **_kwargs: {"backups": ["backup.sqlite3"]},
+    )
+
+    from deploy.mcp_deploy import status
+
+    status(system)
+
+    output = capsys.readouterr().out
+    assert "rollback=unavailable-before-1.5\n" in output
+    assert "rollback-target-backup=available-forensic-only\n" in output
+
+
 @pytest.mark.skipif(os.name == "nt", reason="release scripts use POSIX shebangs")
 def test_venv_console_scripts_use_the_stable_current_path(tmp_path: Path) -> None:
     paths = Paths(base=tmp_path / "opt")

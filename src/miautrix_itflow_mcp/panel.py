@@ -640,9 +640,18 @@ class Panel:
             return error
         if session is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if request.method == "GET" and "search" in request.query_params:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
         try:
             offset = max(0, int(request.query_params.get("offset", "0")))
             limit = min(100, max(1, int(request.query_params.get("limit", "50"))))
+            if request.method == "POST":
+                body = await request.json()
+                search = body.get("search", "") if isinstance(body, dict) else None
+            else:
+                search = ""
+            if not isinstance(search, str) or len(search) > 200:
+                raise ValueError
         except ValueError:
             return JSONResponse({"error": "invalid request"}, status_code=400)
         source = request.client.host if request.client else "unknown"
@@ -652,26 +661,84 @@ class Panel:
             source,
             json.dumps({"limit": limit, "offset": offset}, separators=(",", ":")),
         )
+        pattern = "%" + search.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        admin_columns = ("CAST(id AS TEXT)", "timestamp", "actor", "action", "source")
+        operation_columns = (
+            "CAST(id AS TEXT)",
+            "timestamp",
+            "identity",
+            "tool",
+            "operation_id",
+            "CAST(client_id AS TEXT)",
+            "CAST(project_id AS TEXT)",
+            "CAST(ticket_id AS TEXT)",
+            "CAST(entity_id AS TEXT)",
+            "outcome",
+            "error_code",
+            "correlation_id",
+            "CAST(duration_ms AS TEXT)",
+        )
+        admin_parameters = (search, *([pattern] * len(admin_columns)), limit, offset)
+        operation_parameters = (search, *([pattern] * len(operation_columns)), limit, offset)
+        admin_count_parameters = (search, *([pattern] * len(admin_columns)))
+        operation_count_parameters = (search, *([pattern] * len(operation_columns)))
         page = await self.admin.database.admin_read(
             lambda db: {
                 "admin": [
                     dict(row)
                     for row in db.execute(
-                        "SELECT id,timestamp,actor,action,source,detail_json FROM admin_audit "
+                        "SELECT id,timestamp,actor,action,source,detail_json "
+                        "FROM admin_audit WHERE "
+                        "(? = '' OR CAST(id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR timestamp LIKE ? ESCAPE '!' OR actor LIKE ? ESCAPE '!' "
+                        "OR action LIKE ? ESCAPE '!' OR source LIKE ? ESCAPE '!') "
                         "ORDER BY id DESC LIMIT ? OFFSET ?",
-                        (limit, offset),
+                        admin_parameters,
                     ).fetchall()
                 ],
                 "operations": [
                     dict(row)
                     for row in db.execute(
                         "SELECT id,timestamp,identity,tool,operation_id,client_id,project_id,"
-                        "ticket_id,"
-                        "entity_id,outcome,error_code,correlation_id,duration_ms FROM audit "
+                        "ticket_id,entity_id,outcome,error_code,correlation_id,duration_ms "
+                        "FROM audit "
+                        "WHERE (? = '' OR CAST(id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR timestamp LIKE ? ESCAPE '!' OR identity LIKE ? ESCAPE '!' "
+                        "OR tool LIKE ? ESCAPE '!' OR operation_id LIKE ? ESCAPE '!' "
+                        "OR CAST(client_id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR CAST(project_id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR CAST(ticket_id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR CAST(entity_id AS TEXT) LIKE ? ESCAPE '!' OR outcome LIKE ? ESCAPE '!' "
+                        "OR error_code LIKE ? ESCAPE '!' OR correlation_id LIKE ? ESCAPE '!' "
+                        "OR CAST(duration_ms AS TEXT) LIKE ? ESCAPE '!') "
                         "ORDER BY id DESC LIMIT ? OFFSET ?",
-                        (limit, offset),
+                        operation_parameters,
                     ).fetchall()
                 ],
+                "page": {
+                    "limit": limit,
+                    "offset": offset,
+                    "admin_total": db.execute(
+                        "SELECT count(*) FROM admin_audit WHERE (? = '' OR "
+                        "CAST(id AS TEXT) LIKE ? ESCAPE '!' OR timestamp LIKE ? ESCAPE '!' "
+                        "OR actor LIKE ? ESCAPE '!' OR action LIKE ? ESCAPE '!' "
+                        "OR source LIKE ? ESCAPE '!')",
+                        admin_count_parameters,
+                    ).fetchone()[0],
+                    "operations_total": db.execute(
+                        "SELECT count(*) FROM audit WHERE (? = '' OR "
+                        "CAST(id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR timestamp LIKE ? ESCAPE '!' OR identity LIKE ? ESCAPE '!' "
+                        "OR tool LIKE ? ESCAPE '!' OR operation_id LIKE ? ESCAPE '!' "
+                        "OR CAST(client_id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR CAST(project_id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR CAST(ticket_id AS TEXT) LIKE ? ESCAPE '!' "
+                        "OR CAST(entity_id AS TEXT) LIKE ? ESCAPE '!' OR outcome LIKE ? ESCAPE '!' "
+                        "OR error_code LIKE ? ESCAPE '!' OR correlation_id LIKE ? ESCAPE '!' "
+                        "OR CAST(duration_ms AS TEXT) LIKE ? ESCAPE '!')",
+                        operation_count_parameters,
+                    ).fetchone()[0],
+                },
             }
         )
         return JSONResponse(page)
@@ -893,7 +960,7 @@ class Panel:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         if request.method == "GET":
             values = await self.admin.load_settings_mapping()
-            visible = {
+            visible: dict[str, object] = {
                 key: values[key]
                 for key in (
                     "read_only",
@@ -905,6 +972,18 @@ class Panel:
                 )
                 if key in values
             }
+            boot = self.admin.boot_settings
+            if boot is not None:
+                visible["ceilings"] = {
+                    "read_only": boot.read_only,
+                    "allowed_client_ids": sorted(boot.allowed_client_ids),
+                    "allowed_project_ids": (
+                        None
+                        if boot.allowed_project_ids is None
+                        else sorted(boot.allowed_project_ids)
+                    ),
+                    "allowed_sources": [str(item) for item in boot.allowed_sources],
+                }
             return JSONResponse({"settings": visible})
         if self._configuration_lock.locked():
             return JSONResponse({"error": "conflict"}, status_code=409)
@@ -959,7 +1038,7 @@ class Panel:
                 self.user_action,
                 methods=["POST", "PATCH", "DELETE"],
             ),
-            Route("/api/audit", self.audit, methods=["GET"]),
+            Route("/api/audit", self.audit, methods=["GET", "POST"]),
             Route(
                 "/api/{path:path}", self.api_not_found, methods=["GET", "POST", "PATCH", "DELETE"]
             ),

@@ -185,6 +185,22 @@ async def test_g11_allowlist_above_environment_ceiling_changes_nothing(tmp_path:
 
 
 @pytest.mark.anyio
+async def test_settings_screen_receives_actual_process_ceilings(tmp_path: Path) -> None:
+    async with _running_panel(tmp_path) as (_admin, _runtime, client):
+        await _add_admin(_admin)
+        csrf = await _login(client)
+        response = await client.get("/api/settings", headers=_headers(csrf))
+        assert response.status_code == 200
+        ceilings = response.json()["settings"]["ceilings"]
+        assert ceilings == {
+            "read_only": False,
+            "allowed_client_ids": [0, 1],
+            "allowed_project_ids": None,
+            "allowed_sources": ["10.20.0.0/16"],
+        }
+
+
+@pytest.mark.anyio
 async def test_g12_environment_read_only_cannot_be_opened(tmp_path: Path) -> None:
     async with _running_panel(tmp_path, read_only=True) as (admin, runtime, client):
         await _add_admin(admin)

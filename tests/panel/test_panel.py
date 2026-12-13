@@ -368,6 +368,70 @@ async def test_audit_view_is_paginated_and_never_returns_itflow_content(tmp_path
 
 
 @pytest.mark.anyio
+async def test_audit_search_filters_both_sources_before_server_pagination(tmp_path) -> None:
+    async with _panel(tmp_path) as (admin, _panel_impl, client):
+        await _login(client)
+        assert (await client.get("/api/audit?search=needle-in-url")).status_code == 400
+
+        def seed(db: sqlite3.Connection) -> None:
+            for index in range(3):
+                db.execute(
+                    "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        f"2026-12-13T00:00:0{index}Z",
+                        f"owner-search-beacon-{index}",
+                        "settings.updated",
+                        "127.0.0.1",
+                        "{}",
+                    ),
+                )
+            for index in range(2):
+                db.execute(
+                    "INSERT INTO audit(timestamp,identity,tool,outcome,duration_ms) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        f"2026-12-13T00:01:0{index}Z",
+                        "worker",
+                        f"search-beacon-tool-{index}",
+                        "succeeded",
+                        1,
+                    ),
+                )
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                ("now", "other-owner", "settings.updated", "127.0.0.1", "{}"),
+            )
+            db.execute(
+                "INSERT INTO audit(timestamp,identity,tool,outcome,duration_ms) VALUES(?,?,?,?,?)",
+                ("now", "other-worker", "other-tool", "succeeded", 1),
+            )
+
+        await admin.database.admin_write(seed)
+        first = await client.post("/api/audit?limit=1&offset=0", json={"search": "search-beacon"})
+        assert first.status_code == 200
+        page = first.json()
+        assert len(page["admin"]) == len(page["operations"]) == 1
+        assert page["page"]["admin_total"] == 3
+        assert page["page"]["operations_total"] == 2
+        assert "search-beacon" not in str(first.request.url)
+        assert set(page["page"]) == {"limit", "offset", "admin_total", "operations_total"}
+
+        second = await client.post("/api/audit?limit=1&offset=1", json={"search": "search-beacon"})
+        assert second.status_code == 200
+        assert second.json()["admin"][0]["actor"] != page["admin"][0]["actor"]
+        assert second.json()["operations"][0]["tool"] != page["operations"][0]["tool"]
+        query_audit = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT detail_json FROM admin_audit WHERE action='admin.audit_viewed' "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()[0]
+        )
+        assert "search-beacon" not in query_audit
+
+
+@pytest.mark.anyio
 async def test_email_change_is_audited_and_user_data_has_no_hash(tmp_path) -> None:
     async with _panel(tmp_path) as (admin, _panel_impl, client):
         token = await _login(client)

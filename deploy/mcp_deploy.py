@@ -1879,17 +1879,40 @@ def status(system: System) -> None:
     sys.stdout.write(f"interrupted={marker.decode().strip() if marker else 'no'}\n")
     rollback = system.read(system.p.deploy / "rollback.json")
     if rollback:
+        rollback_blocked = False
         try:
             metadata = json.loads(rollback)
             name = metadata.get("backup")
+            previous_name = metadata.get("previous")
+            previous = (
+                system.p.base / "releases" / previous_name
+                if isinstance(previous_name, str)
+                else None
+            )
+            rollback_blocked = bool(
+                current.is_dir()
+                and previous is not None
+                and isinstance(previous_name, str)
+                and re.fullmatch(r"release-[0-9a-f]{16}", previous_name)
+                and previous.is_dir()
+                and bundle_schema(current.resolve()) >= 5
+                and bundle_schema(previous) < 5
+            )
             available = False
             if isinstance(name, str) and current.is_dir():
                 listed = database_helper(
                     system, current.resolve(), "list", database_path(system)
                 ).get("backups")
                 available = isinstance(listed, list) and name in listed
-            sys.stdout.write(f"rollback-target-backup={'available' if available else 'missing'}\n")
+            if rollback_blocked:
+                sys.stdout.write("rollback=unavailable-before-1.5\n")
+                backup_status = "available-forensic-only" if available else "missing"
+            else:
+                backup_status = "available" if available else "missing"
+            sys.stdout.write(f"rollback-target-backup={backup_status}\n")
         except (DeployError, ValueError, json.JSONDecodeError, AttributeError):
+            if rollback_blocked:
+                sys.stdout.write("rollback=unavailable-before-1.5\n")
             sys.stdout.write("rollback-target-backup=unavailable\n")
     if expired:
         raise DeployError("El certificado TLS instalado está expirado.")

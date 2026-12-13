@@ -733,9 +733,16 @@ def main() -> int:
         try:
             _create_admin_from_stdin(args.username, args.email)
         except ValueError as exc:
-            message = str(exc)
-            if message not in {"Administrator already exists."}:
-                message = "Administrator could not be created: invalid input."
+            safe_messages = {
+                "Administrator already exists.": "Administrator already exists.",
+                "Invalid administrator details.": "Administrator details are invalid.",
+                "Password input is invalid.": "Password input is invalid.",
+                "Passwords do not match.": "The two password entries did not match.",
+                "Password must contain at least 16 characters.": (
+                    "The password does not meet the minimum length requirement."
+                ),
+            }
+            message = safe_messages.get(str(exc), "Administrator could not be created safely.")
             sys.stderr.write(f"{message}\n")
             return 2
         except (ConfigError, OSError, RuntimeError, sqlite3.Error) as exc:

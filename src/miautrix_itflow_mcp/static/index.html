@@ -1,3 +1,88 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Administration</title><link rel="stylesheet" href="/static/panel.css"></head>
-<body><main><header><h1>Administration</h1><button id="logout">Sign out</button></header><section><h2>Panel users</h2><div id="users"></div></section><section><h2>Audit</h2><div id="audit"></div></section></main><script src="/static/panel.js" defer></script></body></html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Administration</title>
+    <link rel="stylesheet" href="/static/panel.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Administration</h1>
+        <button id="logout" type="button">Sign out</button>
+      </header>
+
+      <p id="status" role="status" aria-live="polite" hidden></p>
+      <section id="identities-section">
+        <h2>MCP identities</h2>
+        <form id="create-identity">
+          <h3>Create an identity</h3>
+          <label>Name <input name="name" required maxlength="64" autocomplete="off"></label>
+          <label>Role
+            <select name="role" required>
+              <option value="reader">reader</option>
+              <option value="executor">executor</option>
+              <option value="orchestrator">orchestrator</option>
+              <option value="owner">owner</option>
+            </select>
+          </label>
+          <label>Client IDs <input name="client_ids" value="0" required></label>
+          <label>Project IDs <input name="project_ids"></label>
+          <label>Ticket IDs <input name="ticket_ids"></label>
+          <p>Enter comma-separated numeric IDs. Leave project or ticket IDs blank for no identity-specific list.</p>
+          <button type="submit">Create identity</button>
+        </form>
+        <div id="token-notice" role="alertdialog" aria-labelledby="token-title" hidden>
+          <h3 id="token-title">Copy this token now</h3>
+          <p>This token is shown once and cannot be viewed again after you close this notice.</p>
+          <code id="new-token"></code>
+          <button id="copy-token" type="button">Copy token</button>
+          <button id="close-token" type="button">Close</button>
+        </div>
+        <div id="identities"></div>
+      </section>
+
+      <section id="settings-section">
+        <h2>ITFlow configuration</h2>
+        <p>Changes reload in the running process; this panel has no systemd restart control. The service account lacks restart privileges, and granting them would let a compromised panel run commands as root.</p>
+        <p>Changing the ITFlow address requires entering the API key again. The saved key is never displayed.</p>
+        <p id="ceilings"></p>
+        <form id="settings-form">
+          <label><input id="read-only" name="read_only" type="checkbox"> Read-only mode</label>
+          <label>Allowed client IDs <input id="allowed-client-ids" name="allowed_client_ids" required></label>
+          <label>Allowed project IDs (blank means no additional project list) <input id="allowed-project-ids" name="allowed_project_ids"></label>
+          <label>Allowed source networks (comma-separated) <input id="allowed-sources" name="allowed_sources" required></label>
+          <label>ITFlow base URL <input id="itflow-base-url" name="itflow_base_url" type="url" required></label>
+          <label>ITFlow Host header <input id="itflow-host-header" name="itflow_host_header" required></label>
+          <label>Re-enter API key when changing the address <input id="itflow-api-key" name="itflow_api_key" type="password" autocomplete="new-password"></label>
+          <button type="submit">Save configuration</button>
+        </form>
+        <p id="settings-status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="users-section">
+        <h2>Panel users</h2>
+        <div id="users"></div>
+      </section>
+
+      <section id="audit-section">
+        <h2>Audit</h2>
+        <form id="audit-search">
+          <label>Search audit fields <input id="audit-query" name="search" maxlength="200" autocomplete="off"></label>
+          <button type="submit">Search</button>
+          <button id="clear-audit-search" type="button">Clear</button>
+        </form>
+        <p>Search and pagination run in SQLite on the server; administrative and MCP operation records remain separate.</p>
+        <h3>Panel administration</h3>
+        <div id="admin-audit"></div>
+        <h3>MCP operations</h3>
+        <div id="operations-audit"></div>
+        <button id="audit-previous" type="button">Previous</button>
+        <span id="audit-page"></span>
+        <button id="audit-next" type="button">Next</button>
+      </section>
+    </main>
+    <script src="/static/panel.js" defer></script>
+  </body>
+</html>

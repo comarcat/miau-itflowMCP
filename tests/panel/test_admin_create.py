@@ -179,6 +179,37 @@ def test_admin_create_rejects_short_password_without_echo_or_length(
     monkeypatch.setattr("sys.stdin", StringIO(short_password + "\n"))
     assert main() == 2
     output = capsys.readouterr()
-    assert output.err.strip() == "Administrator could not be created: invalid input."
+    assert output.err.strip() == "The password does not meet the minimum length requirement."
     assert short_password not in output.out + output.err
     assert "16" not in output.out + output.err
+
+
+def test_admin_create_names_password_confirmation_failure_without_echo_or_length(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    database_path = tmp_path / "confirmation.sqlite3"
+    asyncio.run(_create_schema(database_path))
+    monkeypatch.setenv("MCP_DB_PATH", str(database_path))
+    monkeypatch.setenv("MCP_SECRET_KEY", SECRET)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["miautrix-itflow-mcp", "admin-create", "first-admin", "admin@example.test"],
+    )
+
+    class TerminalInput(StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    first = "fake-first-password-value"
+    second = "fake-second-password-value"
+    answers = iter((first, second))
+    monkeypatch.setattr("sys.stdin", TerminalInput(""))
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: next(answers))
+
+    assert main() == 2
+    output = capsys.readouterr()
+    assert output.err.strip() == "The two password entries did not match."
+    assert first not in output.out + output.err
+    assert second not in output.out + output.err
+    assert str(len(first)) not in output.out + output.err
+    assert str(len(second)) not in output.out + output.err

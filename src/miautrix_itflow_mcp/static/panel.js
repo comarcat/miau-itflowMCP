@@ -1,7 +1,7 @@
 "use strict";
 (async () => {
-  const error = document.querySelector("#error");
-  const loginForm = document.querySelector("form");
+  const status = document.querySelector("#status");
+  const loginForm = document.querySelector('form[action="/login"]');
   if (loginForm) {
     loginForm.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -12,26 +12,191 @@
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
       });
       if (response.ok) location.assign("/");
-      else if (error) error.textContent = "Sign-in failed.";
+      else showStatus("Sign-in failed.");
     });
     return;
   }
 
-  const session = await fetch("/api/session").then((response) => response.ok ? response.json() : null);
+  const sessionResponse = await fetch("/api/session");
+  const session = sessionResponse.ok ? await sessionResponse.json() : null;
   if (!session) { location.assign("/login"); return; }
   const request = (url, method = "GET", body = undefined) => fetch(url, {
     method,
     headers: { "X-CSRF-Token": session.csrf_token, "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify({ ...body, csrf_token: session.csrf_token }),
   });
+
   const usersResponse = await request("/api/users");
   if (!usersResponse.ok) { location.assign("/login"); return; }
-  const users = (await usersResponse.json()).users;
-  document.querySelector("#users").innerHTML = `<p>Failed-attempt counters are in memory and reset when the process restarts.</p><table><thead><tr><th>User</th><th>Email</th><th>Last login</th><th>Last failed</th><th>Attempts / lock</th><th>Created</th><th>Password reset</th><th>Sessions</th><th>Actions</th></tr></thead><tbody>${users.map((user) => `<tr><td>${escapeHtml(user.username)}</td><td>${escapeHtml(user.email)}</td><td>${escapeHtml(user.last_login_at || "—")} ${escapeHtml(user.last_login_source || "")}</td><td>${escapeHtml(user.last_failed_at || "—")} ${escapeHtml(user.last_failed_source || "")}</td><td>${user.failed_attempts}${user.blocked ? `; locked until ${escapeHtml(user.blocked_until)}` : ""}</td><td>${escapeHtml(user.created_at || "—")} by ${escapeHtml(user.created_by || "—")}</td><td>${escapeHtml(user.last_password_reset_at || "—")} by ${escapeHtml(user.last_password_reset_by || "—")}</td><td>${user.active_sessions}</td><td><button data-action="email" data-user="${escapeAttr(user.username)}">Change email</button> <button data-action="password" data-user="${escapeAttr(user.username)}">Reset password</button> <button data-action="delete" data-user="${escapeAttr(user.username)}">Delete</button></td></tr>`).join("")}</tbody></table>`;
+  renderUsers((await usersResponse.json()).users);
+  const identitiesResponse = await request("/api/identities");
+  if (!identitiesResponse.ok) { location.assign("/login"); return; }
+  renderIdentities((await identitiesResponse.json()).identities);
+  let currentSettings = null;
+  await loadSettings();
 
-  document.querySelectorAll("#users button").forEach((button) => button.addEventListener("click", async () => {
-    const username = button.dataset.user;
-    const action = button.dataset.action;
+  let auditOffset = 0;
+  const auditLimit = 50;
+  let auditSearch = "";
+  await loadAudit();
+
+  document.querySelector("#create-identity").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    let values;
+    try {
+      values = {
+        name: form.elements.name.value.trim(),
+        role: form.elements.role.value,
+        client_ids: parseIds(form.elements.client_ids.value),
+        project_ids: parseOptionalIds(form.elements.project_ids.value),
+        ticket_ids: parseOptionalIds(form.elements.ticket_ids.value),
+      };
+    } catch {
+      showStatus("Enter comma-separated numeric IDs.");
+      return;
+    }
+    const response = await request("/api/identities", "POST", values);
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const minted = await response.json();
+    renderOneTimeToken(minted.token);
+    form.reset();
+    form.elements.client_ids.value = "0";
+    const refreshed = await request("/api/identities");
+    if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    showStatus("Identity created.");
+  });
+
+  document.querySelector("#settings-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const apiKey = form.elements.itflow_api_key.value;
+    const baseUrl = form.elements.itflow_base_url.value.trim();
+    if (currentSettings && baseUrl !== currentSettings.itflow_base_url && !apiKey) {
+      showSettingsStatus("Re-enter the API key before changing the ITFlow address.");
+      return;
+    }
+    let proposal;
+    try {
+      proposal = {
+        read_only: form.elements.read_only.checked,
+        allowed_client_ids: parseIds(form.elements.allowed_client_ids.value),
+        allowed_project_ids: parseOptionalIds(form.elements.allowed_project_ids.value),
+        allowed_sources: form.elements.allowed_sources.value.split(",").map((item) => item.trim()).filter(Boolean),
+        itflow_base_url: baseUrl,
+        itflow_host_header: form.elements.itflow_host_header.value.trim(),
+      };
+    } catch {
+      showSettingsStatus("Enter comma-separated numeric IDs.");
+      return;
+    }
+    if (apiKey) proposal.itflow_api_key = apiKey;
+    const response = await request("/api/settings", "PATCH", proposal);
+    form.elements.itflow_api_key.value = "";
+    if (!response.ok) {
+      const message = await responseError(response);
+      showSettingsStatus(message === "hay cambios guardados sin cargar"
+        ? "hay cambios guardados sin cargar"
+        : message);
+      return;
+    }
+    showSettingsStatus("Settings saved and loaded.");
+    await loadSettings();
+  });
+
+  document.querySelector("#audit-search").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    auditSearch = document.querySelector("#audit-query").value.trim();
+    auditOffset = 0;
+    await loadAudit();
+  });
+  document.querySelector("#clear-audit-search").addEventListener("click", async () => {
+    document.querySelector("#audit-query").value = "";
+    auditSearch = "";
+    auditOffset = 0;
+    await loadAudit();
+  });
+  document.querySelector("#audit-previous").addEventListener("click", async () => {
+    auditOffset = Math.max(0, auditOffset - auditLimit);
+    await loadAudit();
+  });
+  document.querySelector("#audit-next").addEventListener("click", async () => {
+    auditOffset += auditLimit;
+    await loadAudit();
+  });
+  document.querySelector("#logout").addEventListener("click", async () => {
+    await request("/logout", "POST", {});
+    location.assign("/login");
+  });
+
+  async function loadSettings() {
+    const response = await request("/api/settings");
+    if (!response.ok) { showSettingsStatus(await responseError(response)); return; }
+    const result = (await response.json()).settings;
+    currentSettings = result;
+    const form = document.querySelector("#settings-form");
+    form.elements.read_only.checked = result.read_only;
+    form.elements.allowed_client_ids.value = result.allowed_client_ids.join(", ");
+    form.elements.allowed_project_ids.value = result.allowed_project_ids?.join(", ") || "";
+    form.elements.allowed_sources.value = result.allowed_sources.join(", ");
+    form.elements.itflow_base_url.value = result.itflow_base_url;
+    form.elements.itflow_host_header.value = result.itflow_host_header;
+    form.elements.itflow_api_key.value = "";
+    const ceilings = result.ceilings || {};
+    form.elements.read_only.disabled = Boolean(ceilings.read_only);
+    document.querySelector("#ceilings").textContent = [
+      ceilings.read_only ? "Read-only is locked on by the process environment." : "The process environment does not force read-only mode.",
+      `Client ID ceiling: ${displayCeiling(ceilings.allowed_client_ids)}.`,
+      `Project ID ceiling: ${displayCeiling(ceilings.allowed_project_ids)}.`,
+      `Network ceiling: ${displayCeiling(ceilings.allowed_sources)}. Networks cannot be empty or wider than IPv4 /16 or IPv6 /48.`,
+    ].join(" ");
+  }
+
+  async function loadAudit() {
+    const response = await request(`/api/audit?limit=${auditLimit}&offset=${auditOffset}`, "POST", { search: auditSearch });
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const result = await response.json();
+    const page = result.page;
+    renderGrid("#admin-audit", [
+      ["id", "ID"], ["timestamp", "Time"], ["actor", "Who"], ["action", "Action"], ["source", "Source"],
+    ], result.admin);
+    renderGrid("#operations-audit", [
+      ["id", "ID"], ["timestamp", "Time"], ["identity", "Identity"], ["tool", "Tool"],
+      ["operation_id", "Operation"], ["client_id", "Client"], ["project_id", "Project"],
+      ["ticket_id", "Ticket"], ["entity_id", "Entity"], ["outcome", "Outcome"],
+      ["error_code", "Error"], ["correlation_id", "Correlation"], ["duration_ms", "Duration (ms)"],
+    ], result.operations);
+    const total = Math.max(page.admin_total, page.operations_total);
+    const first = total === 0 ? 0 : page.offset + 1;
+    document.querySelector("#audit-page").textContent = `Showing ${first}–${Math.min(page.offset + page.limit, total)} of ${page.admin_total} panel events and ${page.operations_total} MCP operations`;
+    document.querySelector("#audit-previous").disabled = page.offset === 0;
+    document.querySelector("#audit-next").disabled = page.offset + page.limit >= total;
+  }
+
+  function renderUsers(users) {
+    const rows = users.map((user) => {
+      const actions = document.createElement("td");
+      for (const [action, label] of [["email", "Change email"], ["password", "Reset password"], ["delete", "Delete"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.addEventListener("click", () => userAction(user.username, action));
+        actions.append(button, document.createTextNode(" "));
+      }
+      return [user.username, user.email, `${user.last_login_at || "—"} ${user.last_login_source || ""}`,
+        `${user.last_failed_at || "—"} ${user.last_failed_source || ""}`,
+        `${user.failed_attempts}${user.blocked ? `; locked until ${user.blocked_until}` : ""}`,
+        `${user.created_at || "—"} by ${user.created_by || "—"}`,
+        `${user.last_password_reset_at || "—"} by ${user.last_password_reset_by || "—"}`,
+        user.active_sessions, actions];
+    });
+    const note = document.createElement("p");
+    note.textContent = "Failed-attempt counters are in memory and reset when the process restarts.";
+    const container = document.querySelector("#users");
+    container.replaceChildren(note, makeGrid(["User", "Email", "Last login", "Last failed", "Attempts / lock", "Created", "Password reset", "Sessions", "Actions"], rows));
+  }
+
+  async function userAction(username, action) {
     let response;
     if (action === "email") {
       const email = prompt("New contact email:");
@@ -46,31 +211,134 @@
       response = await request(`/api/users/${encodeURIComponent(username)}`, "DELETE", {});
     }
     if (response.ok) location.reload();
-    else alert((await response.json()).error || "Request failed.");
-  }));
-
-  const audit = await request("/api/audit?limit=50").then((response) => response.json());
-  document.querySelector("#audit").textContent = JSON.stringify(audit, null, 2);
-  document.querySelector("#logout").addEventListener("click", async () => {
-    await request("/logout", "POST", { csrf_token: session.csrf_token });
-    location.assign("/login");
-  });
-
-  function escapeHtml(value) {
-    const span = document.createElement("span");
-    span.textContent = value;
-    return span.innerHTML;
+    else showStatus(await responseError(response));
   }
-  function escapeAttr(value) {
-    return escapeHtml(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+
+  function renderIdentities(identities) {
+    const rows = identities.map((identity) => {
+      const actions = document.createElement("td");
+      const rotate = document.createElement("button");
+      rotate.type = "button";
+      rotate.textContent = "Set or rotate ITFlow key";
+      rotate.addEventListener("click", () => rotateIdentityKey(identity.name));
+      const useProcessKey = document.createElement("button");
+      useProcessKey.type = "button";
+      useProcessKey.textContent = "Use process key";
+      useProcessKey.addEventListener("click", () => resetIdentityKey(identity.name));
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.textContent = "Revoke";
+      revoke.disabled = !identity.enabled;
+      revoke.addEventListener("click", () => revokeIdentity(identity.name));
+      actions.append(rotate, useProcessKey, revoke);
+      return [identity.name, identity.role, JSON.stringify(identity.client_ids),
+        displayCeiling(identity.project_ids), displayCeiling(identity.ticket_ids),
+        identity.enabled ? "Enabled" : "Revoked", actions];
+    });
+    document.querySelector("#identities").replaceChildren(makeGrid(
+      ["Name", "Role", "Client IDs", "Project IDs", "Ticket IDs", "Status", "Actions"], rows,
+    ));
   }
+
+  async function revokeIdentity(name) {
+    if (!confirm(`Revoke MCP identity ${name}?`)) return;
+    const response = await request(`/api/identities/${encodeURIComponent(name)}/revoke`, "POST", {});
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const refreshed = await request("/api/identities");
+    if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    showStatus("Identity revoked; the running process has reloaded.");
+  }
+
+  async function rotateIdentityKey(name) {
+    let apiKey = await requestSecret(`ITFlow API key for ${name}`);
+    if (apiKey === null) return;
+    try {
+      const response = await request(`/api/identities/${encodeURIComponent(name)}/api-key`, "PATCH", { api_key: apiKey });
+      if (!response.ok) { showStatus(await responseError(response)); return; }
+      showStatus("Identity API key saved and loaded.");
+    } finally {
+      apiKey = "";
+    }
+  }
+
+  async function resetIdentityKey(name) {
+    if (!confirm(`Remove the key for ${name} and use the process API key?`)) return;
+    const response = await request(`/api/identities/${encodeURIComponent(name)}/api-key`, "PATCH", { api_key: null });
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    showStatus("Identity now uses the process API key.");
+  }
+
+  function renderOneTimeToken(token) {
+    const dialog = document.querySelector("#token-notice");
+    const value = document.querySelector("#new-token");
+    const copy = document.querySelector("#copy-token");
+    const close = document.querySelector("#close-token");
+    let visibleToken = token;
+    value.textContent = visibleToken;
+    dialog.hidden = false;
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(visibleToken);
+        showStatus("Token copied.");
+      } catch {
+        showStatus("Select the token and copy it before closing this notice.");
+      }
+    };
+    close.onclick = () => {
+      visibleToken = "";
+      value.textContent = "";
+      dialog.hidden = true;
+      copy.onclick = null;
+      close.onclick = null;
+    };
+  }
+
+  async function requestSecret(labelText) {
+    return new Promise((resolve) => {
+      const dialog = document.createElement("dialog");
+      const form = document.createElement("form");
+      const label = document.createElement("label");
+      label.textContent = labelText;
+      const input = document.createElement("input");
+      input.type = "password";
+      input.autocomplete = "new-password";
+      input.required = true;
+      label.append(input);
+      const save = document.createElement("button");
+      save.textContent = "Save key";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.textContent = "Cancel";
+      form.append(label, save, cancel);
+      dialog.append(form);
+      document.body.append(dialog);
+      let settled = false;
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        settled = true;
+        const value = input.value;
+        input.value = "";
+        dialog.close();
+        resolve(value);
+      });
+      cancel.addEventListener("click", () => dialog.close());
+      dialog.addEventListener("close", () => {
+        input.value = "";
+        dialog.remove();
+        if (!settled) resolve(null);
+      });
+      dialog.showModal();
+      input.focus();
+    });
+  }
+
   function requestPassword() {
     return new Promise((resolve) => {
       const dialog = document.createElement("dialog");
       const form = document.createElement("form");
       form.method = "dialog";
       const label = document.createElement("label");
-      label.textContent = "New password (minimum 16 characters)";
+      label.textContent = "New password";
       const input = document.createElement("input");
       input.type = "password";
       input.autocomplete = "new-password";
@@ -85,11 +353,80 @@
       form.append(label, submit, cancel);
       dialog.append(form);
       document.body.append(dialog);
+      let settled = false;
       cancel.addEventListener("click", () => dialog.close());
-      form.addEventListener("submit", () => resolve(input.value));
-      dialog.addEventListener("close", () => { if (!input.value) resolve(null); dialog.remove(); });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        settled = true;
+        const value = input.value;
+        input.value = "";
+        dialog.close();
+        resolve(value);
+      });
+      dialog.addEventListener("close", () => { input.value = ""; dialog.remove(); if (!settled) resolve(null); });
       dialog.showModal();
       input.focus();
     });
+  }
+
+  function renderGrid(target, columns, rows) {
+    document.querySelector(target).replaceChildren(makeGrid(
+      columns.map((column) => column[1]),
+      rows.map((row) => [...columns.map(([key]) => row[key]),]),
+    ));
+  }
+
+  function makeGrid(headers, rows) {
+    const table = document.createElement("table");
+    const head = document.createElement("thead");
+    const headerRow = document.createElement("tr");
+    for (const label of headers) {
+      const cell = document.createElement("th");
+      cell.scope = "col";
+      cell.textContent = label;
+      headerRow.append(cell);
+    }
+    head.append(headerRow);
+    const body = document.createElement("tbody");
+    for (const row of rows) {
+      const tableRow = document.createElement("tr");
+      for (const item of row) {
+        if (item instanceof Node) { tableRow.append(item); continue; }
+        const cell = document.createElement("td");
+        cell.textContent = item === null || item === undefined || item === "" ? "—" : String(item);
+        tableRow.append(cell);
+      }
+      body.append(tableRow);
+    }
+    table.append(head, body);
+    return table;
+  }
+
+  async function responseError(response) {
+    try { return (await response.json()).error || "Request failed."; }
+    catch { return "Request failed."; }
+  }
+
+  function parseIds(value) {
+    const parts = value.split(",").map((item) => item.trim()).filter(Boolean);
+    if (!parts.length || parts.some((item) => !/^\d+$/.test(item))) throw new Error("invalid ids");
+    return [...new Set(parts.map(Number))];
+  }
+
+  function parseOptionalIds(value) {
+    return value.trim() ? parseIds(value) : null;
+  }
+
+  function displayCeiling(value) {
+    return value === null || value === undefined ? "No additional process ceiling" : JSON.stringify(value);
+  }
+
+  function showStatus(message) {
+    status.textContent = message;
+    status.hidden = false;
+  }
+
+  function showSettingsStatus(message) {
+    document.querySelector("#settings-status").textContent = message;
   }
 })();
