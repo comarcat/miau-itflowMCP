@@ -4,11 +4,11 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
-## [No publicado] — 1.5.0 en desarrollo
+## [1.5.0] — 2026-12-13
 
-Rama `comarcat/gui-1-5`. **No está publicada ni instalada en el servidor**, y por D-36 esta versión
-no tendrá rollback. Las rondas 1 a 4 están integradas en la rama; faltan la migración dentro del
-`upgrade` y el rechazo de `rollback`, que son la ronda 5.
+Versión **menor** y, por D-36, **sin rollback**: el instalador rechaza volver por debajo de 1.5.
+**Todavía no está instalada en el servidor.** La red de seguridad del upgrade es la snapshot de
+Proxmox más emitir tokens nuevos, no un comando.
 
 ### Añadido
 - Almacén administrativo en SQLite: tablas `identities`, `admin_users`, `mcp_settings`,
@@ -32,8 +32,22 @@ no tendrá rollback. Las rondas 1 a 4 están integradas en la rama; faltan la mi
   garantiza que nunca guarda algo que impediría arrancar.
 - Subcomando de rotación de `MCP_SECRET_KEY`: recifra los secretos en una transacción, de modo que
   siguen descifrándose y la clave anterior deja de servir.
+- El `upgrade` **migra la configuración heredada a SQLite y la verifica**: cada identidad de
+  `identities.toml` tiene que aparecer en la base con la misma huella y la API key descifrada tiene
+  que coincidir con la del archivo. Si algo no cuadra, **la migración falla y 1.5 no se activa**.
+  Los originales quedan intactos y renombrados a `.migrated`, para que el owner los borre a mano: el
+  instalador no destruye lo que acaba de leer. Corre siempre, también con el panel apagado (D-35).
+- El instalador **genera `MCP_SECRET_KEY`** si no existe, 32 bytes en base64, y la respeta si ya
+  está. La clave nunca entra en la base, ni en un registro, ni en la salida del instalador.
+- `itflow_health` informa de la **fuente activa** de la API key, de la dirección y del `Host`:
+  `server.env` o la base. Cierra la pregunta «¿de dónde salió este valor?» sin entrar a la base.
 
 ### Cambiado
+- El `rollback` a una versión **anterior a 1.5 se rechaza**, con un mensaje que lo explica. Antes lo
+  permitiría y dejaría una base que 1.0.x no entiende. El respaldo previo al `upgrade` se sigue
+  tomando, porque sirve para análisis forense y para reconstruir a mano.
+- Al migrar, el instalador **anota `ITFLOW_BASE_URL` e `ITFLOW_HOST_HEADER` en `server.env`** en vez
+  de dejarlas con aspecto de activas. No las borra: la semilla de arranque las necesita (D-45).
 - Una escritura de configuración sigue la secuencia completa de la sección 9 del diseño: validar,
   `BEGIN IMMEDIATE`, escribir, auditar, `COMMIT`, recargar, y **comprobar que la generación activa es
   la esperada**. Si no lo es, el panel lo muestra como «hay cambios guardados sin cargar», nunca en

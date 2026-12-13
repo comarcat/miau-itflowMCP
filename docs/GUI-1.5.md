@@ -390,9 +390,10 @@ Cada uno con evidencia medida, como A01–A18. Un caso que no se pueda medir no 
 
 ### Evidencia medida, criterio por criterio
 
-Todo en la rama `comarcat/gui-1-5`, commit `d743705`, medido el 2026-12-13 por el arquitecto y no
-tomado del reporte del worker: `pytest` 1168 aprobadas y 17 omitidas con salida 0, `ruff check` 0,
-`ruff format --check` 0 con 97 ficheros, `mypy --strict` 0 sobre 27 ficheros.
+Todo en la rama `comarcat/gui-1-5`, medido el 2026-12-13 por el arquitecto y no tomado del reporte del worker.
+En `d743705` (ronda 4): `pytest` 1168 aprobadas y 17 omitidas con salida 0. En `0768db6` (ronda 5):
+`pytest` **1175 aprobadas y 17 omitidas** con salida 0, `ruff check` 0, `ruff format --check` 0 con
+97 ficheros, `mypy --strict` 0 sobre 27 ficheros.
 
 | ID | Prueba que lo mide |
 |---|---|
@@ -409,9 +410,17 @@ tomado del reporte del worker: `pytest` 1168 aprobadas y 17 omitidas con salida 
 | G25 | `test_g25_itflow_address_change_requires_a_reentered_key` |
 | G29 | Comparado el conjunto de paquetes de `uv.lock` entre `main` y esta rama: **idéntico**, sin un solo paquete nuevo. `cryptography` ya estaba resuelto en `main` como transitiva en **51.0.1**, y pasa a directa con `>=44,<52`, rango que admite exactamente la versión ya fijada. Los avisos públicos más recientes del paquete se corrigen en 49.0.0 y 50.0.0, ambas anteriores; ninguno nombra 51.0.1 |
 
-**Pendientes, y por qué:** G19, G20 y G21 son del instalador y van en la ronda 5. G22 exige un
-volcado hexadecimal del fichero de base **en el servidor**, así que no se puede cerrar antes de
-instalar.
+| G19 | `test_installer_migrates_legacy_inputs_and_generates_secret_key` (ronda 5) |
+| G20 | `test_upgrade_does_not_activate_15_when_legacy_verification_fails` (ronda 5) |
+| G21 | `test_rollback_refuses_a_pre_15_release_before_database_restore` (ronda 5) |
+
+La ronda 5 añade además `test_secret_key_is_preserved_when_already_present`. Las cuatro **corren en
+Windows**, no se omiten: comprobado ejecutándolas por nombre, 4 aprobadas, 0 omitidas. El resto del
+fichero `tests/deploy/` sí omite 12 casos por rutas y enlaces POSIX, y ninguno de ellos es de esta
+ronda.
+
+**Pendiente, y por qué:** G22 exige un volcado hexadecimal del fichero de base **en el servidor**,
+así que no se puede cerrar antes de instalar.
 
 **Una deuda de trazabilidad que conviene no olvidar:** los criterios de la ronda 3 —G01 a G06, G09,
 G10, G17, G18, G26 a G28 y G30— están cubiertos por pruebas cuyos nombres **no llevan el ID del
