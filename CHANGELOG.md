@@ -4,6 +4,29 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.1.3] — 2026-12-13
+
+Corrección de **seguridad**. Instalación recomendada a cualquiera que use identidades con
+`project_ids`.
+
+### Corregido
+- **Una lista explícita de proyectos en una identidad no restringía nada.** La excepción «el
+  proyecto lo creó este MCP» se aplicaba también a una identidad que nombraba sus proyectos, así
+  que una lista blanca dejaba de significar algo en cuanto el servidor creaba un proyecto. Medido
+  en producción: una identidad con `project_ids = [2]` leyó todos los tickets del proyecto 1 y pasó
+  la autorización de escritura sobre uno. Ahora la excepción solo alcanza a quien escribe
+  `project_ids = []`, es decir a quien no reclama ningún proyecto propio (ERR-058, D-59).
+- Una identidad restringida solo por `ticket_ids` ya no recibe proyectos completos. El punto 4 de
+  la arquitectura lo afirmaba desde el principio y el código lo contradecía cuando el proyecto lo
+  había creado el MCP.
+
+### Qué puede cambiar para quien lo usa
+- `None` y `[]` en `project_ids` **ya no son equivalentes**: `None` es «no declaro restricción de
+  proyecto» y `[]` es «no reclamo ninguno, dame lo que cree el servidor». Las identidades con
+  `project_ids = []` no cambian en nada.
+- Una identidad con lista explícita pierde la posibilidad de crear un proyecto nuevo y trabajar en
+  él. Acotar la excepción por identidad, que lo devolvería, queda como deuda declarada.
+
 ## [1.1.2] — 2026-12-12
 
 ### Corregido

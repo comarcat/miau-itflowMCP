@@ -186,6 +186,38 @@ def test_scope_requires_global_client_allowlist_even_when_identity_allows_client
 
 @pytest.mark.parametrize("role", [Role.ORCHESTRATOR, Role.OWNER])
 def test_created_project_exception_is_available_to_orchestrator_and_owner(role) -> None:
-    subject = policy(clients=frozenset({0}), projects=frozenset({7}), created=frozenset({8}))
-    identity = Identity("restricted", role, frozenset({0}), project_ids=frozenset({7}))
+    # The exception is for an identity that writes project_ids = []: it claims no project
+    # of its own and asks for what this server creates. That is how claude-pm and
+    # claude-orchestrator are configured. This test used to pass project_ids=frozenset({7})
+    # and assert project 8 was allowed anyway, which is exactly the hole ERR-058 closed;
+    # the case it really meant to cover is this one.
+    subject = policy(clients=frozenset({0}), projects=frozenset({7, 8}), created=frozenset({8}))
+    identity = Identity("names-nothing", role, frozenset({0}), project_ids=frozenset())
     assert subject.allows(identity, Scope(0, project_id=8))
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_an_explicit_project_list_is_not_widened_by_the_created_exception(role) -> None:
+    # ERR-058, measured in production: claude-mail had project_ids = [2] and reached every
+    # ticket of project 1, because this MCP had created project 1. An allowlist that stops
+    # meaning itself as soon as the server creates a project is not an allowlist.
+    subject = policy(clients=frozenset({0}), created=frozenset({1}))
+    identity = Identity("names-two", role, frozenset({0}), project_ids=frozenset({2}))
+    assert subject.allows(identity, Scope(0, project_id=2))
+    assert not subject.allows(identity, Scope(0, project_id=1))
+    assert not subject.allows(identity, Scope(0, project_id=1, ticket_id=6))
+    with pytest.raises(AppError) as caught:
+        subject.authorize_scope(identity, ToolName.UPDATE_WORK_PACKAGE, Scope(0, project_id=1))
+    assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_a_ticket_only_identity_does_not_get_whole_created_projects(role) -> None:
+    # ARCHITECTURE.md point 4 already said "con solo ticket_ids no ve proyectos completos".
+    # Before ERR-058 the code disagreed with that sentence whenever the MCP had created the
+    # project.
+    subject = policy(clients=frozenset({0}), created=frozenset({1}))
+    identity = Identity("one-ticket", role, frozenset({0}), ticket_ids=frozenset({6}))
+    assert subject.allows(identity, Scope(0, project_id=1, ticket_id=6))
+    assert not subject.allows(identity, Scope(0, project_id=1))
+    assert not subject.allows(identity, Scope(0, project_id=1, ticket_id=7))

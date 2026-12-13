@@ -176,8 +176,9 @@ El rol `owner` no puede aprobar por MCP: nadie puede. Además del rol:
 3. Por último, la restricción de la identidad. Si no tiene `project_ids` ni `ticket_ids`, no hay más límites. Si tiene alguno, se permite cuando se cumple **una** de estas condiciones:
    - el ticket está en `ticket_ids`;
    - el proyecto está en `project_ids`;
-   - el rol es `orchestrator` u `owner` y el proyecto fue creado por este MCP.
-4. Un `executor` debe tener `ticket_ids` o `project_ids`; si faltan, el arranque falla. Con solo `ticket_ids` no ve proyectos completos.
+   - la identidad escribe `project_ids = []` —es decir, **no nombra ningún proyecto propio**—, su rol es `orchestrator` u `owner`, y el proyecto fue creado por este MCP.
+   La tercera condición cambió con ERR-058. Antes no exigía `project_ids = []`, así que una lista explícita de proyectos dejaba de significar algo en cuanto el MCP creaba un proyecto: una identidad con `project_ids = [2]` alcanzaba también el proyecto 1. `None` y `[]` **no** son lo mismo a propósito: `None` es «no declaro restricción de proyecto» y `[]` es «no reclamo ninguno, dame lo que cree el servidor».
+4. Un `executor` debe tener `ticket_ids` o `project_ids`; si faltan, el arranque falla. Con solo `ticket_ids` no ve proyectos completos, **y desde ERR-058 el código cumple esa frase** también cuando el proyecto lo creó el MCP.
 5. `MCP_READ_ONLY=true`, valor por defecto, rechaza todas las mutaciones.
 
 Una entidad fuera de alcance responde igual que una inexistente: `not_found`.

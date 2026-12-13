@@ -18,7 +18,7 @@ La key de ITFlow (con permisos del owner), los datos de clientes, la integridad 
 | ID | Amenaza | Control |
 |---|---|---|
 | S-01 | Un agente aprueba su propio gate | La key puede aprobar (D-13), así que `approve.php` no existe en el código; una prueba lo comprueba |
-| S-02 | Acceso a otro cliente o proyecto | Alcance releído de ITFlow y doble allowlist; fuera de alcance responde `not_found` |
+| S-02 | Acceso a otro cliente o proyecto | Alcance releído de ITFlow y doble allowlist; fuera de alcance responde `not_found`. **Reforzado el 2026-12-13 (ERR-058)**: la excepción de «proyecto creado por este MCP» ya no amplía una identidad que nombra sus proyectos, porque hacía inútil toda lista explícita |
 | S-03 | Suplantación de identidad | Token por cliente, guardado como hash y comparado en tiempo constante |
 | S-04 | Duplicados por reintento | Reserva previa, sin reintento de POST, estado `unknown` |
 | S-05 | Fuga de la key | Archivo con permisos 0600; nunca en URL, logs, errores ni `repr` |

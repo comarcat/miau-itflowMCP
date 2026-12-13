@@ -119,9 +119,14 @@ class Identity:
 
     ``project_ids`` and ``ticket_ids`` form a **union** (ARCHITECTURE.md section 6, point 3):
     if both are None there is no further restriction; otherwise an entity is allowed if its
-    ticket is in ``ticket_ids``, or its project is in ``project_ids``, or (orchestrator or
-    owner) its project was created by this MCP. With only ``ticket_ids`` an identity does
-    not see whole projects.
+    ticket is in ``ticket_ids`` or its project is in ``project_ids``.
+
+    An identity that names **neither** a project nor a ticket, yet is still restricted
+    because it was given an *empty* ``project_ids``, reaches the projects this MCP created,
+    if its role is orchestrator or owner. That exception is for identities that name
+    nothing; it never widens one that names something. An explicit list is an allowlist and
+    means exactly itself, which is what ERR-058 restored. With only ``ticket_ids`` an
+    identity does not see whole projects, and now the code agrees with that sentence.
     """
 
     name: str

@@ -1,5 +1,52 @@
 # Notas de versión — Miautrix ITFlow MCP
 
+## 1.1.3 — 2026-12-13
+
+Licencia: AGPL-3.0-or-later · Corrección de **seguridad**, recomendada.
+
+Sin migración de base de datos y sin variables nuevas. Si ninguna de sus identidades usa
+`project_ids` con una lista de proyectos, nada cambia para usted.
+
+### Qué estaba mal
+
+Una identidad podía nombrar sus proyectos y alcanzar otros de todas formas. La excepción «este
+proyecto lo creó el propio MCP» se aplicaba a cualquier identidad de rol `orchestrator` u `owner`,
+también a las que declaraban una lista, de modo que la lista dejaba de restringir en cuanto el
+servidor creaba un proyecto.
+
+Se midió en producción, no en una prueba: una identidad con `project_ids = [2]` leyó los siete
+tickets del proyecto 1 y pasó la autorización de escritura sobre uno de ellos. No se modificó
+nada, porque el valor enviado ya era el que el ticket tenía, pero la puerta se abrió igual.
+
+### Qué cambia
+
+La excepción solo alcanza a una identidad que escribe `project_ids = []`, es decir a la que no
+reclama ningún proyecto propio y pide lo que el servidor cree. Una lista explícita es una lista
+blanca y significa exactamente eso.
+
+Y una identidad restringida solo por `ticket_ids` ya no recibe proyectos completos, que es lo que
+la documentación afirmaba desde el principio.
+
+### Lo que esto le cuesta
+
+Una identidad con lista explícita ya no puede crear un proyecto nuevo y trabajar en él. El arreglo
+que lo devolvería —registrar qué identidad creó cada proyecto y acotar la excepción a ella— está
+anotado como deuda y no se hizo aquí.
+
+## 1.1.2 — 2026-12-12
+
+Licencia: AGPL-3.0-or-later · Corrección menor, y una mejora interna que vale más que ella.
+
+### Qué cambia para quien lo usa
+- Los bloqueadores de `resolve_work_package` devolvían el id del contacto como cadena (`"44"`), así
+  que comparar ese id contra un entero no casaba nunca. Ahora es un entero (ERR-056).
+
+### Lo importante de esta versión es interno
+El doble de pruebas devuelve ahora cadenas en los escalares de toda lectura, como hace ITFlow de
+verdad. Esa indulgencia era la causa común de ERR-051 y ERR-054, los dos encontrados a mano en
+producción y no por la suite. El mismo día que el doble cambió, encontró ERR-056 sin que nadie lo
+buscara.
+
 ## 1.1.1 — 2026-12-12
 
 Licencia: AGPL-3.0-or-later · Corrección de **texto**: ninguna llamada cambia de comportamiento.
