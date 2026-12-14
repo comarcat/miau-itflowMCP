@@ -66,6 +66,9 @@ async function run() {
     "settings-status", "users", "audit-search", "audit-query", "clear-audit-search", "admin-audit",
     "operations-audit", "audit-previous", "audit-next", "audit-page",
     "refresh-coordination", "work-claims", "open-operations",
+    "refresh-metrics", "metrics-window", "metrics-totals", "metrics-by-tool",
+    "metrics-by-identity", "metrics-by-error",
+    "refresh-diagnostics", "diagnostics-summary", "diagnostics-identities",
   ];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element("div", id)]));
   const form = (id, names) => {
@@ -83,6 +86,9 @@ async function run() {
   elements["create-identity"].elements.role.value = "reader";
   form("settings-form", ["read_only", "allowed_client_ids", "allowed_project_ids", "allowed_sources", "itflow_base_url", "itflow_host_header", "itflow_api_key"]);
   form("audit-search", ["search"]);
+  // The real page ships a window selector with 24 chosen. Without a value the metrics
+  // view asks for an empty window, which is how this harness caught the omission.
+  elements["metrics-window"].value = "24";
   const body = new Element("body");
   elements["token-notice"].append(elements["new-token"], elements["copy-token"], elements["close-token"]);
   body.append(elements["token-notice"]);
@@ -148,6 +154,36 @@ async function run() {
       return response({ ok: true });
     }
     if (url.startsWith("/api/audit")) return response(auditRows);
+    if (url.startsWith("/api/metrics")) {
+      return response({
+        window_hours: 24, since: "yesterday", oldest_audited_at: "yesterday",
+        totals: { calls: 11, failures: 1, max_ms: 12000 },
+        by_outcome: [{ outcome: "ok", calls: 10 }, { outcome: "denied", calls: 1 }],
+        by_tool: [{ tool: "list_clients", calls: 10, failures: 0, p95_ms: 12000, max_ms: 12000 }],
+        by_identity: [{ identity: "agent-one", calls: 11, failures: 1, last_seen: "now" }],
+        by_error_code: [{ error_code: "forbidden", calls: 1 }],
+        operations_open: { pending: 0, unknown: 1 },
+        work_claims: { total: 1, expired: 0 },
+      });
+    }
+    if (url.startsWith("/api/diagnostics")) {
+      return response({
+        generated_at: "now",
+        server: { version: "1.12.0", python: "3.13.5", platform: "Linux", sqlite: "3.53.1", pid: 7 },
+        configuration: {
+          transport: "http", bind: "10.11.1.30", port: 8765, read_only: false, gui_enabled: true,
+          allowed_hosts: [], allowed_origins: [], allowed_sources: [], allowed_client_ids: [0, 1],
+          allowed_project_ids: null, itflow_timeout_seconds: 10, itflow_status_map: {},
+          tls_configured: true, itflow_api_key_configured: true,
+          itflow_decrypt_password_configured: false, log_format: "json",
+        },
+        identities: [{ name: "agent-one", role: "executor", expires_at: null, effective_tools: 21,
+          client_ids: [0, 1], project_ids: null, ticket_ids: null }],
+        database: { user_version: 9, tables: ["audit"], audit_rows: 11, admin_audit_rows: 3,
+          operations_rows: 1, oldest_audit_at: "then", newest_audit_at: "now" },
+        tools: { total: 41, mutations: 19, local_writes: 3 },
+      });
+    }
     if (url === "/api/coordination") {
       return response({
         claims: [{ ticket_id: 41, identity: "agent-one", agent_id: "AG-1", client_id: 0, project_id: 7,
@@ -234,6 +270,29 @@ async function run() {
   assert.ok(elements["open-operations"].find((node) => node.textContent === "op-7"));
   await elements["refresh-coordination"].emit("click");
   assert.equal(calls.filter((call) => call.url === "/api/coordination").length, 2);
+
+  // 1.12: metrics and diagnostics fill on load, and no secret reaches either table.
+  assert.ok(calls.some((call) => call.url.startsWith("/api/metrics")), "metrics are not loaded");
+  assert.ok(elements["metrics-totals"].find((node) => node.textContent === "11"));
+  assert.ok(elements["metrics-by-tool"].find((node) => node.textContent === "12000"),
+    "the p95 column is missing");
+  assert.ok(elements["metrics-by-error"].find((node) => node.textContent === "forbidden"));
+  await elements["refresh-metrics"].emit("click");
+  assert.equal(calls.filter((call) => call.url.startsWith("/api/metrics")).length, 2);
+  // Changing the window asks again, with the window in the query string.
+  elements["metrics-window"].value = "168";
+  await elements["metrics-window"].emit("change");
+  assert.ok(calls.some((call) => call.url === "/api/metrics?window_hours=168"),
+    "the window selector does not reach the request");
+
+  assert.ok(calls.some((call) => call.url.startsWith("/api/diagnostics")),
+    "diagnostics are not loaded");
+  assert.ok(elements["diagnostics-summary"].find((node) => node.textContent === "configured"),
+    "a configured secret is not reported as configured");
+  assert.ok(elements["diagnostics-summary"].find((node) => node.textContent === "not configured"));
+  assert.ok(elements["diagnostics-identities"].find((node) => node.textContent === "agent-one"));
+  await elements["refresh-diagnostics"].emit("click");
+  assert.equal(calls.filter((call) => call.url.startsWith("/api/diagnostics")).length, 2);
 
   const settingsForm = elements["settings-form"];
   settingsForm.elements.read_only.checked = true;

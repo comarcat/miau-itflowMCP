@@ -29,12 +29,14 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
+from . import __version__
 from .config import (
     ConfigError,
     Settings,
     load_settings,
 )
 from .errors import AppError, ErrorCode
+from .observability import configure_logging, diagnostic_bundle, resolve_log_format
 from .ports import AppContext
 from .storage.database import MIGRATIONS_DIR
 
@@ -441,12 +443,82 @@ def _stop_server_on_signal(server: Any, sig: int, _frame: FrameType | None) -> N
         server.should_exit = True
 
 
+def _read_schema_facts(database_path: str | None) -> dict[str, Any]:
+    """Counts and table names from the operations database, read-only and best effort.
+
+    Opened ``mode=ro`` so producing a bundle can never be the thing that changes state,
+    and every failure answers ``{}`` rather than raising: a bundle that will not build
+    because the database is the broken part is a bundle that is useless exactly when it
+    is needed.
+    """
+    if not database_path or not Path(database_path).is_file():
+        return {}
+    try:
+        connection = sqlite3.connect(f"{Path(database_path).resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        tables = sorted(
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        )
+
+        def count(table: str) -> int | None:
+            if table not in tables:
+                return None
+            return int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])  # noqa: S608
+
+        def extreme(function: str) -> str | None:
+            if "audit" not in tables:
+                return None
+            value = connection.execute(f"SELECT {function}(timestamp) FROM audit").fetchone()[0]  # noqa: S608
+            return str(value) if value is not None else None
+
+        return {
+            "user_version": int(connection.execute("PRAGMA user_version").fetchone()[0]),
+            "tables": tables,
+            "audit_rows": count("audit"),
+            "admin_audit_rows": count("admin_audit"),
+            "operations_rows": count("operations"),
+            "oldest_audit_at": extreme("min"),
+            "newest_audit_at": extreme("max"),
+        }
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+
+
+def _write_diagnostics(settings: Settings | None) -> None:
+    """Print the bundle to stdout, as one JSON document.
+
+    stdout and not stderr even when the settings failed to load: the bundle is the
+    artefact somebody redirects to a file, and the reason the settings failed is already
+    on stderr. Keeping them on separate streams is what lets ``> bundle.json`` produce a
+    usable file in both cases.
+    """
+    sys.stdout.write(json.dumps(_diagnostics(settings), indent=2, sort_keys=True) + "\n")
+
+
+def _diagnostics(settings: Settings | None) -> dict[str, Any]:
+    """The diagnostic bundle, from the command line."""
+    database_path = str(settings.db_path) if settings else os.environ.get("MCP_DB_PATH")
+    return diagnostic_bundle(
+        settings,
+        _read_schema_facts(database_path),
+        log_format=resolve_log_format(os.environ.get("MCP_LOG_FORMAT")),
+        version=__version__,
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="miautrix-itflow-mcp")
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("run", "check", "new-token", "admin-create", "rotate-secret-key"),
+        choices=("run", "check", "diagnostics", "new-token", "admin-create", "rotate-secret-key"),
         default="run",
     )
     parser.add_argument("username", nargs="?")
@@ -718,7 +790,15 @@ def _run(
 
 
 def main() -> int:
-    logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+    # 1.12. Read straight from the environment, before anything else: settings live in
+    # SQLite since 1.5 and can fail to load, and that failure is precisely what an
+    # operator needs the log to explain. An unrecognised value falls back to text rather
+    # than refusing to start; the configuration validator reports the typo.
+    configure_logging(
+        stream=sys.stderr,
+        log_format=resolve_log_format(os.environ.get("MCP_LOG_FORMAT")),
+        level=logging.INFO,
+    )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     args = _parser().parse_args()
@@ -790,7 +870,14 @@ def main() -> int:
         database_path = os.environ.get("MCP_DB_PATH")
         migrated_sources = bool(database_path and _legacy_import_complete(database_path))
         if not migrated_sources:
+            # 1.12. A configuration that will not load is one of the main reasons
+            # somebody wants a bundle, so ``diagnostics`` still answers here, with the
+            # settings half of the bundle empty and the problem on stderr where it
+            # belongs. Every other command still refuses, because every other command
+            # needs the settings to do anything at all.
             sys.stderr.write(f"{exc}\n")
+            if args.command == "diagnostics":
+                _write_diagnostics(None)
             return 2
         try:
             settings = _settings_from_database()
@@ -800,7 +887,14 @@ def main() -> int:
                 "Database configuration could not be loaded safely (%s).",
                 type(database_error).__name__,
             )
+            if args.command == "diagnostics":
+                _write_diagnostics(None)
             return 2
+    if args.command == "diagnostics":
+        # The same bundle the panel serves, for a server whose panel is off or whose HTTP
+        # listener is down -- a large share of the moments one is wanted.
+        _write_diagnostics(settings)
+        return 0
     if args.command == "check":
         try:
             _check_state(settings)

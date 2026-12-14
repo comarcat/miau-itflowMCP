@@ -926,3 +926,114 @@ class Database:
             return [dict(row) for row in rows]
 
         return await self.admin_read(read)
+
+    async def metrics(self, *, window_hours: int = 24, limit: int = 50) -> dict[str, Any]:
+        """Operational metrics, derived from the audit table and nothing else (1.12).
+
+        **Why a derivation and not a counter.** The obvious design is an in-memory counter
+        per tool, incremented on the way out. It is also the design that goes wrong: a
+        counter lives in one process, resets on restart, and can disagree with the audit
+        row for the same call -- and then an operator holds two numbers and no truth. The
+        audit table already records every call with its outcome and duration, so a metric
+        here is a *question asked of the record*, which cannot drift from it. The cost is
+        that metrics live exactly as long as audit retention (400 days) and no longer,
+        which is the honest answer rather than a convenient one.
+
+        **Percentile, not average.** The p95 is computed with a window function over the
+        real durations. A mean hides the tail an operator is looking for: ten fast reads
+        and one twelve-second write average out to something that looks healthy.
+
+        What comes back is counts and milliseconds. No payload, no result, no ITFlow text,
+        and no identity token (D-41). ``identity`` is a name the operator chose, and it is
+        in the audit grid already.
+        """
+        hours = max(1, min(int(window_hours), 24 * 400))
+        rows = max(1, min(int(limit), 200))
+        since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+
+        def read(db: sqlite3.Connection) -> dict[str, Any]:
+            totals = dict(
+                db.execute(
+                    "SELECT count(*) AS calls,"
+                    " coalesce(sum(outcome NOT IN ('ok','pending')),0) AS failures,"
+                    " coalesce(max(duration_ms),0) AS max_ms"
+                    " FROM audit WHERE timestamp >= ?",
+                    (since,),
+                ).fetchone()
+            )
+            by_tool = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT tool, count(*) AS calls,"
+                    " coalesce(sum(outcome NOT IN ('ok','pending')),0) AS failures,"
+                    " coalesce(max(duration_ms),0) AS max_ms,"
+                    " coalesce(min(CASE WHEN rank_pct >= 0.95 THEN duration_ms END),"
+                    "  coalesce(max(duration_ms),0)) AS p95_ms"
+                    " FROM (SELECT tool, outcome, duration_ms,"
+                    "  percent_rank() OVER (PARTITION BY tool ORDER BY duration_ms)"
+                    "   AS rank_pct"
+                    "  FROM audit WHERE timestamp >= ?)"
+                    " GROUP BY tool ORDER BY calls DESC, tool LIMIT ?",
+                    (since, rows),
+                ).fetchall()
+            ]
+            by_identity = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT identity, count(*) AS calls,"
+                    " coalesce(sum(outcome NOT IN ('ok','pending')),0) AS failures,"
+                    " max(timestamp) AS last_seen"
+                    " FROM audit WHERE timestamp >= ?"
+                    " GROUP BY identity ORDER BY calls DESC, identity LIMIT ?",
+                    (since, rows),
+                ).fetchall()
+            ]
+            by_error = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT error_code, count(*) AS calls FROM audit"
+                    " WHERE timestamp >= ? AND error_code IS NOT NULL"
+                    " GROUP BY error_code ORDER BY calls DESC, error_code LIMIT ?",
+                    (since, rows),
+                ).fetchall()
+            ]
+            by_outcome = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT outcome, count(*) AS calls FROM audit WHERE timestamp >= ?"
+                    " GROUP BY outcome ORDER BY calls DESC, outcome",
+                    (since,),
+                ).fetchall()
+            ]
+            open_now = dict(
+                db.execute(
+                    "SELECT coalesce(sum(status='pending'),0) AS pending,"
+                    " coalesce(sum(status='unknown'),0) AS unknown FROM operations"
+                ).fetchone()
+            )
+            claims_now = dict(
+                db.execute(
+                    "SELECT count(*) AS total,"
+                    " coalesce(sum(expires_at <= ?),0) AS expired FROM work_claims",
+                    (datetime.now(UTC).isoformat(),),
+                ).fetchone()
+            )
+            # The oldest audit row inside the window, so a reader can tell "quiet day"
+            # from "retention already ate the window".
+            oldest = db.execute(
+                "SELECT min(timestamp) AS oldest FROM audit WHERE timestamp >= ?", (since,)
+            ).fetchone()
+            return {
+                "window_hours": hours,
+                "since": since,
+                "oldest_audited_at": oldest["oldest"] if oldest else None,
+                "totals": totals,
+                "by_outcome": by_outcome,
+                "by_tool": by_tool,
+                "by_identity": by_identity,
+                "by_error_code": by_error,
+                "operations_open": open_now,
+                "work_claims": claims_now,
+            }
+
+        return await self.admin_read(read)

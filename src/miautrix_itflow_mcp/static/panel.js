@@ -43,6 +43,8 @@
   let auditSearch = "";
   await loadAudit();
   await loadCoordination();
+  await loadMetrics();
+  await loadDiagnostics();
 
   // Which identity the form is editing, or null when it is enrolling a new one. The
   // same form does both on purpose: two forms with the same fields drift apart, and the
@@ -147,6 +149,9 @@
     await loadAudit();
   });
   document.querySelector("#refresh-coordination").addEventListener("click", loadCoordination);
+  document.querySelector("#refresh-metrics").addEventListener("click", loadMetrics);
+  document.querySelector("#metrics-window").addEventListener("change", loadMetrics);
+  document.querySelector("#refresh-diagnostics").addEventListener("click", loadDiagnostics);
   document.querySelector("#logout").addEventListener("click", async () => {
     await request("/logout", "POST", {});
     location.assign("/login");
@@ -527,6 +532,64 @@
       ]),
     ));
     showStatus(`${result.claims.length} work claims, ${result.operations.length} open operations.`);
+  }
+
+  async function loadMetrics() {
+    const window_hours = document.querySelector("#metrics-window").value;
+    const response = await request(`/api/metrics?window_hours=${encodeURIComponent(window_hours)}`);
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const result = await response.json();
+    document.querySelector("#metrics-totals").replaceChildren(makeGrid(
+      ["Window (hours)", "Since", "Calls", "Failures", "Slowest (ms)", "Pending", "Unknown", "Claims", "Expired claims"],
+      [[
+        result.window_hours, result.since, result.totals.calls, result.totals.failures,
+        result.totals.max_ms, result.operations_open.pending, result.operations_open.unknown,
+        result.work_claims.total, result.work_claims.expired,
+      ]],
+    ));
+    document.querySelector("#metrics-by-tool").replaceChildren(makeGrid(
+      ["Tool", "Calls", "Failures", "p95 (ms)", "Slowest (ms)"],
+      result.by_tool.map((row) => [row.tool, row.calls, row.failures, row.p95_ms, row.max_ms]),
+    ));
+    document.querySelector("#metrics-by-identity").replaceChildren(makeGrid(
+      ["Agent", "Calls", "Failures", "Last seen"],
+      result.by_identity.map((row) => [row.identity, row.calls, row.failures, row.last_seen]),
+    ));
+    document.querySelector("#metrics-by-error").replaceChildren(makeGrid(
+      ["Error code", "Calls"],
+      result.by_error_code.map((row) => [row.error_code, row.calls]),
+    ));
+    showStatus(`${result.totals.calls} calls and ${result.totals.failures} failures in the last ${result.window_hours} h.`);
+  }
+
+  async function loadDiagnostics() {
+    const response = await request("/api/diagnostics");
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const result = await response.json();
+    const configuration = result.configuration;
+    document.querySelector("#diagnostics-summary").replaceChildren(makeGrid(
+      ["Version", "Python", "SQLite", "Transport", "Bind", "Port", "Writes", "Panel", "TLS", "ITFlow key", "Decrypt password", "Log format", "Schema", "Audit rows"],
+      [[
+        result.server.version, result.server.python, result.server.sqlite,
+        configuration.transport, configuration.bind, configuration.port,
+        configuration.read_only ? "read only" : "enabled",
+        configuration.gui_enabled ? "on" : "off",
+        configuration.tls_configured ? "configured" : "none",
+        configuration.itflow_api_key_configured ? "configured" : "missing",
+        configuration.itflow_decrypt_password_configured ? "configured" : "not configured",
+        configuration.log_format, result.database.user_version, result.database.audit_rows,
+      ]],
+    ));
+    document.querySelector("#diagnostics-identities").replaceChildren(makeGrid(
+      ["Name", "Role", "Expires", "Effective tools", "Clients", "Projects", "Tickets"],
+      result.identities.map((identity) => [
+        identity.name, identity.role, identity.expires_at, identity.effective_tools,
+        (identity.client_ids || []).join(", "),
+        identity.project_ids === null ? "all" : (identity.project_ids || []).join(", "),
+        identity.ticket_ids === null ? "all" : (identity.ticket_ids || []).join(", "),
+      ]),
+    ));
+    showStatus(`Diagnostics for ${result.server.version}; no secret is included.`);
   }
 
   async function reinstateIdentity(name) {

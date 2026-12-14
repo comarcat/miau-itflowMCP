@@ -43,6 +43,7 @@ lo fijan. No se toca sin decirlo.
 |---|---|---|
 | `errors.py`, `models.py`, `entities.py`, `endpoints.py`, `ports.py`, `config.py`, `text.py` | Contratos | 0.2, **congelado** |
 | `client.py` | `HttpxITFlowApi` | 1.1 Codex A |
+| `observability.py` | Registro estructurado y proyección del paquete de diagnóstico | 1.12 arquitecto |
 | `identity.py`, `policy.py`, `runner.py`, `storage/` | Identidad, permisos, pipeline, SQLite | 1.2 Codex B |
 | `server.py`, `__main__.py`, `tools/__init__.py`, `tools/health.py` | Servidor MCP y arranque | 1.3 Codex C |
 | `tools/projects.py` | Proyectos y clientes | 2.1 Codex A |
@@ -231,6 +232,7 @@ Una entidad fuera de alcance responde igual que una inexistente: `not_found`.
 | `MCP_BIND`, `MCP_PORT` | Escucha HTTP. `MCP_BIND` es loopback o una única dirección privada concreta (RFC 1918 en IPv4, ULA `fc00::/7` en IPv6). Nunca `0.0.0.0`, `::`, nombres de host ni direcciones públicas. Fuera de loopback exige TLS y `MCP_ALLOWED_HOSTS` explícito, con cualquier transporte | `127.0.0.1`, `8765` |
 | `MCP_TLS_CERT_FILE`, `MCP_TLS_KEY_FILE` | Certificado y clave PEM que sirve uvicorn. Se definen las dos o ninguna; deben existir y ser legibles. En POSIX la clave no admite permisos para grupo ni otros | — |
 | `MCP_ALLOWED_SOURCES` | Direcciones IP o redes CIDR desde las que se aceptan conexiones, separadas por comas. Obligatoria y no vacía si `MCP_BIND` no es loopback. Redes estrictas, solo rangos privados o loopback (los mismos que `MCP_BIND`); se rechazan `0.0.0.0/0`, `::/0`, rangos públicos y prefijos más cortos que /16 (IPv4) o /48 (IPv6). El servidor acepta siempre loopback y la propia `MCP_BIND`, y filtra con la dirección real del par antes de autenticar; nunca usa `X-Forwarded-For` | vacío |
+| `MCP_LOG_FORMAT` | `text` o `json`. En `json` cada línea es un objeto con una **lista blanca de campos**; un campo fuera de ella no se escribe, se descarte como se descarte. Se lee del entorno **antes** de cargar la configuración, porque el momento en que la configuración falla es cuando hace falta el registro; un valor desconocido cae a `text` en vez de impedir el arranque, y el validador denuncia la errata | `text` |
 | `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS` | Validación de cabeceras. Con `MCP_BIND` fuera de loopback, `MCP_ALLOWED_HOSTS` es obligatorio y la parte del host no admite comodines (`10.0.0.5:*` sí) | loopback, vacío |
 
 ```toml

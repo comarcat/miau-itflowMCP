@@ -78,10 +78,10 @@ corre 1.8.0, y 1.11 se empaqueta cuando el owner lo decida.
 | Copia y restauración | El instalador hace copia antes de cada upgrade y mantiene un objetivo de rollback | Falta la **restauración ensayada**, que sigue siendo el mayor riesgo abierto del proyecto |
 | Migración y upgrade controlado | Hecho y medido: 20 de 20 ciclos con la unidad activa al final, 1,80 s de interrupción | Nada |
 | Retención | Hecha: 30 días de resultados, 400 de auditoría | Nada |
-| Registro estructurado y métricas | **No existe**. Hay `logging` con mensajes deliberadamente pobres en datos | Todo. Y hay que decidir qué métrica no revela contenido de cliente |
-| Exportación de auditoría | El panel la muestra y la pagina | Falta exportarla |
-| Paquete de diagnóstico sin secretos | No existe | Todo. Es lo que haría falta para que otra persona diagnostique sin pedir capturas |
-| Asistente de configuración | No existe | Todo |
+| Registro estructurado y métricas | **Hechos el 2026-12-14** (`docs/PLAN-1.12.md`): una línea JSON por llamada con lista blanca de campos, y métricas derivadas de la propia auditoría | Nada |
+| Exportación de auditoría | **Hecha el 2026-12-14**: CSV y JSON lines, con la descarga auditada | Nada |
+| Paquete de diagnóstico sin secretos | **Hecho el 2026-12-14**: en el panel y en la consola, como proyección explícita campo a campo | Nada |
+| Asistente de configuración | No existe | Va detrás de la decisión de Docker: configurar el despliegue equivocado es trabajo tirado |
 | Docker y Compose como despliegue portátil primario | **No existe**: hoy el despliegue es LXC de Proxmox con un instalador propio | Es el entregable más grande de 1.12 y cambia la forma de instalar |
 | Debian/Ubuntu nativo y LXC documentado | Hecho | Nada |
 
@@ -126,5 +126,7 @@ línea a línea, no un `.gitignore`.
 9. **Transversal**: la ventana de prueba contra el ITFlow real que arrastra 1.9, y la de agentes
    concurrentes que arrastra 1.11.
 
-**Lo que puedo hacer sin preguntar nada:** 1.11 **ya está hecha**; queda de 1.12 el registro
-estructurado, las métricas, la exportación de auditoría y el paquete de diagnóstico.
+**Lo que puedo hacer sin preguntar nada: ya no queda nada.** 1.11 está hecha, y de 1.12 están
+hechos los cuatro entregables que no necesitaban decisión suya —registro estructurado, métricas,
+exportación de auditoría y paquete de diagnóstico—. Todo lo que sigue hasta 2.0 depende de uno de
+los ocho puntos de arriba.

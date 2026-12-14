@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
+import os
 import secrets
 import sqlite3
 import ssl
@@ -23,6 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from . import __version__
 from .config import (
     DEFAULT_TOKEN_DAYS,
     MAX_TOKEN_DAYS,
@@ -32,6 +36,7 @@ from .config import (
 from .endpoints import ReadEndpoint
 from .errors import AppError, ErrorCode
 from .models import Identity, Role, ToolName, tools_for_identity
+from .observability import diagnostic_bundle, resolve_log_format
 from .runtime import RuntimeSnapshot
 
 if TYPE_CHECKING:
@@ -1364,6 +1369,196 @@ class Panel:
             }
         )
 
+    async def metrics(self, request: Request) -> Response:
+        """Operational metrics for a window, derived from the audit table (1.12).
+
+        A GET: nothing is sent anywhere and nothing changes. Everything here is a question
+        asked of the audit rows the server already wrote, so a number on this screen and a
+        row in the audit grid cannot disagree. That is the whole design -- see
+        ``Database.metrics`` for why a counter was rejected.
+
+        Like the coordination view, it touches only the local store, so it answers with
+        ITFlow down, which is when an operator looks.
+        """
+        session, error = await self._authorized(request)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        try:
+            window_hours = int(request.query_params.get("window_hours", "24"))
+        except ValueError:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        if not 1 <= window_hours <= 24 * 400:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        source = request.client.host if request.client else "unknown"
+        data = await self.admin.database.metrics(window_hours=window_hours)
+        await self._audit_read(
+            session.username,
+            "metrics.read",
+            source,
+            json.dumps({"window_hours": window_hours}, separators=(",", ":")),
+        )
+        return JSONResponse(data)
+
+    async def audit_export(self, request: Request) -> Response:
+        """Download the audit as CSV or JSON lines, with the grid's own columns (1.12).
+
+        The panel could already show and page the audit; what it could not do was hand it
+        to anyone. An export is how an audit survives this server: a retention sweep at
+        400 days is not a disaster if somebody took a copy.
+
+        Two decisions worth stating. First, **the export carries exactly the columns the
+        grid shows** -- identifiers, outcome, error code, duration. Not ``detail_json``
+        from the admin table, which is free text an administrator wrote and the one place
+        a careless hand could have put a value worth protecting; the grid shows it on
+        screen, to a logged-in administrator, which is a narrower audience than a file
+        that gets mailed around. Second, **the export is itself audited**, with the row
+        count, because taking a copy of the audit is exactly the kind of act the audit
+        exists to record.
+
+        A GET with a bounded ``limit``: nothing is sent anywhere, and the response is
+        built in memory, so the cap is real rather than advisory.
+        """
+        session, error = await self._authorized(request)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        fmt = request.query_params.get("format", "csv").lower()
+        if fmt not in {"csv", "jsonl"}:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        try:
+            limit = int(request.query_params.get("limit", "5000"))
+        except ValueError:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        if not 1 <= limit <= 50000:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        columns = (
+            "id",
+            "timestamp",
+            "identity",
+            "agent_id",
+            "tool",
+            "operation_id",
+            "client_id",
+            "project_id",
+            "ticket_id",
+            "entity_id",
+            "outcome",
+            "error_code",
+            "correlation_id",
+            "duration_ms",
+        )
+        rows = await self.admin.database.admin_read(
+            lambda db: [
+                dict(row)
+                for row in db.execute(
+                    f"SELECT {','.join(columns)} FROM audit ORDER BY id DESC LIMIT ?",  # noqa: S608
+                    (limit,),
+                ).fetchall()
+            ]
+        )
+        source = request.client.host if request.client else "unknown"
+        await self._audit_read(
+            session.username,
+            "audit.exported",
+            source,
+            json.dumps({"format": fmt, "rows": len(rows)}, separators=(",", ":")),
+        )
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        if fmt == "jsonl":
+            body = "".join(
+                json.dumps(row, separators=(",", ":"), sort_keys=True, default=str) + "\n"
+                for row in rows
+            )
+            media_type = "application/x-ndjson"
+            suffix = "jsonl"
+        else:
+            buffer = io.StringIO()
+            writer = csv.DictWriter(buffer, fieldnames=list(columns), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+            body = buffer.getvalue()
+            media_type = "text/csv; charset=utf-8"
+            suffix = "csv"
+        return Response(
+            body,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="mcp-audit-{stamp}.{suffix}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    async def diagnostics(self, request: Request) -> Response:
+        """A diagnostic bundle with no secrets in it (1.12).
+
+        This exists so somebody who is not the owner can diagnose this server without
+        being sent screenshots. That is only safe if the bundle cannot carry a secret, so
+        it is built as an **explicit projection**: every field is named here, and a
+        setting that holds a secret is reported as ``configured: true|false`` and never as
+        a value, a length or a prefix (D-41, and the ERR-048 rule).
+
+        It is deliberately **not** a projection of ``Settings`` by iteration. Walking the
+        dataclass would mean that the next field anybody adds appears in the bundle by
+        default, and the next field might be a secret. Naming the fields means a new one
+        is absent until someone decides it belongs.
+
+        It reads nothing from ITFlow, so it answers when ITFlow is down -- which is a
+        large share of the cases where a bundle is wanted at all.
+        """
+        session, error = await self._authorized(request)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        snapshot = self.admin.snapshot
+        settings = snapshot.current() if snapshot is not None else None
+        source = request.client.host if request.client else "unknown"
+        schema = await self.admin.database.admin_read(
+            lambda db: {
+                "user_version": int(db.execute("PRAGMA user_version").fetchone()[0]),
+                "tables": sorted(
+                    str(row[0])
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                ),
+                "audit_rows": int(db.execute("SELECT count(*) FROM audit").fetchone()[0]),
+                "admin_audit_rows": int(
+                    db.execute("SELECT count(*) FROM admin_audit").fetchone()[0]
+                ),
+                "operations_rows": int(db.execute("SELECT count(*) FROM operations").fetchone()[0]),
+                "oldest_audit_at": db.execute("SELECT min(timestamp) FROM audit").fetchone()[0],
+                "newest_audit_at": db.execute("SELECT max(timestamp) FROM audit").fetchone()[0],
+            }
+        )
+        bundle = diagnostic_bundle(
+            settings,
+            schema,
+            log_format=resolve_log_format(os.environ.get("MCP_LOG_FORMAT")),
+            version=__version__,
+        )
+        await self._audit_read(
+            session.username,
+            "diagnostics.read",
+            source,
+            json.dumps({"identities": len(bundle["identities"])}, separators=(",", ":")),
+        )
+        if request.query_params.get("download") == "1":
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            return Response(
+                json.dumps(bundle, indent=2, sort_keys=True, default=str),
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="mcp-diagnostics-{stamp}.json"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        return JSONResponse(bundle)
+
     async def _reload_or_503(self, payload: dict[str, object]) -> Response:
         """Reload the runtime and prove the generation that is live is the saved one.
 
@@ -1577,6 +1772,9 @@ class Panel:
             Route("/api/audit", self.audit, methods=["GET", "POST"]),
             Route("/api/capabilities", self.capabilities, methods=["POST"]),
             Route("/api/coordination", self.coordination, methods=["GET"]),
+            Route("/api/metrics", self.metrics, methods=["GET"]),
+            Route("/api/audit/export", self.audit_export, methods=["GET"]),
+            Route("/api/diagnostics", self.diagnostics, methods=["GET"]),
             Route(
                 "/api/{path:path}", self.api_not_found, methods=["GET", "POST", "PATCH", "DELETE"]
             ),

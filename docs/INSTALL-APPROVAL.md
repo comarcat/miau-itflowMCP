@@ -843,3 +843,85 @@ solo paso `update_ticket · succeeded`. La auditoría sí tiene dos filas y **de
 audita cada llamada y no cada POST.
 
 Con esto **A04 y A10 pasan a tener evidencia de producción**, y el recuento sube de 2 a 4 de 18.
+
+---
+
+## 2026-12-14 — Upgrade a 1.7.0 (identidad y permisos por agente)
+
+**Esta entrada se escribe el mismo día pero después del hecho, y hay que decirlo.** La
+instalación de 1.7.0 ocurrió a las 00:54 y su medición quedó en `docs/ESTADO-ACTUAL.md` y en
+la conversación, no aquí, que es donde debía estar. Lo que consta y se puede comprobar hoy en
+el servidor:
+
+| | |
+|---|---|
+| Release | `release-cf5ab6f05b8c54d0`, creada el 2026-12-14T00:54 |
+| Respaldo previo | `database-1797227669.sqlite3`, de la misma hora |
+| Snapshot de Proxmox | **no se tomó**; el owner decidió instalar igualmente (D-68) |
+| Migraciones | 006, 007 y 008, las tres de datos |
+| Verificación | el owner pidió comprobarla con una escritura real, y se hizo |
+
+**Desviación de procedimiento: dos.** No hubo snapshot, por decisión explícita del owner, y la
+medición no se escribió en este documento el mismo día. La segunda la corrige esta entrada.
+
+---
+
+## 2026-12-14 — Upgrade a 1.8.0 (gestión de proyectos y WBS)
+
+**Autorización:** el owner escribió «instala 1.8». Es la aprobación que faltaba desde que 1.8.0
+quedó empaquetada; sin ella no había criterio de salida de 1.8.
+
+| | |
+|---|---|
+| Release | `release-bd5ef4a862360f48`, creada el 2026-12-14T06:58 |
+| Versión anterior | 1.7.0, `release-cf5ab6f05b8c54d0`; sigue en disco |
+| Respaldo previo | `database-1797249480.sqlite3`, tomado por el propio `upgrade` |
+| Snapshot de Proxmox | **no se tomó**, por la misma decisión del owner (D-68) |
+| Migraciones | **ninguna**: 1.8.0 no toca el esquema, que sigue en `user_version` 9 |
+| `upgrade` | código 0 |
+| `status` **después**, no en lugar del código | `service=active`, `health=healthy`, `isolation=verified in service namespace`, `interrupted=no` |
+| Versión en el intérprete del servicio | `1.8.0` |
+| `itflow_health` por MCP | `mcp_version: 1.8.0`, `itflow_available: true`, los seis endpoints de lectura disponibles |
+
+### Procedencia del artefacto, comprobada y no supuesta
+
+El wheel del bundle `dist/release-1.8.0` corresponde **byte a byte** al commit `704312c`, la
+punta de la rama `release/1.8.0`, que hoy queda etiquetada `v1.8.0`. Se comprobó comparando el
+hash de cada módulo `.py` del wheel contra el mismo fichero en ese commit: cero diferencias.
+
+Esto importa porque `main` nunca llevó la versión 1.8.0 en `pyproject.toml` —el salto vive solo
+en la rama de release—, así que sin esa comparación «lo instalado es lo que hay en el
+repositorio» habría sido una suposición. Ahora es una medición, y la etiqueta la deja
+localizable.
+
+### El criterio de salida de 1.8, medido en producción
+
+Era lo único que le faltaba a 1.8, y necesitaba precisamente esta instalación.
+
+| | |
+|---|---|
+| Herramienta | `get_project_wbs` sobre el proyecto representativo (`miau-itflowMCP`, id 1) |
+| Fases | 4, más el grupo de tickets sin fase |
+| Tickets | 15 |
+| Tareas | 5, todas bajo dos tickets de la fase 1 |
+| `complete` | **`true`** |
+| `inconsistencies` | ninguna |
+| `warnings` | ninguna |
+| Con y sin tareas | las dos llamadas, con el mismo árbol |
+
+No se archivó ni desarchivó ningún proyecto: `archive_project` y `unarchive_project` quedan
+instaladas y sin ejercitar en producción, porque archivar un proyecto real del owner no es algo
+que el agente decida.
+
+### Lo que queda abierto después de instalar
+
+- **1.9, pasos 2 y 3**: siguen esperando las cinco preguntas de `docs/PLAN-1.9.md`.
+- **1.11** está en `main` y **no instalada**; su hueco propio —agentes concurrentes reales contra
+  producción— sigue necesitando una ventana del owner.
+- **1.7, paso 7**: el segundo administrador del panel sigue sin designar.
+- **S-24**: la raíz Origin de Cloudflare sigue en el almacén de confianza del LXC, sin tocar.
+
+**Desviación de procedimiento: una.** No hubo snapshot de Proxmox, por la decisión D-68 que el
+owner ya había tomado para 1.7.0 y que no revocó. El respaldo de la base sí se tomó, y desde 1.5
+no hay rollback por comando: la red de seguridad real habría sido la snapshot. Queda escrito que
+no la hubo.

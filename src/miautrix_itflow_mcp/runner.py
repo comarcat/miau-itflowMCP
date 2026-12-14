@@ -25,6 +25,7 @@ from .models import (
     ToolResult,
     Verification,
 )
+from .observability import CALL_LOGGER, allowed_fields
 from .ports import (
     IdentityProvider,
     ITFlowApi,
@@ -40,6 +41,8 @@ from .storage.database import load_warnings
 from .text import operation_ref
 
 _LOG = logging.getLogger(__name__)
+_CALL_LOG = logging.getLogger(CALL_LOGGER)
+"""Per-call structured lines. Its level is set by ``configure_logging``; see ``CALL_LOGGER``."""
 
 WARNING_UNREAD = "The write was accepted but could not be re-read; check it in ITFlow."
 """Fixed warning when ``verify`` raised after a successful POST."""
@@ -634,7 +637,16 @@ class OperationRunner:
                 with contextlib.suppress(Exception):
                     await self.database.set_status(identity.name, operation_id, "unknown")
                 audit_saved = await self._finish_reserved_audit(
-                    audit_id, "unknown", unknown, plan.scope, None, started, plan.entity_type
+                    audit_id,
+                    "unknown",
+                    unknown,
+                    plan.scope,
+                    None,
+                    started,
+                    plan.entity_type,
+                    identity=identity,
+                    tool=tool,
+                    operation_id=operation_id,
                 )
                 if not audit_saved:
                     unknown = AppError(
@@ -653,7 +665,16 @@ class OperationRunner:
                 with contextlib.suppress(Exception):
                     await self.database.set_status(identity.name, operation_id, "unknown")
                 audit_saved = await self._finish_reserved_audit(
-                    audit_id, "unknown", error, plan.scope, None, started, plan.entity_type
+                    audit_id,
+                    "unknown",
+                    error,
+                    plan.scope,
+                    None,
+                    started,
+                    plan.entity_type,
+                    identity=identity,
+                    tool=tool,
+                    operation_id=operation_id,
                 )
                 result = ToolResult.failure(error, operation_id)
                 if not audit_saved:
@@ -1092,6 +1113,9 @@ class OperationRunner:
                     final_entity_id,
                     started,
                     plan.entity_type,
+                    identity=identity,
+                    tool=tool,
+                    operation_id=operation_id,
                 )
             )
 
@@ -1134,6 +1158,7 @@ class OperationRunner:
             entity_id,
             audit_key,
         )
+        _log_call("tool.call", fields)
         for attempt in range(3):
             try:
                 await self.database.audit_call(**fields)
@@ -1141,7 +1166,9 @@ class OperationRunner:
             except Exception:
                 if attempt < 2:
                     await asyncio.sleep(0.05 * (attempt + 1))
-        _LOG.error("MCP audit persistence failed after bounded retries.")
+        # The line above already went out, which is the point of logging before the write:
+        # when the audit table is the thing that failed, the log is the only record left.
+        _log_call("audit.persist_failed", fields, level=logging.ERROR)
         return False
 
     async def _audit_owned(self, *args: Any, **kwargs: Any) -> None:
@@ -1161,7 +1188,31 @@ class OperationRunner:
         entity_id: int | None,
         started: float,
         entity_type: str | None = None,
+        *,
+        identity: Identity | None = None,
+        tool: ToolName | None = None,
+        operation_id: str | None = None,
     ) -> bool:
+        # 1.12. The identity, tool and operation are passed in only so the structured log
+        # line can name them. The reserved audit row already holds them; this method
+        # updates that row by id and does not need to know them to do its job.
+        _log_call(
+            "tool.call",
+            {
+                "identity": identity.name if identity else None,
+                "agent_id": identity.agent_id if identity else None,
+                "tool": tool.value if tool else None,
+                "operation_id": operation_id,
+                "correlation_id": operation_id,
+                "outcome": outcome,
+                "error_code": error.code.value if error else None,
+                "client_id": scope.client_id if scope else None,
+                "project_id": scope.project_id if scope else None,
+                "ticket_id": scope.ticket_id if scope else None,
+                "entity_id": entity_id,
+                "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+            },
+        )
         try:
             await self.database.finish_audit(
                 audit_id,
@@ -1315,6 +1366,23 @@ def _stored_error(row: dict[str, Any]) -> AppError:
     except (ValueError, TypeError):
         code = ErrorCode.INTERNAL
     return AppError(code, row["error_message"] or "The operation failed.", bool(row["retryable"]))
+
+
+def _log_call(event: str, fields: Mapping[str, Any], *, level: int = logging.INFO) -> None:
+    """Emit one structured line for a call, from the very dict the audit row stores (1.12).
+
+    This is the only place a per-call log line is produced, and it reads the audit dict
+    rather than re-deriving anything. A log and an audit table that are filled from two
+    places drift, and then an operator holds two numbers and no truth.
+
+    The allowlist is applied here as well as in the formatter. Belt and braces on purpose:
+    in text mode there is no formatter to filter anything, and a line that is safe in one
+    mode and not the other is worse than no line.
+
+    Nothing is logged about *what* was written -- ``payload_hash`` stands in for the
+    payload and ``error_code`` for the message, exactly as in the audit row (D-41).
+    """
+    _CALL_LOG.log(level, event, extra={"fields": {**allowed_fields(fields), "event": event}})
 
 
 def _audit_fields(

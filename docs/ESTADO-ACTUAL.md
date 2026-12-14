@@ -1,7 +1,7 @@
 # Estado del Miautrix ITFlow MCP — definición para revisión externa
 
 Fecha: **2026-12-14**. Escrito por el arquitecto del proyecto para que una persona de fuera pueda
-juzgarlo sin leer 63 decisiones y 63 defectos. Dice lo que hay, lo que no hay a propósito, lo que
+juzgarlo sin leer 71 decisiones y 68 defectos. Dice lo que hay, lo que no hay a propósito, lo que
 está roto y lo que nadie ha comprobado todavía. Donde una afirmación está medida, lo dice; donde no,
 también.
 
@@ -14,7 +14,7 @@ a ITFlow, el sistema de tickets y proyectos de la empresa. El agente nunca habla
 directamente: pide una operación, el servidor decide si la identidad que llama puede hacerla, la
 ejecuta y la registra.
 
-**15.652** líneas de Python en `src/` (contadas el 2026-12-14), **41 herramientas MCP** desde 1.11, 1.426 pruebas automáticas.
+**16.412** líneas de Python en `src/` (contadas el 2026-12-14), **41 herramientas MCP** desde 1.11, 1.471 pruebas automáticas.
 
 ## 2. Qué está instalado ahora mismo
 
@@ -26,6 +26,7 @@ ejecuta y la registra.
 | Transporte | HTTP con TLS, token Bearer por identidad |
 | Escrituras | **habilitadas** |
 | Panel de administración | **encendido**, un administrador |
+| Observabilidad | 1.12 añadió registro estructurado, métricas, exportación de auditoría y paquete de diagnóstico; **está en `main`, no en producción** |
 | Herramientas de credenciales | instaladas pero **inertes**: falta configurar la contraseña de descifrado |
 
 ## 3. Cómo decide, que es lo único que de verdad hay que revisar
@@ -101,6 +102,12 @@ medido.
    el error que este documento intenta evitar.
 5. **Un solo administrador y una sola persona.** No hay segunda persona que pueda entrar al panel si
    el owner pierde el acceso, y no hay recuperación por correo a propósito.
+6. **La restauración nunca se ha ensayado.** Es el mayor riesgo abierto del proyecto y lo ha sido
+   desde 1.6. El instalador hace copia antes de cada upgrade y mantiene un objetivo de rollback,
+   pero nadie ha ejercitado la recuperación desde snapshot con reconciliación de las escrituras
+   remotas posteriores. Mientras no se haga, «un administrador independiente puede recuperar» es
+   una afirmación sin medir. 1.12 construyó el paquete de diagnóstico que esa persona necesitaría;
+   el ensayo en sí requiere una ventana del owner.
 
 ## 7. Decisiones que esperan al owner
 
@@ -143,9 +150,10 @@ más fácil es gastar tiempo sin encontrar nada.
 |---|---|
 | `docs/ARCHITECTURE.md` | Módulos y quién escribió cada uno |
 | `docs/SECURITY.md` | Los 23 riesgos y su mitigación |
-| `docs/PROJECT_MANAGEMENT.md` | Las 63 decisiones, con su porqué |
-| `docs/ERROR_LOG.md` | Los 63 defectos **(estado obsoleto, ver §6.4)** |
+| `docs/PROJECT_MANAGEMENT.md` | Las 71 decisiones, con su porqué |
+| `docs/ERROR_LOG.md` | Los 68 defectos **(estado obsoleto, ver §6.4)** |
 | `docs/GUI-1.5.md` | El panel: diseño, criterios G01–G30 y evidencia |
 | `docs/RUNBOOK.md` | Operación: instalar, actualizar, encender el panel, dónde vive cada valor |
 | `docs/INSTALL-APPROVAL.md` | Cada instalación en producción, con su medición |
+| `docs/PLAN-1.12.md` | Observabilidad: registro, métricas, exportación y diagnóstico, con lo que deliberadamente no hacen |
 | `docs/UAT-CHECKLIST.md` | La aceptación A01–A18 **(sin rellenar)** |

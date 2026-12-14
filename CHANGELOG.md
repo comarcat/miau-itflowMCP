@@ -26,6 +26,38 @@ corre 1.8.0; esto va detrás de ella.
   resultado, ni texto alguno de ITFlow (D-41). No toca ITFlow, así que responde con ITFlow caído,
   que es cuando un operador mira.
 
+- **1.12, cuatro de nueve entregables — lo que operar esto en serio necesitaba.** Ninguno añade
+  una herramienta MCP, y eso es correcto: son del operador, no del agente. Ver
+  `docs/PLAN-1.12.md`.
+  - **Registro estructurado** (`MCP_LOG_FORMAT=json`): una línea JSON por llamada, con **lista
+    blanca de campos**. Un campo fuera de ella **se descarta**, no se recorta ni se marca; un
+    valor que no es escalar tampoco pasa, aunque su clave esté permitida. Los hechos salen del
+    **mismo diccionario que escribe la fila de auditoría**, así que registro y auditoría no pueden
+    discrepar. La línea se emite **antes** de intentar escribir la fila, de modo que cuando lo que
+    falla es la tabla de auditoría el registro es el único rastro que queda. En modo `text` la
+    línea por llamada **no** se emite: sin formateador no llevaría campos, y sería ruido y un
+    cambio de volumen en `journalctl` que nadie pidió; el fallo de persistencia sí sale en los dos
+    modos.
+  - **Métricas** (`GET /api/metrics`), derivadas de la auditoría y no de un contador: un contador
+    vive en un proceso, se pone a cero al reiniciar y puede discrepar de la fila de la misma
+    llamada. Se reporta el **p95**, no la media, porque una media esconde la cola que el operador
+    busca.
+  - **Exportación de auditoría** en CSV y JSON lines, con las columnas de la rejilla. **No** lleva
+    `detail_json`, que es texto libre que escribió un administrador; la rejilla lo enseña en
+    pantalla, un archivo viaja más lejos. La descarga **se audita**, con su número de filas.
+  - **Paquete de diagnóstico sin secretos**, en el panel (`GET /api/diagnostics`) y en la consola
+    (`miautrix-itflow-mcp diagnostics`, que no necesita panel, ni oyente HTTP, ni cuenta de
+    administrador). Es una **proyección explícita**: cada campo está nombrado, así que el próximo
+    campo que alguien añada a `Settings` no aparece por omisión. La base se abre en solo lectura, y
+    si la base es justo lo que está roto el paquete se construye igual con esos campos en `null`.
+
+### Corregido
+- **ERR-068**: el configurador de registro nuevo quitaba **todos** los manejadores del logger raíz
+  antes de poner el suyo, para no duplicar líneas. La raíz es compartida: en producción habría
+  desactivado en silencio cualquier manejador que el operador añadiera, y en las pruebas arrancó el
+  de `caplog` y dejó a tres pruebas ajenas sin ver las líneas que afirman. Ahora el manejador propio
+  lleva nombre y solo se quita ese. Lo encontró la pasada completa, no el fichero en aislamiento.
+
 ### Cambiado
 - **`LOCAL_WRITES`, un tercer conjunto en `models.py`.** Hasta ahora una herramienta escribía en
   ITFlow o leía. Una reclamación no es ninguna de las dos: no lleva `operation_id` —no hay POST que

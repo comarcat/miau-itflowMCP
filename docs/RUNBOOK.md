@@ -573,3 +573,74 @@ TLS, puerto, dirección de escucha, `MCP_SECRET_KEY` y la creación del primer a
 (`admin-create`). El panel **no crea administradores** (D-60) y **no reinicia el servicio**: recarga
 en caliente, porque dar a un panel la capacidad de reiniciar una unidad de systemd convierte un panel
 comprometido en ejecución de comandos como root.
+
+## 15. Observabilidad y diagnóstico (1.12)
+
+**Dónde:** LXC para el registro y el paquete por consola; el panel para métricas, exportación y
+el paquete en pantalla.
+
+### Registro estructurado
+
+> **Solo desde 1.12.** `MCP_LOG_FORMAT` es una variable nueva, y una variable `MCP_*` desconocida
+> **impide arrancar** a propósito, para que una errata no pase inadvertida. Ponerla en el
+> `server.env` de un servidor que corre 1.8.0 deja el servicio sin arrancar. Instale 1.12 primero y
+> compruebe la versión con `itflow_health` antes de tocar el archivo.
+
+El formato por defecto sigue siendo texto. Para una línea JSON por llamada:
+
+```bash
+sudoedit /etc/miautrix-itflow-mcp/server.env   # MCP_LOG_FORMAT=json
+sudo python3 -I /home/admin/miautrix-itflow-mcp-release/deploy/mcp_deploy.py check
+sudo systemctl restart miautrix-itflow-mcp.service
+sudo journalctl -u miautrix-itflow-mcp.service -n 20 --no-pager
+```
+
+**Debe aparecer:** una línea por llamada con `event`, `identity`, `tool`, `outcome`,
+`duration_ms` y los identificadores de alcance. **Nunca** el contenido de un ticket, un payload,
+un mensaje de error del servidor remoto ni un token: una línea solo puede llevar los campos de la
+lista blanca de `observability.py`, y un campo que no está en ella se descarta en vez de
+recortarse. Si ve algo de eso en el registro, deténgase y repórtelo: es un defecto, no una
+configuración.
+
+`MCP_LOG_FORMAT` con un valor desconocido **no impide arrancar**: cae a texto, y `check` denuncia
+la errata. Es a propósito; el registro es lo que explica un arranque fallido.
+
+### Paquete de diagnóstico sin secretos
+
+Para entregárselo a otra persona sin mandarle capturas:
+
+```bash
+sudo sh -c 'set -a; . /etc/miautrix-itflow-mcp/server.env; set +a;   /opt/miautrix-itflow-mcp/current/venv/bin/miautrix-itflow-mcp diagnostics'   > /tmp/mcp-diagnostics.json
+```
+
+El `.` del archivo y no `env $(... | xargs)`: ese segundo camino pone cada valor en la línea de
+órdenes, donde cualquiera con `ps` lo lee. `server.env` puede contener `MCP_SECRET_KEY`.
+
+**Debe aparecer:** versiones, direcciones, interruptores, el estado de la base y la forma de cada
+identidad. Un secreto configurado se reporta como `..._configured: true` y **nunca** como valor,
+prefijo ni longitud. Revise el archivo antes de enviarlo de todas formas; esa revisión cuesta diez
+segundos y es la última barrera.
+
+Funciona **sin panel, sin oyente HTTP y sin cuenta de administrador**, que es la situación en la
+que suele hacer falta. La base se abre en solo lectura. Si la base es justo lo que está roto, el
+paquete se construye igual con esos campos en `null`.
+
+**Si la configuración no carga, el paquete sale igual.** Es uno de los motivos principales para
+querer uno. En ese caso la salida es **2** —la configuración de verdad está rota y un script tiene
+que verlo— pero el paquete va a `stdout` y el motivo a `stderr`, así que la redirección de arriba
+produce un archivo útil también entonces, con la mitad de configuración en `null`. Cualquier otro
+subcomando sí se niega, porque cualquier otro necesita la configuración para hacer algo.
+
+El panel sirve el mismo contenido en `GET /api/diagnostics`, y `?download=1` lo baja como archivo.
+
+### Métricas y exportación de auditoría, en el panel
+
+| Qué | Dónde | Qué debe aparecer |
+|---|---|---|
+| Métricas | sección «Metrics» | Llamadas, fallos, p95 y máximo por herramienta, por agente y por código de error, en la ventana elegida |
+| Exportación | sección «Audit» → «Export» | CSV o JSON lines con las columnas de la rejilla; la descarga queda registrada en la auditoría administrativa con su número de filas |
+
+Las métricas **se cuentan de la propia auditoría**, no de un contador aparte: un número de esa
+pantalla y una fila de la rejilla no pueden discrepar. Eso implica que las métricas duran lo que la
+retención de auditoría —400 días— y ni un día más. La exportación es cómo una auditoría sobrevive a
+esa barrida: guárdela donde guarda los respaldos, porque lleva quién hizo qué y cuándo.

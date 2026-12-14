@@ -38,6 +38,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from .models import Identity, Role, ToolName
+from .observability import LOG_FORMATS
 
 DEFAULT_TIMEOUT_SECONDS = 20.0
 DEFAULT_BIND = "127.0.0.1"
@@ -76,6 +77,7 @@ KNOWN_VARIABLES = frozenset(
         "MCP_TLS_KEY_FILE",
         "MCP_GUI_ENABLED",
         "MCP_SECRET_KEY",
+        "MCP_LOG_FORMAT",
     }
 )
 
@@ -778,6 +780,13 @@ def _validate_settings(
             transport = "http" if raw_transport.lower() == "http" else "stdio"
         else:
             problems.add("MCP_TRANSPORT: must be 'stdio' or 'http'.")
+
+    # 1.12. The value is not carried in ``Settings``: logging is configured before
+    # settings load, because the moment settings fail is when the log matters most. It is
+    # validated here anyway, so a typo is reported instead of silently falling back.
+    raw_log_format = get("MCP_LOG_FORMAT")
+    if raw_log_format is not None and raw_log_format.strip().lower() not in LOG_FORMATS:
+        problems.add("MCP_LOG_FORMAT: must be 'text' or 'json'.")
 
     read_only = parse("MCP_READ_ONLY", _parse_bool, "must be true or false", True)
     gui_enabled = parse("MCP_GUI_ENABLED", _parse_bool, "must be true or false", False)

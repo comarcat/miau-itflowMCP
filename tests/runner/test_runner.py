@@ -1701,7 +1701,10 @@ async def test_audit_refusal_fails_after_bounded_retries_without_logging_details
             time.monotonic(),
         )
     assert saved is False and calls == 3
-    assert "MCP audit persistence failed after bounded retries." in caplog.text
+    # 1.12 replaced the prose message with a named event and structured fields. The intent
+    # of this test is unchanged: the failure is logged, and the upstream exception text --
+    # which can quote a ticket back -- is not.
+    assert "audit.persist_failed" in caplog.text
     assert "private note body" not in caplog.text
     await runner.shutdown()
     await db.close()

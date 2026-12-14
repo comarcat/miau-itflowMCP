@@ -104,6 +104,40 @@
         <button id="audit-previous" type="button">Previous</button>
         <span id="audit-page"></span>
         <button id="audit-next" type="button">Next</button>
+        <h3>Export</h3>
+        <p>The audit is kept for 400 days and then swept. An export is how a record outlives that, and the download itself is recorded in the panel audit, with its row count. It carries the columns of the grid above: identifiers, outcome, error code and duration. It does not carry the administrative detail column, because a download travels further than this screen.</p>
+        <a id="export-audit-csv" href="/api/audit/export?format=csv&amp;limit=5000" download>Download CSV</a>
+        <a id="export-audit-jsonl" href="/api/audit/export?format=jsonl&amp;limit=5000" download>Download JSON lines</a>
+      </section>
+
+      <section id="metrics-section">
+        <h2>Metrics</h2>
+        <p>Every number here is counted from the audit records this server already wrote, so a figure on this screen and a row in the grid above cannot disagree. Nothing is collected separately, and nothing survives longer than audit retention.</p>
+        <p>The slowest call is reported as a 95th percentile rather than an average: ten fast reads and one slow write average out to something that looks healthy.</p>
+        <label>Window <select id="metrics-window">
+          <option value="1">last hour</option>
+          <option value="24" selected>last 24 hours</option>
+          <option value="168">last 7 days</option>
+          <option value="720">last 30 days</option>
+        </select></label>
+        <button id="refresh-metrics" type="button">Refresh metrics</button>
+        <div id="metrics-totals"></div>
+        <h3>By tool</h3>
+        <div id="metrics-by-tool"></div>
+        <h3>By agent</h3>
+        <div id="metrics-by-identity"></div>
+        <h3>By error code</h3>
+        <div id="metrics-by-error"></div>
+      </section>
+
+      <section id="diagnostics-section">
+        <h2>Diagnostics</h2>
+        <p>Everything another administrator needs to diagnose this server without being sent screenshots: versions, addresses, switches, the state of the database and the shape of each identity. No secret appears in any form &mdash; a configured key is reported as configured and never as a value, a prefix or a length.</p>
+        <button id="refresh-diagnostics" type="button">Refresh diagnostics</button>
+        <a id="download-diagnostics" href="/api/diagnostics?download=1" download>Download bundle</a>
+        <div id="diagnostics-summary"></div>
+        <h3>Identities</h3>
+        <div id="diagnostics-identities"></div>
       </section>
     </main>
     <script src="/static/panel.js" defer></script>
