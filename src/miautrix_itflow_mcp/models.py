@@ -29,7 +29,7 @@ ROLE_RANK: Mapping[Role, int] = MappingProxyType(
 
 
 class ToolName(StrEnum):
-    """The 32 MCP tools. Values are the public tool names."""
+    """The 35 MCP tools. Values are the public tool names."""
 
     ITFLOW_HEALTH = "itflow_health"
     LIST_CLIENTS = "list_clients"
@@ -59,6 +59,12 @@ class ToolName(StrEnum):
     LIST_DOCUMENTS = "list_documents"
     CREATE_DOCUMENT = "create_document"
     UPDATE_DOCUMENT = "update_document"
+    # 1.9, service-desk context. All three are reads, so every role gets them from
+    # READ_TOOLS without an entry in MUTATION_MIN_ROLE; nothing in 1.9 writes a contact,
+    # an asset or a software record.
+    LIST_CONTACTS = "list_contacts"
+    LIST_ASSETS = "list_assets"
+    LIST_SOFTWARE = "list_software"
     LIST_CREDENTIALS = "list_credentials"
     CREATE_CREDENTIAL = "create_credential"
     UPDATE_CREDENTIAL = "update_credential"

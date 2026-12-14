@@ -159,6 +159,9 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
                 "list_credentials",
                 "create_credential",
                 "update_credential",
+                "list_contacts",
+                "list_assets",
+                "list_software",
             }
             result = await client.call_tool("get_project", {"project_id": 1})
             assert result.structured_content["ok"] is True
@@ -998,6 +1001,9 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             },
             "prepare_project_closure": {"project_id": 1},
             "list_credentials": {},
+            "list_contacts": {},
+            "list_assets": {},
+            "list_software": {},
             "create_credential": {
                 "name": "Denied credential",
                 "client_id": 0,
@@ -1303,6 +1309,9 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             "list_credentials": (
                 "Credential listings filter each row using its ITFlow client scope."
             ),
+            "list_contacts": ("Contact listings filter each row using its ITFlow client scope."),
+            "list_assets": ("Asset listings filter each row using its ITFlow client scope."),
+            "list_software": ("Software listings filter each row using its ITFlow client scope."),
             "create_credential": (
                 "Creation validates a supplied client scope and has no existing entity to hide."
             ),

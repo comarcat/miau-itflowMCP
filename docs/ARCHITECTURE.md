@@ -70,7 +70,7 @@ Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.loc
 ### `models.py`
 
 - `Role`: `reader`, `executor`, `orchestrator`, `owner`.
-- `ToolName` (StrEnum): las 32 herramientas. `MUTATIONS`: conjunto de las que escriben.
+- `ToolName` (StrEnum): las 35 herramientas. `MUTATIONS`: conjunto de las que escriben.
 - `Identity(name, role, client_ids, project_ids, ticket_ids)`: inmutable. `client_ids` es un conjunto explícito, donde 0 es interno. `project_ids` y `ticket_ids` son un conjunto o `None` (sin restricción adicional).
 - `Scope(client_id: int, project_id: int | None, ticket_id: int | None)`: alcance **leído de ITFlow**, nunca tomado del agente.
 - `Verification`: `verified`, `pending`, `not_applicable`.

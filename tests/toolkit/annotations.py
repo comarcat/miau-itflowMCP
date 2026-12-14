@@ -39,6 +39,9 @@ EXPECTED_DESTRUCTIVE: dict[str, bool] = {
     "update_document": True,
     "prepare_project_closure": False,
     "list_credentials": False,
+    "list_contacts": False,
+    "list_assets": False,
+    "list_software": False,
     "create_credential": False,
     "update_credential": True,
 }

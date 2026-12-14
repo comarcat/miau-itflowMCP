@@ -619,4 +619,11 @@ _PRIMARY_KEYS = {
     ReadEndpoint.TICKET_REPLIES: "ticket_reply_id",
     ReadEndpoint.DOCUMENTS: "document_id",
     ReadEndpoint.CREDENTIALS: "credential_id",
+    ReadEndpoint.CONTACTS: "contact_id",
+    ReadEndpoint.ASSETS: "asset_id",
+    ReadEndpoint.SOFTWARE: "software_id",
 }
+"""The id column each read endpoint paginates on, used by ``read_all`` to detect a page
+it has already seen. **Every** member of ``ReadEndpoint`` must appear here: a missing
+entry raises KeyError inside a generic ``except Exception`` and surfaces as an opaque
+internal error, which is how ERR-067 cost an afternoon. A contract test enforces it."""

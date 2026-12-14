@@ -107,6 +107,48 @@ Estas no son preguntas de cortesía: cada una cambia qué se construye.
 
 ---
 
+## 3a. Paso 1, hecho: contactos, activos y software (K08, parte de K07)
+
+Tres lecturas, ninguna escritura, y ningún endpoint de escritura declarado para las tres —hay una
+prueba que lo comprueba, porque «de momento no escribe» no es lo mismo que «no puede escribir».
+
+**Lo que no vuelve es lo importante.** Los `read.php` de ITFlow son `SELECT *`, y entre las columnas
+que devuelven hay tres clases de secreto:
+
+| Columna | Qué es | Dónde queda |
+|---|---|---|
+| `software_key` | La clave de licencia | **Fuera**. Es un secreto guardado junto a datos que no lo son |
+| `contact_pin` | El PIN del portal del contacto | **Fuera**. Es una credencial |
+| `*_notes` (contacto, activo, software) | Texto libre del operador | **Fuera**. Es donde alguien apunta una contraseña |
+
+La defensa no es un filtro: `entities.py` declara la lista de campos de cada entidad, así que una
+columna que no está declarada no puede salir aunque ITFlow la mande. Las pruebas siembran las tres
+a propósito y comprueban que no vuelven; una prueba que solo mirase los campos buenos pasaría
+igual sobre un modelo que dejara pasar la fila entera.
+
+| | |
+|---|---|
+| Herramientas | `list_contacts`, `list_assets`, `list_software`. **35 herramientas** desde aquí, 19 de escritura |
+| Rol | Lector, como toda lectura: no hay entrada en `MUTATION_MIN_ROLE` |
+| Alcance | Por fila y por cliente. El filtro lo hace el runner, nunca la herramienta, para que una herramienta no pueda olvidarse |
+| Oculto frente a inexistente | Una fila fuera de alcance responde exactamente igual que una que no existe |
+| Archivadas | Ocultas salvo que se pidan con `include_archived` |
+| Tope | 500 filas por listado; pasarse **falla**, no devuelve una lista corta que parece completa |
+
+**Lo que esto destapó.** `_PRIMARY_KEYS` en `client.py` dice por qué columna pagina cada endpoint, y
+los tres nuevos no estaban. El `KeyError` caía dentro de un `except Exception` genérico y el
+llamante recibía «The read could not be completed.», que no nombra nada (ERR-067). Ahora hay un
+contrato que exige una entrada por cada miembro de `ReadEndpoint`, así que el próximo endpoint
+falla en una prueba que lo nombra.
+
+**Pendiente de este paso.** Artículos de conocimiento (`kb_articles`) y categorías quedan para el
+siguiente commit, y no por falta de tiempo: un artículo **no pertenece a un cliente**, se comparte
+con varios o con todos, y una categoría no pertenece a ninguno. El runner solo acepta una lectura
+sin alcance de `itflow_health`, así que exponer categorías exige decidir antes si se amplía esa
+excepción o si se les da un alcance artificial. Eso es una decisión de diseño, no una tarea.
+
+---
+
 ## 4. Orden propuesto
 
 1. Lecturas sin riesgo primero: contactos, activos, software, artículos de conocimiento y

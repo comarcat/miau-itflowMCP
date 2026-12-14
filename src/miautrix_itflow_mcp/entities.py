@@ -507,3 +507,103 @@ class Document(_Entity):
     def scope(self) -> Scope:
         """Scope read from ITFlow: the document's client. Documents have no project or ticket."""
         return Scope(client_id=self.document_client_id)
+
+
+class Contact(_Entity):
+    """A client contact (``contacts/read.php``).
+
+    Three columns ITFlow returns are **deliberately absent**, and their absence is the
+    point of this model being a declared field list rather than a passthrough:
+
+    * ``contact_pin`` is the contact's portal PIN. It is a credential; no read of this
+      server returns a credential.
+    * ``contact_notes`` is free operator text about a person. The project has never
+      returned client notes (rule C-11), and a note field is exactly where somebody
+      writes down a password or a medical detail.
+    * ``contact_photo`` is a file path, which is of no use to an agent and is one more
+      thing that could point outside ITFlow.
+    """
+
+    contact_id: int
+    contact_name: str
+    contact_title: OptionalStr = None
+    contact_email: OptionalStr = None
+    contact_department: OptionalStr = None
+    contact_primary: Flag = None
+    contact_important: Flag = None
+    contact_billing: Flag = None
+    contact_technical: Flag = None
+    # Whether the contact receives ticket mail at all. An agent about to answer a
+    # customer needs to know this; the address itself is already above.
+    contact_ticket_emails: Flag = None
+    contact_unsubscribed_at: Date = None
+    contact_client_id: int
+    contact_created_at: Date = None
+    contact_updated_at: Date = None
+    contact_archived_at: Date = None
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: the contact's client."""
+        return Scope(client_id=self.contact_client_id)
+
+
+class Asset(_Entity):
+    """A client asset (``assets/read.php``).
+
+    ``asset_notes`` is absent for the same reason as ``contact_notes``: it is where an
+    operator writes the thing nobody wanted an agent to read back. ``asset_photo`` and
+    the invoice columns are absent because they are not support data.
+    """
+
+    asset_id: int
+    asset_type: OptionalStr = None
+    asset_name: str
+    asset_description: PlainText = None
+    asset_make: OptionalStr = None
+    asset_model: OptionalStr = None
+    asset_serial: OptionalStr = None
+    asset_os: OptionalStr = None
+    asset_status: OptionalStr = None
+    asset_physical_location: OptionalStr = None
+    asset_purchase_date: Date = None
+    asset_warranty_expire: Date = None
+    asset_install_date: Date = None
+    asset_client_id: int
+    asset_location_id: OptionalId = None
+    asset_vendor_id: OptionalId = None
+    asset_created_at: Date = None
+    asset_updated_at: Date = None
+    asset_archived_at: Date = None
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: the asset's client."""
+        return Scope(client_id=self.asset_client_id)
+
+
+class Software(_Entity):
+    """A client software record (``software/read.php``).
+
+    ``software_key`` is **absent, and must stay absent**: it is the licence key, which is
+    a secret ITFlow stores next to data that is not. A model that returned every column
+    would hand licence keys to any reader with a client scope. ``software_notes`` is
+    absent for the same reason as the other note fields.
+    """
+
+    software_id: int
+    software_name: str
+    software_description: PlainText = None
+    software_version: OptionalStr = None
+    software_type: OptionalStr = None
+    software_license_type: OptionalStr = None
+    software_seats: OptionalId = None
+    software_purchase: Date = None
+    software_expire: Date = None
+    software_client_id: int
+    software_vendor_id: OptionalId = None
+    software_created_at: Date = None
+    software_updated_at: Date = None
+    software_archived_at: Date = None
+
+    def scope(self) -> Scope:
+        """Scope read from ITFlow: the software record's client."""
+        return Scope(client_id=self.software_client_id)

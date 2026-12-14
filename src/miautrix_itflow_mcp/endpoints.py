@@ -22,6 +22,12 @@ class ReadEndpoint(StrEnum):
     TICKET_REPLIES = "ticket_replies/read.php"
     DOCUMENTS = "documents/read.php"
     CREDENTIALS = "credentials/read.php"
+    # 1.9. Service-desk context an agent needs to understand a ticket: who the client's
+    # people are, what hardware the ticket is about and what is licensed. All three are
+    # GET-only here; nothing in 1.9 writes a contact, an asset or a software record.
+    CONTACTS = "contacts/read.php"
+    ASSETS = "assets/read.php"
+    SOFTWARE = "software/read.php"
 
 
 class WriteEndpoint(StrEnum):

@@ -43,3 +43,18 @@ def test_replies_can_be_created_and_read_but_never_updated() -> None:
 def test_approvals_can_only_be_created() -> None:
     approvals = {e.value for e in WriteEndpoint if e.value.startswith("task_approvals/")}
     assert approvals == {"task_approvals/create.php"}
+
+
+def test_every_read_endpoint_has_a_pagination_key() -> None:
+    """ERR-067: a missing entry here surfaces as an opaque internal error.
+
+    ``read_all`` looks the endpoint up in ``_PRIMARY_KEYS`` to spot a page it has already
+    seen. A new ``ReadEndpoint`` without an entry raises KeyError inside a generic
+    ``except Exception``, so the caller is told "the read could not be completed" and
+    nothing names the real cause. Adding an endpoint and forgetting the key is the whole
+    failure, so the check is a contract rather than a convention.
+    """
+    from miautrix_itflow_mcp.client import _PRIMARY_KEYS
+
+    missing = [endpoint.value for endpoint in ReadEndpoint if endpoint not in _PRIMARY_KEYS]
+    assert missing == [], f"read endpoints with no pagination key: {missing}"

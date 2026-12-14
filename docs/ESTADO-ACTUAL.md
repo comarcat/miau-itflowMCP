@@ -14,7 +14,7 @@ a ITFlow, el sistema de tickets y proyectos de la empresa. El agente nunca habla
 directamente: pide una operación, el servidor decide si la identidad que llama puede hacerla, la
 ejecuta y la registra.
 
-Unas 13.100 líneas de Python en `src/`, **32 herramientas MCP** desde 1.8, 1.340 pruebas automáticas.
+Unas 13.100 líneas de Python en `src/`, **35 herramientas MCP** desde el paso 1 de 1.9, 1.365 pruebas automáticas.
 
 ## 2. Qué está instalado ahora mismo
 

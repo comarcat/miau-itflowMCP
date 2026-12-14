@@ -35,6 +35,9 @@ TABLES = {
     ReadEndpoint.TICKET_REPLIES: "ticket_replies",
     ReadEndpoint.DOCUMENTS: "documents",
     ReadEndpoint.CREDENTIALS: "credentials",
+    ReadEndpoint.CONTACTS: "contacts",
+    ReadEndpoint.ASSETS: "assets",
+    ReadEndpoint.SOFTWARE: "software",
 }
 KEYS = {
     "clients": "client_id",
@@ -49,6 +52,8 @@ KEYS = {
     "documents": "document_id",
     "credentials": "credential_id",
     "ticket_ccs": "ticket_cc_id",
+    "assets": "asset_id",
+    "software": "software_id",
 }
 SCOPE = {
     "clients": "client_id",
@@ -59,6 +64,9 @@ SCOPE = {
     "ticket_replies": "ticket_client_id",
     "documents": "document_client_id",
     "credentials": "credential_client_id",
+    "contacts": "contact_client_id",
+    "assets": "asset_client_id",
+    "software": "software_client_id",
 }
 ENDPOINTS = {e.value for e in (*ReadEndpoint, *WriteEndpoint)}
 CREATE_FAILURE = (
@@ -268,6 +276,12 @@ class FakeITFlow:
 
     def seed_document(self, **values: Any) -> dict[str, Any]:
         return self.seed("documents", **values)
+
+    def seed_asset(self, **values: Any) -> dict[str, Any]:
+        return self.seed("assets", **values)
+
+    def seed_software(self, **values: Any) -> dict[str, Any]:
+        return self.seed("software", **values)
 
     @asynccontextmanager
     async def loopback(self) -> AsyncIterator[str]:
@@ -633,7 +647,16 @@ class FakeITFlow:
         elif key in p:
             iid = _intval(p[key])
             rows = [r for r in rows if _intval(r.get(key)) == iid]
-        if table in {"clients", "projects", "tickets", "documents"} and "client_id" in p:
+        scoped_by_client = {
+            "clients",
+            "projects",
+            "tickets",
+            "documents",
+            "contacts",
+            "assets",
+            "software",
+        }
+        if table in scoped_by_client and "client_id" in p:
             cid = _intval(p["client_id"])
             rows = [r for r in rows if _intval(r.get(SCOPE[table], 0)) == cid]
         if table == "ticket_replies":
@@ -663,6 +686,13 @@ class FakeITFlow:
                     rows = [r for r in rows if r.get("ticket_reply_type") == reply_type]
             if not _intval(p.get("include_archived", 0)):
                 rows = [r for r in rows if not r.get("ticket_reply_archived_at")]
+        if table in {"contacts", "assets", "software"} and not _intval(p.get("archived", 0)):
+            archived = {
+                "contacts": "contact_archived_at",
+                "assets": "asset_archived_at",
+                "software": "software_archived_at",
+            }[table]
+            rows = [r for r in rows if not r.get(archived)]
         if table == "documents":
             rows = [r for r in rows if not r.get("document_archived_at")]
             for row in rows:

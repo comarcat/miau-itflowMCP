@@ -244,7 +244,7 @@ async def test_health_stops_on_unavailable_and_bounds_total_duration(monkeypatch
     assert len(api.calls) <= 3
     statuses = result.structured_content["data"]["read_endpoints"]
     assert statuses[ReadEndpoint.CLIENTS.value] == "unavailable"
-    assert sum(value == "not_checked" for value in statuses.values()) == 5
+    assert sum(value == "not_checked" for value in statuses.values()) == len(ReadEndpoint) - 2
 
 
 @pytest.mark.anyio
@@ -309,7 +309,10 @@ async def test_health_review_states_are_bounded_and_classified(
     elif state == "closed_port":
         assert data["itflow_available"] is False
         assert data["read_endpoints"][ReadEndpoint.CLIENTS.value] == "unavailable"
-        assert sum(value == "not_checked" for value in data["read_endpoints"].values()) == 5
+        assert (
+            sum(value == "not_checked" for value in data["read_endpoints"].values())
+            == len(ReadEndpoint) - 2
+        )
     elif state == "wrong_key":
         assert data["itflow_available"] is True
         assert set(data["read_endpoints"].values()) == {"denied"}
@@ -317,7 +320,10 @@ async def test_health_review_states_are_bounded_and_classified(
         missing = ReadEndpoint.PROJECTS if state == "projects_404" else ReadEndpoint.TASKS
         assert data["itflow_available"] is True
         assert data["read_endpoints"][missing.value] == "missing"
-        assert sum(value == "available" for value in data["read_endpoints"].values()) == 5
+        assert (
+            sum(value == "available" for value in data["read_endpoints"].values())
+            == len(ReadEndpoint) - 2
+        )
     elif state == "slow":
         assert data["itflow_available"] is False
         assert data["probe_timed_out"] is True
@@ -325,7 +331,10 @@ async def test_health_review_states_are_bounded_and_classified(
     elif state == "html_520":
         assert data["itflow_available"] is True
         assert data["read_endpoints"][ReadEndpoint.CLIENTS.value] == "unavailable"
-        assert sum(value == "available" for value in data["read_endpoints"].values()) == 5
+        assert (
+            sum(value == "available" for value in data["read_endpoints"].values())
+            == len(ReadEndpoint) - 2
+        )
     else:
         assert state == "html_403"
         assert data["itflow_available"] is False
@@ -370,7 +379,8 @@ async def test_health_expiry_marks_unfinished_probes_not_checked(monkeypatch) ->
     assert data["probe_timed_out"] is True
     statuses = data["read_endpoints"]
     assert sum(value == "available" for value in statuses.values()) == 3
-    assert sum(value == "not_checked" for value in statuses.values()) == 3
+    # Everything probed that was not one of the three fast endpoints.
+    assert sum(value == "not_checked" for value in statuses.values()) == len(ReadEndpoint) - 4
     assert data["itflow_available"] is True
 
 
@@ -392,13 +402,16 @@ async def test_health_reports_fixed_denial_source_without_upstream_text() -> Non
     data = result.structured_content["data"]
     assert data["itflow_available"] is True
     assert data["read_endpoints"][ReadEndpoint.CLIENTS.value] == "denied"
+    # Every probed endpoint, derived rather than listed: a new read endpoint must not
+    # silently drop out of this assertion. Credentials is the only one never probed.
     assert data["read_endpoint_denial_reasons"] == {
-        ReadEndpoint.CLIENTS.value: "ITFlow refused the request.",
-        ReadEndpoint.PROJECTS.value: "An intermediary refused the request.",
-        ReadEndpoint.TICKETS.value: "An intermediary refused the request.",
-        ReadEndpoint.TASKS.value: "An intermediary refused the request.",
-        ReadEndpoint.TICKET_REPLIES.value: "An intermediary refused the request.",
-        ReadEndpoint.DOCUMENTS.value: "An intermediary refused the request.",
+        endpoint.value: (
+            "ITFlow refused the request."
+            if endpoint is ReadEndpoint.CLIENTS
+            else "An intermediary refused the request."
+        )
+        for endpoint in ReadEndpoint
+        if endpoint is not ReadEndpoint.CREDENTIALS
     }
 
 

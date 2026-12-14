@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 import pytest
 
+from miautrix_itflow_mcp.endpoints import ReadEndpoint
 from miautrix_itflow_mcp.models import ROLE_TOOLS, Identity, Role, ToolName, tools_for_identity
 
 from .test_identity_lifecycle import _create, _identity, _login, _panel
@@ -168,13 +169,10 @@ async def test_the_capability_probe_reports_every_read_endpoint(tmp_path: Path) 
         assert body["identity"] == "probe-target"
         # The host is unreachable in tests; the point is that every probed endpoint got
         # one word of state and nothing else.
+        # Derived, not listed: a read endpoint added later must appear here without a
+        # test edit, and credentials must stay out.
         assert set(body["read_endpoints"]) == {
-            "clients/read.php",
-            "tickets/read.php",
-            "projects/read.php",
-            "tasks/read.php",
-            "documents/read.php",
-            "ticket_replies/read.php",
+            endpoint.value for endpoint in ReadEndpoint if endpoint is not ReadEndpoint.CREDENTIALS
         }
         assert all(
             state in {"available", "missing", "denied", "unavailable", "unreachable"}
