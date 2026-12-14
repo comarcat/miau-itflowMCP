@@ -1,4 +1,7 @@
-# Diferencias entre 1.5.0 (instalada) y 1.6.1 (sin instalar)
+# Diferencias entre 1.5.0 y 1.6.1
+
+> **Al dia 2026-12-13: 1.6.1 esta instalada en produccion** (`release-fafe483431e36831`).
+> Este documento se conserva como el diff que respaldo la decision.
 
 | | |
 |---|---|

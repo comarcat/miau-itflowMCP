@@ -10,7 +10,7 @@ porque un revisor pierde el tiempo si no sabe cual es cual.
 | El panel **no crea administradores** | Es la accion con la que un panel comprometido se multiplica. Solo el instalador, por SSH (D-60) |
 | El panel **no reinicia el servicio** | Exigiria privilegios que el usuario del servicio no tiene. En su lugar, recarga en caliente |
 | El panel **no muestra nada de ITFlow** | Evita renderizar texto de clientes en una interfaz expuesta (D-41) |
-| **No hay rollback** desde 1.5 | Una base migrada no la entiende una version anterior (D-36) |
+| **No hay rollback por debajo de 1.5** | Una base migrada no la entiende una version anterior (D-36). **Entre versiones 1.5 en adelante si lo hay**: medido el 2026-12-13 con 1.6.1 instalada, `rollback --preview` prepara la vuelta a 1.5.0 sin restaurar la base |
 | **No hay recuperacion de contrasena por correo** | Exigiria SMTP saliente; es decision aparte |
 | **Un POST nunca se reintenta** | Reintentar duplica tickets y horas en un sistema de facturacion |
 | El panel **no puede levantar los techos** del entorno | Solo puede estrechar, nunca abrir |

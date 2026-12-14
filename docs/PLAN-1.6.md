@@ -57,7 +57,7 @@ quedarse obsoleto, y eso es lo que ahora hace `test_gui_criteria_traceability.py
 | RG04 regresión | Cumple | la suite cubre lo anterior |
 | RG05 seguridad, autorización, integridad | Parcial | en simulación sí; en producción con concurrencia real no |
 | RG06 instalación limpia | Parcial | validada en 1.5.0, no reejecutada en 1.6.0 |
-| RG07 upgrade desde la versión anterior | **Falta para 1.6.0** | es exactamente lo que se decide ahora |
+| RG07 upgrade desde la versión anterior | Cumple | upgrade 1.5.0 → 1.6.1 ejecutado en produccion el 2026-12-13, salida 0, servicio activo y sano, datos intactos |
 | RG08 recuperación ejercitada | **Movido a 2.0** | D-65, decision del owner. Es la excepcion documentada que exige la seccion 5 del roadmap |
 | RG09 documentación y esquemas al día | Cumple | `MCP_TOOLS.md` volcado del registro vivo |
 | RG10 registro de defectos reconciliado | Cumple | 64 entradas, ninguna con estado de una ronda pasada |
@@ -95,13 +95,13 @@ ficheros; `mypy --strict` 0 sobre 27 ficheros.
 | B5 | Pruebas en navegador real | Hecho: 6 en Chromium. **Encontraron ERR-064** |
 | — | ERR-064, regresion de 1.6.0 descubierta por B5 | Arreglado y fijado |
 
-**Lo que queda antes de poder instalar:**
+**Hecho el 2026-12-13, despues de B1–B5:**
 
 | Orden | Trabajo | Por qué |
 |---|---|---|
 | C1 | ~~Volver a medir LAN-1b~~ | **Hecho, y falla.** Devuelve 200 en vez del codigo 60: la raiz Origin de Cloudflare quedo en el almacen del sistema del LXC. Registrado como **S-24**. Nada del MCP la necesita; quitarla es un cambio en el servidor del owner y espera su visto bueno |
-| C2 | Empaquetar **1.6.1** y verificarlo | 1.6.0 lleva ERR-064; no debe instalarse |
-| C3 | Aprobacion del owner y snapshot de Proxmox | RG13 y D-36 |
+| C2 | ~~Empaquetar **1.6.1**~~ | **Hecho**, 39/39 huellas con salida 0 |
+| C3 | ~~Aprobacion del owner y snapshot~~ | **Hecho e instalado el 2026-12-13**, `release-fafe483431e36831`, sin desviacion de procedimiento. Registro en `INSTALL-APPROVAL.md` |
 | C4 | Decidir si se retira la raiz Origin del almacen del sistema (S-24) | No bloquea el upgrade; es higiene de confianza en produccion |
 
 **Movido a 2.0 por D-65:** el ensayo de recuperacion (RG08) y la segunda barrera del panel.

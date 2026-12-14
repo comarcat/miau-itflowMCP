@@ -769,3 +769,53 @@ verificado, porque contenia `MCP_SECRET_KEY` y el diseno prohibe dejar copias de
 
 Sin snapshot previa a este cambio. Es una linea de configuracion reversible editando el mismo
 fichero y reiniciando, no una migracion, asi que la snapshot del upgrade sigue sirviendo.
+
+## 2026-12-13 — Upgrade a 1.6.1
+
+Autorizado por el owner con la snapshot ya tomada: «ya hice la snapshot, instala 1.6.1». La
+versión **1.6.0 nunca se instaló**, por decisión propia: lleva ERR-064.
+
+| Paso | Resultado |
+|---|---|
+| Bundle | `dist/release-1.6.1`, 11 MB. **39/39 hashes `OK` en origen y otra vez en destino**, salida 0 las dos veces |
+| Estado previo | `release-19ed712786ee1933` (1.5.0), `service=active`, `health=healthy`, `interrupted=no` |
+| `upgrade` | `Upgrade completado: release-fafe483431e36831; servicio=activo`, salida **0** |
+| `status` después, como manda el runbook | `service=active`, `health=healthy`, `isolation=verified in service namespace`, `interrupted=no`, salida 0 |
+| Versión instalada | `1.6.1`, leída del paquete del propio venv del servicio |
+| Esquema de base | `user_version = 5`, **sin cambio**, como estaba previsto |
+| Datos | 1 administrador y 5 identidades, intactos |
+
+### Lo que se midió, y no solo se supuso
+
+| Comprobación | Medición |
+|---|---|
+| `/healthz` por el oyente real | `{"status":"ok"}` |
+| Rutas del panel | `/` → **303**, `/login` → **200**, `/healthz` → **200**, `/mcp` → **401** sin token |
+| `itflow_health` desde mi propia conexión de agente, por el túnel | `mcp_version: 1.6.1`, `itflow_available: true`, los seis endpoints de lectura `available`, `read_only: false`, `credentials_configured: false` |
+| **ERR-064**, el arreglo del panel | `panel.js` en el venv instalado tiene `loginError` dos veces y **cero** ocurrencias del `showStatus` defectuoso |
+| **ERR-062**, el mensaje nuevo | Ejecutado `admin-create` con el servicio activo: responde «The service is holding the database… Stop it, create the administrator, and start it again» con los tres comandos, salida 2. **Nada quedó a medias**: `admin_users` sigue en 1 y no hay fila `admin.created` nueva |
+
+### Un hallazgo que cambia una limitación
+
+**Por primera vez desde 1.5 el rollback existe de verdad.** `status` imprime
+`rollback-target-backup=available`, y esta vez **no miente**: `rollback --preview` responde
+`Rollback preparado: release-19ed712786ee1933; restaurar base=no`, con salida 0.
+
+La razón es que el destino es **1.5.0**, que comparte el esquema 5 con 1.6.1, así que la guarda de
+D-36 —que rechaza volver por debajo de 1.5— no se dispara. ERR-060 describía exactamente la
+situación contraria: `status` anunciando un respaldo utilizable mientras el instalador rechazaba
+el rollback. Esa frase ya no es engañosa porque el rollback que anuncia es real.
+
+**Lo que esto no cambia:** volver **por debajo de 1.5** sigue prohibido, y la snapshot de Proxmox
+sigue siendo la red de seguridad para ese caso.
+
+### Lo que queda abierto después de instalar
+
+- **S-24**: la raíz Origin de Cloudflare sigue en el almacén de confianza del sistema del LXC.
+  **No la toqué**: el owner no se ha pronunciado, y quitarla es un cambio en su servidor. Nada del
+  MCP la necesita.
+- **G5 y G6** siguen sin cerrarse, y la mitad de producción de A03–A18 sigue sin levantarse.
+- El ensayo de recuperación y la segunda barrera del panel están **movidos a 2.0** por D-65.
+
+**Desviación de procedimiento: ninguna.** Snapshot antes, bundle verificado dos veces, `status`
+después del `upgrade` y no en lugar de él, y cada afirmación de arriba medida en el servidor.
