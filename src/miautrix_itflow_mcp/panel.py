@@ -1737,6 +1737,34 @@ class Panel:
                 return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
             return JSONResponse({"ok": True})
 
+    async def public_replies(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=request.method == "PATCH")
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if request.method == "GET":
+            configuration = await self.admin.load_public_reply_configuration()
+            return JSONResponse({"public_replies": configuration})
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            try:
+                proposal = await request.json()
+                if not isinstance(proposal, dict):
+                    raise ValueError
+                proposal.pop("csrf_token", None)
+                await self.admin.save_public_reply_configuration(
+                    proposal,
+                    session.username,
+                    request.client.host if request.client else "unknown",
+                )
+            except (ValueError, json.JSONDecodeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            except ConfigError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": True})
+
     def routes(self) -> list[Route]:
         return [
             Route("/", self.root, methods=["GET"]),
@@ -1762,6 +1790,7 @@ class Panel:
             Route("/api/identities/{name:str}/api-key", self.identity_api_key, methods=["PATCH"]),
             Route("/api/identities/{name:str}", self.identity_update, methods=["PATCH"]),
             Route("/api/settings", self.settings, methods=["GET", "PATCH"]),
+            Route("/api/public-replies", self.public_replies, methods=["GET", "PATCH"]),
             Route("/api/session", self.session_info, methods=["GET"]),
             Route("/api/users/{username:str}", self.user_action, methods=["DELETE"]),
             Route(

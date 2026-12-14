@@ -7,6 +7,7 @@ import json
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -112,6 +113,157 @@ async def test_panel_auth_cookie_sessions_csrf_and_restart(tmp_path) -> None:
         panel._sessions[absolute_id].created -= 8 * 60 * 60 + 1
         assert (await client.get("/api/users")).status_code == 401
         assert absolute_id not in panel._sessions
+
+
+@pytest.mark.anyio
+async def test_public_reply_settings_require_login_csrf_and_save_atomically(tmp_path) -> None:
+    async with _panel(tmp_path) as (admin, _panel_impl, client):
+        assert (await client.get("/api/public-replies")).status_code == 401
+        valid_unauthenticated_patch = {
+            "enabled": False,
+            "company_name": "",
+            "client_ids": [],
+            "ticket_cooldown_minutes": 10,
+            "client_daily_limit": 20,
+            "identity_permissions": {},
+        }
+        assert (
+            await client.patch("/api/public-replies", json=valid_unauthenticated_patch)
+        ).status_code == 401
+        await admin.create_identity("agent-a", "orchestrator", [1], [], None, "alpha", "test")
+        csrf = await _login(client)
+        assert (await client.get("/api/public-replies")).status_code == 200
+        malformed = await client.patch("/api/public-replies", content=b"{", headers=_csrf(csrf))
+        # The existing double-submit guard rejects malformed JSON before the handler
+        # can parse it because the body cannot carry the required CSRF token.
+        assert malformed.status_code == 401
+        before = await admin.load_settings_mapping()
+        proposal = {
+            "enabled": True,
+            "company_name": "  Example Company  ",
+            "client_ids": [],
+            "ticket_cooldown_minutes": 10,
+            "client_daily_limit": 20,
+            "identity_permissions": {"agent-a": True},
+            "csrf_token": csrf,
+        }
+        no_csrf = await client.patch(
+            "/api/public-replies", json={k: v for k, v in proposal.items() if k != "csrf_token"}
+        )
+        assert no_csrf.status_code == 401
+        headers = _csrf(csrf)
+        saved = await client.patch("/api/public-replies", json=proposal, headers=headers)
+        assert saved.status_code == 200
+        config = (await client.get("/api/public-replies")).json()["public_replies"]
+        assert config["public_reply_enabled"] is True
+        assert config["public_reply_company_name"] == "Example Company"
+        assert config["identity_permissions"] == [
+            {"name": "agent-a", "identity_enabled": True, "enabled": True}
+        ]
+
+        invalid = {**proposal, "company_name": "Changed", "client_ids": [0]}
+        rejected = await client.patch("/api/public-replies", json=invalid, headers=headers)
+        assert rejected.status_code == 400
+        unknown_identity = {**proposal, "identity_permissions": {"unknown": True}}
+        rejected_identity = await client.patch(
+            "/api/public-replies", json=unknown_identity, headers=headers
+        )
+        assert rejected_identity.status_code == 400
+        unknown_field = {**proposal, "freeform_signature": "not allowed"}
+        rejected_field = await client.patch(
+            "/api/public-replies", json=unknown_field, headers=headers
+        )
+        assert rejected_field.status_code == 400
+
+        after = await admin.load_settings_mapping()
+        assert after == {
+            **before,
+            **{key: value for key, value in after.items() if key.startswith("public_reply_")},
+        }
+        audit = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT action,detail_json FROM admin_audit "
+                "WHERE action='public_reply.settings_updated'"
+            ).fetchall()
+        )
+        assert len(audit) == 1
+        assert "Example Company" not in audit[0][1]
+        assert "freeform_signature" not in audit[0][1]
+
+
+@pytest.mark.anyio
+async def test_public_reply_metrics_show_aggregate_decisions_without_content(tmp_path) -> None:
+    async with _panel(tmp_path) as (admin, _panel_impl, client):
+        await admin.create_identity("agent-a", "orchestrator", [1], [], None, "alpha", "test")
+        await _login(client)
+        now = datetime.now(UTC) - timedelta(minutes=2)
+        await admin.evaluate_public_reply_rate(
+            "agent-a", 12, 44, now, ticket_cooldown_minutes=10, client_daily_limit=20
+        )
+        await admin.evaluate_public_reply_rate(
+            "agent-a",
+            12,
+            44,
+            now + timedelta(minutes=1),
+            ticket_cooldown_minutes=10,
+            client_daily_limit=20,
+        )
+        await admin.database.admin_write(
+            lambda db: db.executemany(
+                "INSERT INTO public_reply_rate_events(identity_name,client_id,ticket_id,"
+                "occurred_at_utc,decision,reason_code) VALUES(?,?,?,?,?,?)",
+                [
+                    (
+                        "agent-a",
+                        12,
+                        45,
+                        (now - timedelta(days=31)).isoformat(),
+                        "accepted",
+                        None,
+                    ),
+                    (
+                        "agent-a",
+                        12,
+                        46,
+                        (now + timedelta(days=1)).isoformat(),
+                        "rejected",
+                        "client_daily_limit",
+                    ),
+                ],
+            )
+        )
+        response = await client.get("/api/public-replies")
+        assert response.status_code == 200
+        body = response.json()["public_replies"]
+        assert body["rate_decisions_30d"] == [
+            {"decision": "accepted", "reason": None, "count": 1},
+            {"decision": "rejected", "reason": "ticket_cooldown", "count": 1},
+        ]
+        assert "12" not in str(body) and "44" not in str(body)
+        assert "message" not in str(body).lower()
+
+
+@pytest.mark.anyio
+async def test_identity_issuance_and_rotation_keep_login_csrf_and_one_time_read_guards(
+    tmp_path,
+) -> None:
+    async with _panel(tmp_path) as (admin, _panel_impl, client):
+        create = {"name": "fake-agent", "role": "reader", "client_ids": [0]}
+        assert (await client.post("/api/identities", json=create)).status_code == 401
+        assert (await client.post("/api/identities/fake-agent/token", json={})).status_code == 401
+        await admin.create_identity("fake-agent", "reader", [0], None, None, "alpha", "test")
+        csrf = await _login(client)
+        headers = _csrf(csrf)
+        create_rejected = await client.post("/api/identities", json=create, headers=headers)
+        assert create_rejected.status_code == 401
+        rotate_rejected = await client.post(
+            "/api/identities/fake-agent/token", json={}, headers=headers
+        )
+        assert rotate_rejected.status_code == 401
+        listed = await client.get("/api/identities")
+        assert listed.status_code == 200
+        assert "token" not in listed.text
+        assert "token_sha256" not in listed.text
 
 
 @pytest.mark.anyio

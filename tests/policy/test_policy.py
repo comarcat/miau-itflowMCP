@@ -221,3 +221,47 @@ def test_a_ticket_only_identity_does_not_get_whole_created_projects(role) -> Non
     assert subject.allows(identity, Scope(0, project_id=1, ticket_id=6))
     assert not subject.allows(identity, Scope(0, project_id=1))
     assert not subject.allows(identity, Scope(0, project_id=1, ticket_id=7))
+
+
+def test_public_reply_gate_requires_global_and_explicit_identity_permission() -> None:
+    subject = policy(clients=frozenset({0, 10}), projects=frozenset({7}))
+    identity = Identity("agent", Role.ORCHESTRATOR, frozenset({10}), project_ids=frozenset({7}))
+    scope = Scope(10, project_id=7, ticket_id=70)
+    subject.authorize_public_reply(
+        identity,
+        scope,
+        globally_enabled=True,
+        permission_enabled=True,
+        allowed_client_ids=frozenset(),
+    )
+    for global_enabled, permission_enabled in ((False, True), (True, False)):
+        with pytest.raises(AppError) as caught:
+            subject.authorize_public_reply(
+                identity,
+                scope,
+                globally_enabled=global_enabled,
+                permission_enabled=permission_enabled,
+                allowed_client_ids=frozenset(),
+            )
+        assert caught.value.code is ErrorCode.FORBIDDEN
+
+
+def test_public_reply_scope_uses_existing_err058_policy_and_client_allowlist() -> None:
+    subject = policy(clients=frozenset({0, 10}), projects=frozenset({7}), created=frozenset({8}))
+    identity = Identity(
+        "project-two", Role.ORCHESTRATOR, frozenset({10}), project_ids=frozenset({7})
+    )
+    for scope, allowed_clients in (
+        (Scope(10, project_id=8, ticket_id=80), frozenset()),
+        (Scope(0, project_id=7, ticket_id=70), frozenset()),
+        (Scope(10, project_id=7, ticket_id=70), frozenset({0})),
+    ):
+        with pytest.raises(AppError) as caught:
+            subject.authorize_public_reply(
+                identity,
+                scope,
+                globally_enabled=True,
+                permission_enabled=True,
+                allowed_client_ids=allowed_clients,
+            )
+        assert caught.value.code is ErrorCode.NOT_FOUND

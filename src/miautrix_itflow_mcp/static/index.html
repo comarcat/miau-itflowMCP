@@ -45,8 +45,9 @@
         <div id="token-notice" role="alertdialog" aria-labelledby="token-title" hidden>
           <h3 id="token-title">Copy this token now</h3>
           <p>This token is shown once and cannot be viewed again after you close this notice.</p>
-          <code id="new-token"></code>
+          <input id="new-token" type="text" readonly aria-label="New MCP token">
           <button id="copy-token" type="button">Copy token</button>
+          <button id="select-token" type="button">Select token</button>
           <button id="close-token" type="button">Close</button>
         </div>
         <div id="identities"></div>
@@ -71,6 +72,26 @@
           <button type="submit">Save configuration</button>
         </form>
         <p id="settings-status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="public-replies-section">
+        <h2>Public reply gate settings</h2>
+        <p>These settings configure a future public reply gate only. They do not send, reserve, or confirm delivery of a reply.</p>
+        <form id="public-replies-form">
+          <label><input id="public-replies-enabled" type="checkbox"> Enable the global public reply gate</label>
+          <label>Company name for the required signature <input id="public-replies-company-name" autocomplete="organization"></label>
+          <p>The server will append this company name as the entire signature. It cannot be removed while the gate is enabled.</p>
+          <label>Allowed client IDs (blank means all clients already in identity scope) <input id="public-replies-client-ids"></label>
+          <label>Ticket cooldown in minutes <input id="public-replies-ticket-cooldown" type="number" min="1" step="1" required></label>
+          <label>Accepted replies per client per UTC day <input id="public-replies-daily-limit" type="number" min="1" step="1" required></label>
+          <h3>Explicit identity permissions</h3>
+          <div id="public-replies-identities"></div>
+          <button type="submit">Save public reply gate settings</button>
+        </form>
+        <p id="public-replies-status" role="status" aria-live="polite"></p>
+        <h3>Gate decisions, last 30 days</h3>
+        <p>Aggregate gate decisions only; rejected decisions do not count against accepted reply limits. No message text is stored.</p>
+        <div id="public-replies-metrics"></div>
       </section>
 
       <section id="users-section">

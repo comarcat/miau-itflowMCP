@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import tomllib
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -37,6 +37,54 @@ if TYPE_CHECKING:
 
 _ALGORITHM = "AES-256-GCM"
 _VERSION = 1
+_PUBLIC_REPLY_DEFAULTS: dict[str, object] = {
+    "public_reply_enabled": False,
+    "public_reply_company_name": "",
+    "public_reply_client_ids": [],
+    "public_reply_ticket_cooldown_minutes": 10,
+    "public_reply_client_daily_limit": 20,
+}
+_PUBLIC_REPLY_REASONS = frozenset(
+    {
+        "global_disabled",
+        "identity_not_permitted",
+        "scope_not_permitted",
+        "client_not_allowed",
+        "missing_company_name",
+        "ticket_cooldown",
+        "client_daily_limit",
+    }
+)
+_SQLITE_INTEGER_MAX = (1 << 63) - 1
+
+
+def _utc_text(value: datetime) -> str:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("A timezone-aware datetime is required.")
+    try:
+        return value.astimezone(UTC).isoformat()
+    except (OverflowError, ValueError):
+        raise ValueError("Datetime is outside the representable UTC range.") from None
+
+
+def _subtract_utc_minutes(value: datetime, minutes: int) -> tuple[datetime, bool]:
+    """Subtract an SQLite-valid minute count, saturating at datetime.min UTC.
+
+    SQLite accepts signed 64-bit integers, but datetime.timedelta does not accept that
+    many minutes. Computing the bounded UTC offset in microseconds avoids that overflow.
+    """
+    normalized = value.astimezone(UTC)
+    elapsed = normalized - datetime.min.replace(tzinfo=UTC)
+    elapsed_microseconds = (
+        elapsed.days * 86_400_000_000 + elapsed.seconds * 1_000_000 + elapsed.microseconds
+    )
+    delta_microseconds = minutes * 60_000_000
+    saturated = delta_microseconds > elapsed_microseconds
+    return (
+        datetime.min.replace(tzinfo=UTC)
+        + timedelta(microseconds=max(0, elapsed_microseconds - delta_microseconds)),
+        saturated,
+    )
 
 
 def secret_key_from_environment(value: str | None) -> bytes:
@@ -363,6 +411,278 @@ class AdminStorage:
             ).fetchall()
         )
         return {str(key): json.loads(value) for key, value in rows}
+
+    async def load_public_reply_configuration(self) -> dict[str, object]:
+        """Return public reply controls and redacted aggregate decisions for the panel."""
+        settings = await self.load_settings_mapping()
+        values = dict(_PUBLIC_REPLY_DEFAULTS)
+        values.update({key: settings[key] for key in _PUBLIC_REPLY_DEFAULTS if key in settings})
+        metrics_end = datetime.now(UTC)
+        metrics_start = metrics_end - timedelta(days=30)
+
+        def read(db: sqlite3.Connection) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+            identities = db.execute(
+                "SELECT i.name,i.enabled,COALESCE(p.enabled,0) "
+                "FROM identities AS i LEFT JOIN public_reply_identity_permissions AS p "
+                "ON p.identity_name=i.name ORDER BY i.name"
+            ).fetchall()
+            decisions = db.execute(
+                "SELECT decision,reason_code,count(*) FROM public_reply_rate_events "
+                "WHERE occurred_at_utc>=? AND occurred_at_utc<=? "
+                "GROUP BY decision,reason_code "
+                "ORDER BY decision,reason_code",
+                (_utc_text(metrics_start), _utc_text(metrics_end)),
+            ).fetchall()
+            return identities, decisions
+
+        identities, decisions = await self.database.admin_read(read)
+        return {
+            **values,
+            "identity_permissions": [
+                {"name": str(row[0]), "identity_enabled": bool(row[1]), "enabled": bool(row[2])}
+                for row in identities
+            ],
+            "rate_decisions_30d": [
+                {"decision": str(row[0]), "reason": row[1], "count": int(row[2])}
+                for row in decisions
+            ],
+        }
+
+    async def public_reply_identity_permission(self, identity_name: str) -> bool:
+        """Return true only for an existing, active identity with an explicit grant."""
+        row = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT i.enabled,COALESCE(p.enabled,0) FROM identities AS i "
+                "LEFT JOIN public_reply_identity_permissions AS p ON p.identity_name=i.name "
+                "WHERE i.name=?",
+                (identity_name,),
+            ).fetchone()
+        )
+        return row is not None and bool(row[0]) and bool(row[1])
+
+    async def save_public_reply_configuration(
+        self,
+        proposal: Mapping[str, object],
+        actor: str,
+        source: str,
+    ) -> None:
+        """Validate and atomically save controls, grants, and a redacted admin audit row."""
+        expected = {
+            "enabled",
+            "company_name",
+            "client_ids",
+            "ticket_cooldown_minutes",
+            "client_daily_limit",
+            "identity_permissions",
+        }
+        if set(proposal) != expected:
+            raise ConfigError(["Public reply settings are invalid."])
+        enabled = proposal["enabled"]
+        company_name = proposal["company_name"]
+        client_ids = proposal["client_ids"]
+        cooldown = proposal["ticket_cooldown_minutes"]
+        daily_limit = proposal["client_daily_limit"]
+        permissions = proposal["identity_permissions"]
+        if not isinstance(enabled, bool):
+            raise ConfigError(["Public reply settings are invalid."])
+        if not isinstance(company_name, str):
+            raise ConfigError(["Public reply settings are invalid."])
+        if any(ord(character) < 32 or 127 <= ord(character) < 160 for character in company_name):
+            raise ConfigError(["Company name must not contain control characters."])
+        company_name = company_name.strip()
+        if enabled and not company_name:
+            raise ConfigError(["A company name is required to enable public replies."])
+        if (
+            not isinstance(client_ids, list)
+            or any(
+                not isinstance(item, int)
+                or isinstance(item, bool)
+                or item <= 0
+                or item > _SQLITE_INTEGER_MAX
+                for item in client_ids
+            )
+            or len(set(client_ids)) != len(client_ids)
+        ):
+            raise ConfigError(["Public reply client IDs are invalid."])
+        for value in (cooldown, daily_limit):
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value <= 0
+                or value > _SQLITE_INTEGER_MAX
+            ):
+                raise ConfigError(["Public reply limits must be positive integers."])
+        if not isinstance(permissions, dict) or any(
+            not isinstance(name, str) or not name or not isinstance(grant, bool)
+            for name, grant in permissions.items()
+        ):
+            raise ConfigError(["Identity permissions are invalid."])
+
+        encoded = {
+            "public_reply_enabled": enabled,
+            "public_reply_company_name": company_name,
+            "public_reply_client_ids": client_ids,
+            "public_reply_ticket_cooldown_minutes": cooldown,
+            "public_reply_client_daily_limit": daily_limit,
+        }
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> None:
+            for name in permissions:
+                if db.execute("SELECT 1 FROM identities WHERE name=?", (name,)).fetchone() is None:
+                    raise ConfigError(["Identity permissions refer to an unavailable identity."])
+            for key, value in encoded.items():
+                db.execute(
+                    "INSERT INTO mcp_settings(key,value_json) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                    (key, json.dumps(value, separators=(",", ":"))),
+                )
+            db.execute("DELETE FROM public_reply_identity_permissions")
+            db.executemany(
+                "INSERT INTO public_reply_identity_permissions(identity_name,enabled) VALUES(?,?)",
+                [(name, int(grant)) for name, grant in permissions.items()],
+            )
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "public_reply.settings_updated",
+                    source,
+                    json.dumps(
+                        {"fields": sorted(encoded), "identity_permissions": len(permissions)},
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+
+        await self.database.admin_write(write)
+
+    async def record_public_reply_rejection(
+        self,
+        identity_name: str,
+        client_id: int,
+        ticket_id: int,
+        occurred_at: datetime,
+        *,
+        reason_code: str,
+    ) -> None:
+        """Persist a fixed-vocabulary rejection without request content or IDs in a response."""
+        if reason_code not in _PUBLIC_REPLY_REASONS:
+            raise ValueError("Invalid public reply rate reason.")
+        if (
+            isinstance(client_id, bool)
+            or not isinstance(client_id, int)
+            or client_id <= 0
+            or client_id > _SQLITE_INTEGER_MAX
+            or isinstance(ticket_id, bool)
+            or not isinstance(ticket_id, int)
+            or ticket_id <= 0
+            or ticket_id > _SQLITE_INTEGER_MAX
+            or not isinstance(identity_name, str)
+            or not identity_name
+            or occurred_at.tzinfo is None
+            or occurred_at.utcoffset() is None
+        ):
+            raise ValueError("Invalid public reply rate event.")
+        stamp = _utc_text(occurred_at)
+        await self.database.admin_write(
+            lambda db: db.execute(
+                "INSERT INTO public_reply_rate_events(identity_name,client_id,ticket_id,"
+                "occurred_at_utc,decision,reason_code) VALUES(?,?,?,?,?,?)",
+                (identity_name, client_id, ticket_id, stamp, "rejected", reason_code),
+            )
+        )
+
+    async def evaluate_public_reply_rate(
+        self,
+        identity_name: str,
+        client_id: int,
+        ticket_id: int,
+        occurred_at: datetime,
+        *,
+        ticket_cooldown_minutes: int,
+        client_daily_limit: int,
+    ) -> str | None:
+        """Atomically record a rate gate decision; accepted means allowed, not delivered."""
+        for value in (ticket_cooldown_minutes, client_daily_limit):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value <= 0
+                or value > _SQLITE_INTEGER_MAX
+            ):
+                raise ValueError("Invalid public reply rate limit.")
+        stamp = _utc_text(occurred_at)
+        utc_now = occurred_at.astimezone(UTC)
+        cooldown_boundary, cooldown_saturated = _subtract_utc_minutes(
+            utc_now, ticket_cooldown_minutes
+        )
+        cooldown_start = _utc_text(cooldown_boundary)
+        day_start = utc_now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        day_end = utc_now.replace(hour=23, minute=59, second=59, microsecond=999999).isoformat()
+        if (
+            not isinstance(identity_name, str)
+            or not identity_name
+            or isinstance(client_id, bool)
+            or not isinstance(client_id, int)
+            or client_id <= 0
+            or client_id > _SQLITE_INTEGER_MAX
+            or isinstance(ticket_id, bool)
+            or not isinstance(ticket_id, int)
+            or ticket_id <= 0
+            or ticket_id > _SQLITE_INTEGER_MAX
+        ):
+            raise ValueError("Invalid public reply rate scope.")
+
+        def write(db: sqlite3.Connection) -> str | None:
+            future_ticket_event = db.execute(
+                "SELECT 1 FROM public_reply_rate_events WHERE decision='accepted' "
+                "AND ticket_id=? AND occurred_at_utc>? LIMIT 1",
+                (ticket_id, stamp),
+            ).fetchone()
+            if cooldown_saturated:
+                ticket_recent = db.execute(
+                    "SELECT 1 FROM public_reply_rate_events WHERE decision='accepted' "
+                    "AND ticket_id=? AND occurred_at_utc>=? AND occurred_at_utc<=? LIMIT 1",
+                    (ticket_id, cooldown_start, stamp),
+                ).fetchone()
+            else:
+                ticket_recent = db.execute(
+                    "SELECT 1 FROM public_reply_rate_events WHERE decision='accepted' "
+                    "AND ticket_id=? AND occurred_at_utc>? AND occurred_at_utc<=? LIMIT 1",
+                    (ticket_id, cooldown_start, stamp),
+                ).fetchone()
+            # A future accepted timestamp indicates a clock rewind; fail closed until
+            # wall time catches up instead of allowing a second event for that ticket.
+            if future_ticket_event is not None or ticket_recent is not None:
+                reason: str | None = "ticket_cooldown"
+            else:
+                daily_count = int(
+                    db.execute(
+                        "SELECT count(*) FROM public_reply_rate_events "
+                        "WHERE decision='accepted' AND client_id=? "
+                        "AND occurred_at_utc>=? AND occurred_at_utc<=?",
+                        (client_id, day_start, day_end),
+                    ).fetchone()[0]
+                )
+                reason = "client_daily_limit" if daily_count >= client_daily_limit else None
+            db.execute(
+                "INSERT INTO public_reply_rate_events(identity_name,client_id,ticket_id,"
+                "occurred_at_utc,decision,reason_code) VALUES(?,?,?,?,?,?)",
+                (
+                    identity_name,
+                    client_id,
+                    ticket_id,
+                    stamp,
+                    "rejected" if reason else "accepted",
+                    reason,
+                ),
+            )
+            return reason
+
+        return await self.database.admin_write(write)
 
     async def runtime_generation(
         self,

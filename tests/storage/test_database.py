@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -13,6 +14,7 @@ import pytest
 
 import miautrix_itflow_mcp.storage.database as database_module
 from miautrix_itflow_mcp.storage import Database
+from miautrix_itflow_mcp.storage.admin import AdminStorage
 
 
 def _audit() -> dict[str, object]:
@@ -38,6 +40,7 @@ async def test_migrations_lock_permissions_and_reopen_unknown(tmp_path) -> None:
             db._connection.execute("PRAGMA busy_timeout").fetchone()[0],
         )
     )
+
     assert str(pragmas[0]).lower() == "wal"
     assert pragmas[1] == 1
     assert pragmas[2] == 5000
@@ -626,3 +629,52 @@ def test_every_migration_survives_the_naive_semicolon_split() -> None:
         "These migrations need the runner to parse SQL properly before they can ship: "
         + "; ".join(offenders)
     )
+
+
+@pytest.mark.anyio
+async def test_upgrade_from_schema_nine_installs_public_reply_defaults(
+    tmp_path, monkeypatch
+) -> None:
+    source_dir = database_module.MIGRATIONS_DIR
+    prior_migrations = tmp_path / "prior-migrations"
+    prior_migrations.mkdir()
+    for migration in source_dir.glob("[0-9][0-9][0-9]_*.sql"):
+        if int(migration.name[:3]) <= 9:
+            shutil.copyfile(migration, prior_migrations / migration.name)
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", prior_migrations)
+    path = tmp_path / "schema-nine.sqlite"
+    old = Database(path)
+    await old.start()
+    assert await old.admin_read(lambda db: db.execute("PRAGMA user_version").fetchone()[0]) == 9
+    await old.close()
+
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", source_dir)
+    upgraded = Database(path)
+    await upgraded.start()
+    result = await upgraded.admin_read(
+        lambda db: (
+            int(db.execute("PRAGMA user_version").fetchone()[0]),
+            {
+                str(row[0]): str(row[1])
+                for row in db.execute(
+                    "SELECT key,value_json FROM mcp_settings WHERE key LIKE 'public_reply_%'"
+                )
+            },
+            {
+                str(row[0])
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            },
+        )
+    )
+    assert result[0] == 10
+    assert result[1] == {}
+    assert "public_reply_identity_permissions" in result[2]
+    assert "public_reply_rate_events" in result[2]
+    defaults = await AdminStorage(
+        upgraded, b"fake-migration-test-secret-key"
+    ).load_public_reply_configuration()
+    assert defaults["public_reply_enabled"] is False
+    assert defaults["public_reply_company_name"] == ""
+    assert defaults["public_reply_ticket_cooldown_minutes"] == 10
+    assert defaults["public_reply_client_daily_limit"] == 20
+    await upgraded.close()

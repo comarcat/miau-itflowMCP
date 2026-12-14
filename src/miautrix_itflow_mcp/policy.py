@@ -82,3 +82,20 @@ class DefaultPolicy:
         del tool
         if not self.allows(identity, scope):
             raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+
+    def authorize_public_reply(
+        self,
+        identity: Identity,
+        scope: Scope,
+        *,
+        globally_enabled: bool,
+        permission_enabled: bool,
+        allowed_client_ids: frozenset[int],
+    ) -> None:
+        """Check the future public reply gate without adding an MCP tool or sender."""
+        if not globally_enabled or not permission_enabled:
+            raise AppError(ErrorCode.FORBIDDEN, "This operation is not permitted.")
+        if not self.allows(identity, scope):
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+        if allowed_client_ids and scope.client_id not in allowed_client_ids:
+            raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")

@@ -20,14 +20,20 @@
     return;
   }
 
+  let oneTimeToken = "";
+  let tokenVersion = 0;
   const sessionResponse = await fetch("/api/session");
   const session = sessionResponse.ok ? await sessionResponse.json() : null;
-  if (!session) { location.assign("/login"); return; }
-  const request = (url, method = "GET", body = undefined) => fetch(url, {
-    method,
-    headers: { "X-CSRF-Token": session.csrf_token, "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify({ ...body, csrf_token: session.csrf_token }),
-  });
+  if (!session) { clearOneTimeToken(); location.assign("/login"); return; }
+  const request = async (url, method = "GET", body = undefined) => {
+    const response = await fetch(url, {
+      method,
+      headers: { "X-CSRF-Token": session.csrf_token, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify({ ...body, csrf_token: session.csrf_token }),
+    });
+    if (response.status === 401) clearOneTimeToken();
+    return response;
+  };
 
   const usersResponse = await request("/api/users");
   if (!usersResponse.ok) { location.assign("/login"); return; }
@@ -37,6 +43,7 @@
   renderIdentities((await identitiesResponse.json()).identities);
   let currentSettings = null;
   await loadSettings();
+  await loadPublicReplySettings();
 
   let auditOffset = 0;
   const auditLimit = 50;
@@ -55,6 +62,8 @@
     event.preventDefault();
     const form = event.currentTarget;
     if (editingIdentity) { await submitIdentityEdit(form); return; }
+    clearOneTimeToken();
+    const issuanceVersion = tokenVersion;
     let values;
     try {
       values = {
@@ -72,14 +81,17 @@
       return;
     }
     const response = await request("/api/identities", "POST", values);
-    if (!response.ok) { showStatus(await responseError(response)); return; }
+    if (issuanceVersion !== tokenVersion) return;
+    if (!response.ok) { clearOneTimeToken(); showStatus(await responseError(response)); return; }
     const minted = await response.json();
+    if (issuanceVersion !== tokenVersion) return;
     renderOneTimeToken(minted.token);
     form.reset();
     form.elements.client_ids.value = "0";
     form.elements.expires_in_days.value = "90";
     const refreshed = await request("/api/identities");
     if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    await refreshPublicReplyIdentityPermissions();
     showStatus("Identity created.");
   });
 
@@ -128,6 +140,48 @@
     await loadSettings();
   });
 
+  document.querySelector("#public-replies-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const rawCompanyName = document.querySelector("#public-replies-company-name").value;
+    if (/[\u0000-\u001F\u007F-\u009F]/.test(rawCompanyName)) {
+      showPublicRepliesStatus("Company name must not contain control characters.");
+      return;
+    }
+    const companyName = rawCompanyName.trim();
+    const cooldown = Number(document.querySelector("#public-replies-ticket-cooldown").value);
+    const dailyLimit = Number(document.querySelector("#public-replies-daily-limit").value);
+    let clientIds;
+    try {
+      clientIds = parsePositiveIds(document.querySelector("#public-replies-client-ids").value);
+    } catch {
+      showPublicRepliesStatus("Enter positive comma-separated client IDs, or leave blank for all scoped clients.");
+      return;
+    }
+    if (!Number.isSafeInteger(cooldown) || cooldown <= 0 || !Number.isSafeInteger(dailyLimit) || dailyLimit <= 0) {
+      showPublicRepliesStatus("Rate limits must be positive whole numbers.");
+      return;
+    }
+    const identityPermissions = {};
+    for (const label of document.querySelector("#public-replies-identities").children) {
+      const checkbox = label.children[0];
+      if (label.dataset.identity && checkbox) identityPermissions[label.dataset.identity] = checkbox.checked;
+    }
+    const response = await request("/api/public-replies", "PATCH", {
+      enabled: document.querySelector("#public-replies-enabled").checked,
+      company_name: companyName,
+      client_ids: clientIds,
+      ticket_cooldown_minutes: cooldown,
+      client_daily_limit: dailyLimit,
+      identity_permissions: identityPermissions,
+    });
+    if (!response.ok) {
+      showPublicRepliesStatus(await responseError(response));
+      return;
+    }
+    showPublicRepliesStatus("Public reply gate settings saved.");
+    await loadPublicReplySettings();
+  });
+
   document.querySelector("#audit-search").addEventListener("submit", async (event) => {
     event.preventDefault();
     auditSearch = document.querySelector("#audit-query").value.trim();
@@ -153,6 +207,7 @@
   document.querySelector("#metrics-window").addEventListener("change", loadMetrics);
   document.querySelector("#refresh-diagnostics").addEventListener("click", loadDiagnostics);
   document.querySelector("#logout").addEventListener("click", async () => {
+    clearOneTimeToken();
     await request("/logout", "POST", {});
     location.assign("/login");
   });
@@ -178,6 +233,65 @@
       `Project ID ceiling: ${displayCeiling(ceilings.allowed_project_ids)}.`,
       `Network ceiling: ${displayCeiling(ceilings.allowed_sources)}. Networks cannot be empty or wider than IPv4 /16 or IPv6 /48.`,
     ].join(" ");
+  }
+
+  async function loadPublicReplySettings() {
+    const response = await request("/api/public-replies");
+    if (!response.ok) {
+      showPublicRepliesStatus(await responseError(response));
+      return;
+    }
+    const result = (await response.json()).public_replies;
+    document.querySelector("#public-replies-enabled").checked = result.public_reply_enabled;
+    document.querySelector("#public-replies-company-name").value = result.public_reply_company_name;
+    document.querySelector("#public-replies-client-ids").value = result.public_reply_client_ids.join(", ");
+    document.querySelector("#public-replies-ticket-cooldown").value = String(result.public_reply_ticket_cooldown_minutes);
+    document.querySelector("#public-replies-daily-limit").value = String(result.public_reply_client_daily_limit);
+    renderPublicReplyIdentityPermissions(result.identity_permissions, false);
+    const metrics = document.querySelector("#public-replies-metrics");
+    metrics.replaceChildren();
+    for (const item of result.rate_decisions_30d) {
+      const row = document.createElement("p");
+      row.textContent = `${item.decision}: ${item.count}${item.reason ? ` (${item.reason})` : ""}`;
+      metrics.append(row);
+    }
+    if (!result.rate_decisions_30d.length) {
+      const empty = document.createElement("p");
+      empty.textContent = "No gate decisions recorded.";
+      metrics.append(empty);
+    }
+  }
+
+  function renderPublicReplyIdentityPermissions(items, preserveCurrent) {
+    const identities = document.querySelector("#public-replies-identities");
+    const selected = new Map();
+    if (preserveCurrent) {
+      for (const label of identities.children) {
+        const checkbox = label.children[0];
+        if (label.dataset.identity && checkbox) selected.set(label.dataset.identity, checkbox.checked);
+      }
+    }
+    identities.replaceChildren();
+    for (const identity of items) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      label.dataset.identity = identity.name;
+      checkbox.checked = selected.has(identity.name) ? selected.get(identity.name) : identity.enabled;
+      checkbox.disabled = !identity.identity_enabled;
+      label.append(checkbox, document.createTextNode(` ${identity.name}${identity.identity_enabled ? "" : " (disabled)"}`));
+      identities.append(label);
+    }
+  }
+
+  async function refreshPublicReplyIdentityPermissions() {
+    const response = await request("/api/public-replies");
+    if (!response.ok) {
+      showPublicRepliesStatus(await responseError(response));
+      return;
+    }
+    const result = (await response.json()).public_replies;
+    renderPublicReplyIdentityPermissions(result.identity_permissions, true);
   }
 
   async function loadAudit() {
@@ -386,10 +500,12 @@
     if (!response.ok) { showStatus(await responseError(response)); return; }
     const refreshed = await request("/api/identities");
     if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    await refreshPublicReplyIdentityPermissions();
     showStatus("Identity revoked; the running process has reloaded.");
   }
 
   async function rotateIdentityToken(name) {
+    clearOneTimeToken();
     // The term comes from the enrolment form, which is the only place it can be typed.
     // It is read first and then named in the confirmation, so the operator sees which
     // term they are about to apply instead of discovering it afterwards in the table.
@@ -402,10 +518,16 @@
     }
     const term = body.never_expires ? "never expires"
       : `expires in ${body.expires_in_days || 90} days`;
-    if (!confirm(`Issue a new MCP token for ${name} that ${term}? The current token stops working.`)) return;
+    if (!confirm(`Issue a new MCP token for ${name} that ${term}? The current token stops working.`)) {
+      clearOneTimeToken();
+      return;
+    }
+    const issuanceVersion = tokenVersion;
     const response = await request(`/api/identities/${encodeURIComponent(name)}/token`, "POST", body);
-    if (!response.ok) { showStatus(await responseError(response)); return; }
+    if (issuanceVersion !== tokenVersion) return;
+    if (!response.ok) { clearOneTimeToken(); showStatus(await responseError(response)); return; }
     const rotated = await response.json();
+    if (issuanceVersion !== tokenVersion) return;
     renderOneTimeToken(rotated.token);
     showStatus(`New token issued for ${name}; the previous one no longer authenticates.`);
   }
@@ -434,6 +556,7 @@
     stopEditingIdentity();
     const refreshed = await request("/api/identities");
     if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    await refreshPublicReplyIdentityPermissions();
     showStatus(`${name} updated; its token and agent ID are unchanged.`);
   }
 
@@ -597,6 +720,7 @@
     if (!response.ok) { showStatus(await responseError(response)); return; }
     const refreshed = await request("/api/identities");
     if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    await refreshPublicReplyIdentityPermissions();
     showStatus(`${name} is active again with the same agent ID; its token is unchanged.`);
   }
 
@@ -620,28 +744,57 @@
   }
 
   function renderOneTimeToken(token) {
+    clearOneTimeToken();
     const dialog = document.querySelector("#token-notice");
     const value = document.querySelector("#new-token");
     const copy = document.querySelector("#copy-token");
+    const select = document.querySelector("#select-token");
     const close = document.querySelector("#close-token");
-    let visibleToken = token;
-    value.textContent = visibleToken;
+    oneTimeToken = token;
+    const version = tokenVersion;
+    value.value = oneTimeToken;
     dialog.hidden = false;
     copy.onclick = async () => {
+      if (version !== tokenVersion || !oneTimeToken) return;
       try {
-        await navigator.clipboard.writeText(visibleToken);
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+          throw new Error("Clipboard unavailable.");
+        }
+        await navigator.clipboard.writeText(oneTimeToken);
+        if (version !== tokenVersion) return;
         showStatus("Token copied.");
       } catch {
-        showStatus("Select the token and copy it before closing this notice.");
+        if (version !== tokenVersion) return;
+        selectTokenValue(value);
+        showStatus("Clipboard unavailable or blocked. The token is selected; copy it manually.");
       }
     };
-    close.onclick = () => {
-      visibleToken = "";
-      value.textContent = "";
-      dialog.hidden = true;
-      copy.onclick = null;
-      close.onclick = null;
+    select.onclick = () => {
+      if (version !== tokenVersion || !oneTimeToken) return;
+      selectTokenValue(value);
+      showStatus("Token selected; copy it manually.");
     };
+    close.onclick = clearOneTimeToken;
+  }
+
+  function selectTokenValue(value) {
+    value.focus();
+    value.select();
+  }
+
+  function clearOneTimeToken() {
+    tokenVersion += 1;
+    oneTimeToken = "";
+    const dialog = document.querySelector("#token-notice");
+    const value = document.querySelector("#new-token");
+    const copy = document.querySelector("#copy-token");
+    const select = document.querySelector("#select-token");
+    const close = document.querySelector("#close-token");
+    if (value) value.value = "";
+    if (dialog) dialog.hidden = true;
+    if (copy) copy.onclick = null;
+    if (select) select.onclick = null;
+    if (close) close.onclick = null;
   }
 
   async function requestSecret(labelText) {
@@ -768,6 +921,14 @@
     return value.trim() ? parseIds(value) : null;
   }
 
+  function parsePositiveIds(value) {
+    const parts = value.split(",").map((item) => item.trim()).filter(Boolean);
+    if (parts.some((item) => !/^\d+$/.test(item))) throw new Error("invalid ids");
+    const ids = parts.map(Number);
+    if (ids.some((item) => !Number.isSafeInteger(item) || item <= 0)) throw new Error("invalid ids");
+    return [...new Set(ids)];
+  }
+
   function displayCeiling(value) {
     return value === null || value === undefined ? "No additional process ceiling" : JSON.stringify(value);
   }
@@ -779,5 +940,9 @@
 
   function showSettingsStatus(message) {
     document.querySelector("#settings-status").textContent = message;
+  }
+
+  function showPublicRepliesStatus(message) {
+    document.querySelector("#public-replies-status").textContent = message;
   }
 })();

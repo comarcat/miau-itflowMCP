@@ -264,11 +264,21 @@ async def test_creating_an_identity_shows_its_token_once_in_the_browser(
         await page.click("#create-identity button[type=submit]")
 
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        shown = await page.inner_text("#new-token")
+        shown = await page.input_value("#new-token")
         assert len(shown.strip()) >= 32, "no token was shown to the administrator"
+
+        await page.click("#select-token")
+        selection = await page.eval_on_selector(
+            "#new-token",
+            "el => { const selected = el.selectionStart === 0 && "
+            "el.selectionEnd === el.value.length; "
+            "return {focused: document.activeElement === el, selected}; }",
+        )
+        assert selection == {"focused": True, "selected": True}
 
         await page.click("#close-token")
         await page.wait_for_selector("#token-notice", state="hidden", timeout=10_000)
+        assert await page.input_value("#new-token") == ""
         assert shown not in await page.content()
 
         # And the database kept only its digest.
@@ -289,8 +299,14 @@ async def test_sign_out_in_the_browser_ends_the_session_for_good(tmp_path: Path)
     async with _served_panel(tmp_path) as (origin, _admin), _browser_page(origin) as page:
         await _sign_in(page)
         await page.wait_for_selector("#users table", timeout=10_000)
+        await page.fill('#create-identity input[name="name"]', "signout-token")
+        await page.fill('#create-identity input[name="client_ids"]', "0")
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
+        issued = await page.input_value("#new-token")
         await page.click("#logout")
         await page.wait_for_url(f"{origin}/login", timeout=10_000)
+        assert issued not in await page.content()
 
         # Going back to the dashboard must bounce, not render stale data.
         await page.goto("/")
@@ -309,9 +325,7 @@ async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) 
         await page.fill('#create-identity input[name="client_ids"]', "0")
         await page.click("#create-identity button[type=submit]")
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        first_token = (await page.inner_text("#new-token")).strip()
-        await page.click("#close-token")
-        await page.wait_for_selector("#token-notice", state="hidden", timeout=10_000)
+        first_token = (await page.input_value("#new-token")).strip()
 
         row = page.locator("#identities tbody tr", has_text="browser-cycle")
         await row.wait_for(timeout=10_000)
@@ -324,9 +338,15 @@ async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) 
         page.once("dialog", lambda dialog: dialog.accept())
         await row.get_by_role("button", name="Rotate MCP token").click()
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        second_token = (await page.inner_text("#new-token")).strip()
+        second_token = (await page.input_value("#new-token")).strip()
         assert second_token != first_token
+        await page.click("#select-token")
+        selected = await page.eval_on_selector(
+            "#new-token", "el => el.selectionStart === 0 && el.selectionEnd === el.value.length"
+        )
+        assert selected is True
         await page.click("#close-token")
+        assert await page.input_value("#new-token") == ""
 
         # Revoke, then bring it back, and check the row says so both times.
         page.once("dialog", lambda dialog: dialog.accept())
@@ -496,7 +516,7 @@ async def test_editing_a_scope_from_the_real_page_keeps_the_token(tmp_path: Path
         await page.fill('#create-identity input[name="client_ids"]', "0")
         await page.click("#create-identity button[type=submit]")
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        token = (await page.inner_text("#new-token")).strip()
+        token = (await page.input_value("#new-token")).strip()
         await page.click("#close-token")
 
         row = page.locator("#identities tbody tr", has_text="editable")

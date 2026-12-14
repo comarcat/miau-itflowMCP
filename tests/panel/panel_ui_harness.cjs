@@ -25,7 +25,8 @@ class Element {
   remove() { this.removed = true; }
   close() { this.closed = true; for (const listener of this.listeners.close || []) listener({}); }
   showModal() { this.open = true; }
-  focus() {}
+  focus() { this.focused = true; }
+  select() { this.selected = true; }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return this.text + this.children.map((child) => child.textContent).join(""); }
   async emit(type) {
@@ -60,10 +61,13 @@ async function run() {
   const html = fs.readFileSync(`${root}/src/miautrix_itflow_mcp/static/index.html`, "utf8");
   const script = fs.readFileSync(`${root}/src/miautrix_itflow_mcp/static/panel.js`, "utf8");
   const ids = [
-    "status", "logout", "create-identity", "cancel-edit", "token-notice", "new-token", "copy-token", "close-token",
+    "status", "logout", "create-identity", "cancel-edit", "token-notice", "new-token", "copy-token", "select-token", "close-token",
     "identities", "capabilities", "settings-form", "read-only", "allowed-client-ids", "allowed-project-ids",
     "allowed-sources", "itflow-base-url", "itflow-host-header", "itflow-api-key", "ceilings",
     "settings-status", "users", "audit-search", "audit-query", "clear-audit-search", "admin-audit",
+    "public-replies-form", "public-replies-enabled", "public-replies-company-name",
+    "public-replies-client-ids", "public-replies-ticket-cooldown", "public-replies-daily-limit",
+    "public-replies-identities", "public-replies-status", "public-replies-metrics",
     "operations-audit", "audit-previous", "audit-next", "audit-page",
     "refresh-coordination", "work-claims", "open-operations",
     "refresh-metrics", "metrics-window", "metrics-totals", "metrics-by-tool",
@@ -85,12 +89,13 @@ async function run() {
   elements["create-identity"].elements.never_expires.checked = false;
   elements["create-identity"].elements.role.value = "reader";
   form("settings-form", ["read_only", "allowed_client_ids", "allowed_project_ids", "allowed_sources", "itflow_base_url", "itflow_host_header", "itflow_api_key"]);
+  elements["public-replies-form"] = new Element("form", "public-replies-form");
   form("audit-search", ["search"]);
   // The real page ships a window selector with 24 chosen. Without a value the metrics
   // view asks for an empty window, which is how this harness caught the omission.
   elements["metrics-window"].value = "24";
   const body = new Element("body");
-  elements["token-notice"].append(elements["new-token"], elements["copy-token"], elements["close-token"]);
+  elements["token-notice"].append(elements["new-token"], elements["copy-token"], elements["select-token"], elements["close-token"]);
   body.append(elements["token-notice"]);
   let identities = [];
   let settings = {
@@ -102,8 +107,31 @@ async function run() {
     itflow_host_header: "itflow.example.test",
     ceilings: { read_only: false, allowed_client_ids: [0, 1], allowed_project_ids: null, allowed_sources: [] },
   };
+  let publicReplies = {
+    public_reply_enabled: false,
+    public_reply_company_name: "",
+    public_reply_client_ids: [],
+    public_reply_ticket_cooldown_minutes: 10,
+    public_reply_client_daily_limit: 20,
+    identity_permissions: [{ name: '<img src=x onerror="bad()">', identity_enabled: true, enabled: false }],
+    rate_decisions_30d: [
+      { decision: "accepted", reason: null, count: 3 },
+      { decision: "rejected", reason: "ticket_cooldown", count: 1 },
+    ],
+  };
   const calls = [];
   let mintedToken = "FAKE-one-time-ui-token";
+  let rotatedToken = "FAKE-rotated-ui-token";
+  let failIdentityCreation = false;
+  let holdIdentityCreation = false;
+  let finishIdentityCreation = null;
+  let failTokenRotation = false;
+  let clipboardAvailable = true;
+  let clipboardDenied = false;
+  let pendingClipboard = false;
+  let finishClipboard = null;
+  let confirmResult = true;
+  let unauthorizedUrl = null;
   let clipboard = "";
   let rejectWideClient = false;
   let failSettingsReload = false;
@@ -124,15 +152,40 @@ async function run() {
   };
   const fetch = async (url, init = {}) => {
     calls.push({ url, init });
+    if (url === unauthorizedUrl) {
+      unauthorizedUrl = null;
+      return response({ error: "unauthorized" }, 401);
+    }
     if (url === "/api/session") return response({ csrf_token: "fake-csrf" });
     if (url === "/api/users") return response({ users: [] });
     if (url === "/api/identities" && (init.method || "GET") === "GET") return response({ identities });
     if (url === "/api/identities" && init.method === "POST") {
+      if (failIdentityCreation) return response({ error: "create unavailable" }, 503);
+      if (holdIdentityCreation) {
+        await new Promise((resolve) => { finishIdentityCreation = resolve; });
+      }
       identities = [{ name: "reader-new", role: "reader", client_ids: [0], project_ids: null, ticket_ids: null, enabled: true, effective_tools: ["get_ticket", "itflow_health"] }];
+      if (!publicReplies.identity_permissions.some((item) => item.name === "reader-new")) {
+        publicReplies.identity_permissions.push({ name: "reader-new", identity_enabled: true, enabled: false });
+      }
       return response({ name: "reader-new", token: mintedToken }, 201);
+    }
+    if (url.endsWith("/token") && init.method === "POST") {
+      if (failTokenRotation) return response({ error: "rotation unavailable" }, 503);
+      return response({ token: rotatedToken });
     }
     if (url.includes("/revoke")) {
       identities = identities.map((identity) => ({ ...identity, enabled: false }));
+      publicReplies.identity_permissions = publicReplies.identity_permissions.map((item) => ({
+        ...item, identity_enabled: item.name === "reader-new" ? false : item.identity_enabled,
+      }));
+      return response({ ok: true });
+    }
+    if (url.includes("/reinstate")) {
+      identities = identities.map((identity) => ({ ...identity, enabled: true }));
+      publicReplies.identity_permissions = publicReplies.identity_permissions.map((item) => ({
+        ...item, identity_enabled: item.name === "reader-new" ? true : item.identity_enabled,
+      }));
       return response({ ok: true });
     }
     if (url === "/api/capabilities") {
@@ -151,6 +204,25 @@ async function run() {
       if (failSettingsReload) return response({ error: "hay cambios guardados sin cargar" }, 503);
       const { csrf_token, itflow_api_key, ...editable } = body;
       settings = { ...settings, ...editable };
+      return response({ ok: true });
+    }
+    if (url === "/api/public-replies" && (init.method || "GET") === "GET") {
+      return response({ public_replies: publicReplies });
+    }
+    if (url === "/api/public-replies" && init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      publicReplies = {
+        ...publicReplies,
+        public_reply_enabled: body.enabled,
+        public_reply_company_name: body.company_name,
+        public_reply_client_ids: body.client_ids,
+        public_reply_ticket_cooldown_minutes: body.ticket_cooldown_minutes,
+        public_reply_client_daily_limit: body.client_daily_limit,
+        identity_permissions: publicReplies.identity_permissions.map((item) => ({
+          ...item,
+          enabled: body.identity_permissions[item.name],
+        })),
+      };
       return response({ ok: true });
     }
     if (url.startsWith("/api/audit")) return response(auditRows);
@@ -203,9 +275,22 @@ async function run() {
     URLSearchParams,
     fetch,
     location: { assign() {}, reload() {} },
-    confirm: () => true,
+    confirm: () => confirmResult,
     prompt: () => "fake@example.test",
-    navigator: { clipboard: { async writeText(value) { clipboard = value; } } },
+    navigator: {
+      get clipboard() {
+        if (!clipboardAvailable) return undefined;
+        return {
+          async writeText(value) {
+            if (clipboardDenied) throw new Error("Clipboard denied.");
+            clipboard = value;
+            if (pendingClipboard) {
+              await new Promise((resolve) => { finishClipboard = resolve; });
+            }
+          },
+        };
+      },
+    },
     console,
   };
   vm.runInNewContext(script, context);
@@ -215,21 +300,92 @@ async function run() {
   create.elements.name.value = "reader-new";
   create.elements.role.value = "reader";
   create.elements.client_ids.value = "0";
+  const initialPermission = elements["public-replies-identities"].find((node) => node.tagName === "INPUT");
+  initialPermission.checked = true; // An unsaved form choice must survive an identity refresh.
   await create.emit("submit");
-  assert.equal(elements["new-token"].textContent, mintedToken);
+  assert.equal(elements["new-token"].value, mintedToken);
+  const newlyCreatedPermission = elements["public-replies-identities"].find(
+    (node) => node.dataset.identity === "reader-new",
+  );
+  assert.ok(newlyCreatedPermission, "the new identity did not appear in public reply grants");
+  assert.equal(newlyCreatedPermission.children[0].checked, false);
+  assert.equal(
+    elements["public-replies-identities"].find((node) => node.dataset.identity === '<img src=x onerror="bad()">').children[0].checked,
+    true,
+    "identity refresh discarded an unsaved grant edit",
+  );
   assert.match(html, /token is shown once and cannot be viewed again after you close/i);
   await elements["copy-token"].emit("click");
   assert.equal(clipboard, mintedToken);
-  await elements["close-token"].emit("click");
-  assert.equal(elements["new-token"].textContent, "");
-  assert.equal(elements["token-notice"].hidden, true);
   assert.equal(body.textContent.includes(mintedToken), false);
   assert.equal(calls.filter((call) => call.url === "/api/identities" && call.init.method === "POST").length, 1);
+
+  create.elements.name.value = "reader-failed-create";
+  failIdentityCreation = true;
+  await create.emit("submit");
+  assert.equal(elements["new-token"].value, "", "failed creation retained a prior token");
+  assert.equal(elements["token-notice"].hidden, true);
+  failIdentityCreation = false;
+
+  const rotateMcpToken = elements.identities.find((node) => node.textContent === "Rotate MCP token");
+  assert.ok(rotateMcpToken, "the identity row has no MCP token rotation button");
+  confirmResult = false;
+  await rotateMcpToken.emit("click");
+  assert.equal(elements["new-token"].value, "", "cancelled rotation retained the previous token");
+  assert.equal(calls.filter((call) => call.url.endsWith("/token") && call.init.method === "POST").length, 0);
+  confirmResult = true;
+  await rotateMcpToken.emit("click");
+  assert.equal(elements["new-token"].value, rotatedToken);
+  assert.equal(calls.filter((call) => call.url.endsWith("/token") && call.init.method === "POST").length, 1);
+  clipboardDenied = true;
+  await elements["copy-token"].emit("click");
+  assert.equal(elements["new-token"].selected, true, "denied clipboard did not select the token for manual copy");
+  assert.match(elements.status.textContent, /copy it manually/i);
+  clipboardDenied = false;
+  clipboardAvailable = false;
+  elements["new-token"].selected = false;
+  await elements["copy-token"].emit("click");
+  assert.equal(elements["new-token"].selected, true, "missing clipboard did not select the token");
+  clipboardAvailable = true;
+  unauthorizedUrl = "/api/coordination";
+  await elements["refresh-coordination"].emit("click");
+  assert.equal(elements["new-token"].value, "", "an expired session left a token visible");
+  assert.equal(elements["token-notice"].hidden, true);
+  await elements["close-token"].emit("click");
+  assert.equal(elements["new-token"].value, "", "closing the notice retained the rotated token");
+
+  await rotateMcpToken.emit("click");
+  assert.equal(elements["new-token"].value, rotatedToken);
+  failTokenRotation = true;
+  await rotateMcpToken.emit("click");
+  assert.equal(elements["new-token"].value, "", "failed rotation left an old token visible");
+  failTokenRotation = false;
+  await rotateMcpToken.emit("click");
+  pendingClipboard = true;
+  const lateCopy = elements["copy-token"].emit("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await elements["close-token"].emit("click");
+  const statusAfterClose = elements.status.textContent;
+  pendingClipboard = false;
+  finishClipboard();
+  await lateCopy;
+  assert.equal(elements.status.textContent, statusAfterClose,
+    "a late clipboard completion updated a replaced token notice");
 
   const revokeButton = elements.identities.find((node) => node.textContent === "Revoke");
   assert.ok(revokeButton);
   await revokeButton.emit("click");
   assert.ok(calls.some((call) => call.url === "/api/identities/reader-new/revoke" && call.init.method === "POST"));
+  let refreshedNewPermission = elements["public-replies-identities"].find(
+    (node) => node.dataset.identity === "reader-new",
+  );
+  assert.equal(refreshedNewPermission.children[0].disabled, true, "revocation did not refresh the grant list");
+  const reinstateButton = elements.identities.find((node) => node.textContent === "Reinstate");
+  await reinstateButton.emit("click");
+  refreshedNewPermission = elements["public-replies-identities"].find(
+    (node) => node.dataset.identity === "reader-new",
+  );
+  assert.equal(refreshedNewPermission.children[0].disabled, false, "reinstatement did not refresh the grant list");
 
   const rotateButton = elements.identities.find((node) => node.textContent === "Set or rotate ITFlow key");
   const rotating = rotateButton.emit("click");
@@ -268,8 +424,9 @@ async function run() {
   assert.ok(elements["work-claims"].find((node) => node.textContent === "agent-one"));
   assert.ok(elements["work-claims"].find((node) => node.textContent === "Reading the logs"));
   assert.ok(elements["open-operations"].find((node) => node.textContent === "op-7"));
+  const coordinationCallsBeforeRefresh = calls.filter((call) => call.url === "/api/coordination").length;
   await elements["refresh-coordination"].emit("click");
-  assert.equal(calls.filter((call) => call.url === "/api/coordination").length, 2);
+  assert.equal(calls.filter((call) => call.url === "/api/coordination").length, coordinationCallsBeforeRefresh + 1);
 
   // 1.12: metrics and diagnostics fill on load, and no secret reaches either table.
   assert.ok(calls.some((call) => call.url.startsWith("/api/metrics")), "metrics are not loaded");
@@ -293,6 +450,54 @@ async function run() {
   assert.ok(elements["diagnostics-identities"].find((node) => node.textContent === "agent-one"));
   await elements["refresh-diagnostics"].emit("click");
   assert.equal(calls.filter((call) => call.url.startsWith("/api/diagnostics")).length, 2);
+
+  // Public reply gate settings are persisted as controls only, and untrusted names use text nodes.
+  assert.ok(calls.some((call) => call.url === "/api/public-replies"), "public reply settings are not loaded");
+  const publicIdentity = elements["public-replies-identities"].find(
+    (node) => node.textContent.includes("<img src=x onerror=\"bad()\">"),
+  );
+  assert.ok(publicIdentity, "identity names were not rendered as text");
+  assert.equal(elements["public-replies-identities"].find((node) => node.tagName === "IMG"), null,
+    "identity name was parsed as markup");
+  assert.ok(elements["public-replies-metrics"].textContent.includes("ticket_cooldown"));
+  elements["public-replies-enabled"].checked = true;
+  elements["public-replies-company-name"].value = " Example Company ";
+  elements["public-replies-ticket-cooldown"].value = "10";
+  elements["public-replies-daily-limit"].value = "20";
+  elements["public-replies-identities"].find(
+    (node) => node.dataset.identity === "reader-new",
+  ).children[0].checked = true;
+  await elements["public-replies-form"].emit("submit");
+  const publicReplyPatch = calls.filter((call) => call.url === "/api/public-replies" && call.init.method === "PATCH").at(-1);
+  assert.ok(publicReplyPatch);
+  assert.equal(JSON.parse(publicReplyPatch.init.body).company_name, "Example Company");
+  assert.equal(JSON.parse(publicReplyPatch.init.body).identity_permissions['<img src=x onerror="bad()">'], true);
+  assert.equal(JSON.parse(publicReplyPatch.init.body).identity_permissions["reader-new"], true);
+  const publicPatchesBeforeControl = calls.filter((call) => call.url === "/api/public-replies" && call.init.method === "PATCH").length;
+  elements["public-replies-company-name"].value = "\nCompany";
+  await elements["public-replies-form"].emit("submit");
+  assert.equal(calls.filter((call) => call.url === "/api/public-replies" && call.init.method === "PATCH").length, publicPatchesBeforeControl,
+    "a leading newline was trimmed instead of rejected");
+  assert.match(elements["public-replies-status"].textContent, /control characters/i);
+  assert.match(html, /do not send, reserve, or confirm delivery/i);
+
+  await rotateMcpToken.emit("click");
+  assert.notEqual(elements["new-token"].value, "");
+  await elements.logout.emit("click");
+  assert.equal(elements["new-token"].value, "", "logout retained a one-time token");
+  assert.equal(elements["token-notice"].hidden, true);
+
+  // A late successful create response must not restore a token after logout.
+  create.elements.name.value = "reader-late-create";
+  holdIdentityCreation = true;
+  const lateIssuance = create.emit("submit");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await elements.logout.emit("click");
+  holdIdentityCreation = false;
+  finishIdentityCreation();
+  await lateIssuance;
+  assert.equal(elements["new-token"].value, "", "late creation response restored a token after logout");
+  assert.equal(elements["token-notice"].hidden, true);
 
   const settingsForm = elements["settings-form"];
   settingsForm.elements.read_only.checked = true;
@@ -334,7 +539,8 @@ async function run() {
   assert.ok(elements["admin-audit"].find((node) => node.tagName === "TABLE"));
   assert.ok(elements["operations-audit"].find((node) => node.tagName === "TABLE"));
   assert.match(html, /server; administrative and MCP operation records remain separate/i);
-  assert.match(script, /visibleToken = ""/);
+  assert.match(script, /let oneTimeToken = ""/);
+  assert.doesNotMatch(script, /localStorage|sessionStorage/);
 }
 
 run().then(() => process.stdout.write("panel UI flows passed\n")).catch((error) => {
