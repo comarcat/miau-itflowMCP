@@ -927,6 +927,94 @@ class AdminStorage:
 
         return await self.database.admin_write(write)
 
+    async def update_identity(
+        self,
+        name: str,
+        *,
+        role: str,
+        client_ids: list[int],
+        project_ids: list[int] | None,
+        ticket_ids: list[int] | None,
+        allowed_tools: list[str] | None,
+        denied_tools: list[str] | None,
+        actor: str,
+        source: str,
+    ) -> bool:
+        """Change an existing identity's role, scopes and tool lists in one write (I07).
+
+        Until now the only way to change a scope was to revoke the agent and enrol it
+        again, which threw away its ``agent_id`` and so its history, for a typo in a
+        project list. What this does **not** touch is deliberate and is the reason it is
+        safe: the token, its expiry and the stable ``agent_id`` are untouched, so the
+        agent keeps working with the credential it already has and keeps being the same
+        agent in the audit.
+
+        Returns False when there is no such identity, so a caller cannot read a silent
+        no-op as a change. The before and after both go in the audit, because "who
+        widened this agent's scope and when" is the question somebody will ask later.
+        """
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> bool:
+            before = db.execute(
+                "SELECT role,client_ids_json,project_ids_json,ticket_ids_json,"
+                "allowed_tools_json,denied_tools_json,agent_id FROM identities WHERE name=?",
+                (name,),
+            ).fetchone()
+            if before is None:
+                return False
+            cursor = db.execute(
+                "UPDATE identities SET role=?,client_ids_json=?,project_ids_json=?,"
+                "ticket_ids_json=?,allowed_tools_json=?,denied_tools_json=? WHERE name=?",
+                (
+                    role,
+                    json.dumps(client_ids),
+                    None if project_ids is None else json.dumps(project_ids),
+                    None if ticket_ids is None else json.dumps(ticket_ids),
+                    None if allowed_tools is None else json.dumps(allowed_tools),
+                    None if not denied_tools else json.dumps(denied_tools),
+                    name,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "identity.updated",
+                    source,
+                    json.dumps(
+                        {
+                            "name": name,
+                            "agent_id": before[6],
+                            "before": {
+                                "role": before[0],
+                                "client_ids": json.loads(before[1]),
+                                "project_ids": json.loads(before[2]) if before[2] else None,
+                                "ticket_ids": json.loads(before[3]) if before[3] else None,
+                                "allowed_tools": json.loads(before[4]) if before[4] else None,
+                                "denied_tools": json.loads(before[5]) if before[5] else None,
+                            },
+                            "after": {
+                                "role": role,
+                                "client_ids": client_ids,
+                                "project_ids": project_ids,
+                                "ticket_ids": ticket_ids,
+                                "allowed_tools": allowed_tools,
+                                "denied_tools": denied_tools or None,
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            return True
+
+        return await self.database.admin_write(write)
+
     async def reinstate_identity(self, name: str, actor: str, source: str) -> bool:
         """Bring a revoked identity back, atomically and audited (I05).
 

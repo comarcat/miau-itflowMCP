@@ -1010,6 +1010,70 @@ class Panel:
             # rather than hand over a token that is not live yet.
             return await self._reload_or_503({"ok": True, "token": token})
 
+    async def identity_update(self, request: Request) -> Response:
+        """Change an existing identity's role, scopes and tool lists (I07, step 6).
+
+        Changing a scope used to mean revoking the agent and enrolling it again, which
+        destroyed its stable ``agent_id`` and with it the thread of its history, for the
+        sake of a typo in a project list.
+
+        The body is validated by the same ``validate_identity_mapping`` the file loader
+        uses, with a placeholder token hash, so the panel cannot accept a shape the
+        loader would later refuse and leave the service unable to start.
+        """
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        name = request.path_params["name"]
+        async with self._configuration_lock:
+            try:
+                body = await request.json()
+                role = body["role"]
+                clients = body["client_ids"]
+                projects, tickets = body.get("project_ids"), body.get("ticket_ids")
+                if not isinstance(role, str):
+                    raise ValueError
+                allowed_tools = _tool_list(body, "allowed_tools")
+                denied_tools = _tool_list(body, "denied_tools")
+                mapping = {
+                    "identity": [
+                        {
+                            "name": name,
+                            "role": role,
+                            "token_sha256": "0" * 64,
+                            "client_ids": clients,
+                            **({} if projects is None else {"project_ids": projects}),
+                            **({} if tickets is None else {"ticket_ids": tickets}),
+                            **({} if allowed_tools is None else {"allowed_tools": allowed_tools}),
+                            **({} if denied_tools is None else {"denied_tools": denied_tools}),
+                        }
+                    ]
+                }
+                _identities, _credentials, problems = validate_identity_mapping(mapping)
+                if problems:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                return JSONResponse({"error": "invalid request"}, status_code=400)
+            source = request.client.host if request.client else "unknown"
+            changed = await self.admin.update_identity(
+                name,
+                role=role,
+                client_ids=clients,
+                project_ids=projects,
+                ticket_ids=tickets,
+                allowed_tools=allowed_tools,
+                denied_tools=denied_tools,
+                actor=session.username,
+                source=source,
+            )
+            if not changed:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return await self._reload_or_503({"ok": True, "name": name})
+
     async def identity_connection_test(self, request: Request) -> Response:
         """Check that a named identity can still reach ITFlow (I11).
 
@@ -1272,6 +1336,7 @@ class Panel:
                 methods=["POST"],
             ),
             Route("/api/identities/{name:str}/api-key", self.identity_api_key, methods=["PATCH"]),
+            Route("/api/identities/{name:str}", self.identity_update, methods=["PATCH"]),
             Route("/api/settings", self.settings, methods=["GET", "PATCH"]),
             Route("/api/session", self.session_info, methods=["GET"]),
             Route("/api/users/{username:str}", self.user_action, methods=["DELETE"]),

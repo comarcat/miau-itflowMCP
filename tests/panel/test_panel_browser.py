@@ -483,3 +483,51 @@ async def test_a_narrowed_identity_shows_its_tool_rule_on_the_row(tmp_path: Path
         )
         assert stored == '["resolve_work_package", "complete_task"]'
         assert page.console_errors == []
+
+
+async def test_editing_a_scope_from_the_real_page_keeps_the_token(tmp_path: Path) -> None:
+    """Step 6 through the browser: the same form edits, and the credential survives."""
+    async with _served_panel(tmp_path) as (origin, admin), _browser_page(origin) as page:
+        await _sign_in(page)
+        await page.wait_for_selector("#identities table", timeout=10_000)
+
+        await page.fill('#create-identity input[name="name"]', "editable")
+        await page.select_option('#create-identity select[name="role"]', "orchestrator")
+        await page.fill('#create-identity input[name="client_ids"]', "0")
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
+        token = (await page.inner_text("#new-token")).strip()
+        await page.click("#close-token")
+
+        row = page.locator("#identities tbody tr", has_text="editable")
+        await row.wait_for(timeout=10_000)
+        await row.get_by_role("button", name="Edit scopes").click()
+
+        # The form is now an edit form: the name is locked and the button says so.
+        assert (
+            await page.get_attribute('#create-identity input[name="name"]', "readonly") is not None
+        )
+        assert await page.inner_text("#create-identity button[type=submit]") == "Save changes"
+
+        await page.fill('#create-identity input[name="project_ids"]', "7")
+        await page.fill('#create-identity input[name="denied_tools"]', "resolve_work_package")
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_function(
+            "() => Array.from(document.querySelectorAll('#identities tbody tr'))"
+            ".some((tr) => tr.innerText.includes('editable')"
+            " && tr.innerText.includes('resolve_work_package'))",
+            timeout=10_000,
+        )
+
+        stored = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT token_sha256,project_ids_json FROM identities WHERE name='editable'"
+            ).fetchone()
+        )
+        assert stored[0] == hashlib.sha256(token.encode()).hexdigest(), (
+            "the edit reissued the token"
+        )
+        assert stored[1] == "[7]"
+        # And the form went back to enrolling, rather than silently staying in edit mode.
+        assert await page.inner_text("#create-identity button[type=submit]") == "Create identity"
+        assert page.console_errors == []

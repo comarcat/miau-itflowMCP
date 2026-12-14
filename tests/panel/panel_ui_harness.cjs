@@ -60,7 +60,7 @@ async function run() {
   const html = fs.readFileSync(`${root}/src/miautrix_itflow_mcp/static/index.html`, "utf8");
   const script = fs.readFileSync(`${root}/src/miautrix_itflow_mcp/static/panel.js`, "utf8");
   const ids = [
-    "status", "logout", "create-identity", "token-notice", "new-token", "copy-token", "close-token",
+    "status", "logout", "create-identity", "cancel-edit", "token-notice", "new-token", "copy-token", "close-token",
     "identities", "settings-form", "read-only", "allowed-client-ids", "allowed-project-ids",
     "allowed-sources", "itflow-base-url", "itflow-host-header", "itflow-api-key", "ceilings",
     "settings-status", "users", "audit-search", "audit-query", "clear-audit-search", "admin-audit",

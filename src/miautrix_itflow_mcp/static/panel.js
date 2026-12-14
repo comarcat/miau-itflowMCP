@@ -43,9 +43,15 @@
   let auditSearch = "";
   await loadAudit();
 
+  // Which identity the form is editing, or null when it is enrolling a new one. The
+  // same form does both on purpose: two forms with the same fields drift apart, and the
+  // operator would have to retype a scope to change one number in it.
+  let editingIdentity = null;
+
   document.querySelector("#create-identity").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
+    if (editingIdentity) { await submitIdentityEdit(form); return; }
     let values;
     try {
       values = {
@@ -73,6 +79,14 @@
     if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
     showStatus("Identity created.");
   });
+
+  const cancelEdit = document.querySelector("#cancel-edit");
+  if (cancelEdit) {
+    cancelEdit.addEventListener("click", () => {
+      stopEditingIdentity();
+      showStatus("Edit cancelled; nothing was changed.");
+    });
+  }
 
   document.querySelector("#settings-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -304,6 +318,10 @@
       rotateToken.type = "button";
       rotateToken.textContent = "Rotate MCP token";
       rotateToken.addEventListener("click", () => rotateIdentityToken(identity.name));
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.textContent = "Edit scopes";
+      edit.addEventListener("click", () => startEditingIdentity(identity));
       const test = document.createElement("button");
       test.type = "button";
       test.textContent = "Test connection";
@@ -318,7 +336,7 @@
       reinstate.textContent = "Reinstate";
       reinstate.disabled = Boolean(identity.enabled);
       reinstate.addEventListener("click", () => reinstateIdentity(identity.name));
-      actions.append(rotate, useProcessKey, rotateToken, test, revoke, reinstate);
+      actions.append(edit, rotate, useProcessKey, rotateToken, test, revoke, reinstate);
       const agent = document.createElement("code");
       agent.textContent = identity.agent_id ? identity.agent_id.slice(0, 8) : "—";
       agent.title = identity.agent_id || "enrolled before the stable agent id existed";
@@ -362,6 +380,72 @@
     const rotated = await response.json();
     renderOneTimeToken(rotated.token);
     showStatus(`New token issued for ${name}; the previous one no longer authenticates.`);
+  }
+
+  async function submitIdentityEdit(form) {
+    // Scopes and tool lists only. The token, its expiry and the agent id are not part of
+    // an edit: changing a scope must not hand the agent a new credential, and it must
+    // not break the thread of its history either.
+    let values;
+    try {
+      values = {
+        role: form.elements.role.value,
+        client_ids: parseIds(form.elements.client_ids.value),
+        project_ids: parseOptionalIds(form.elements.project_ids.value),
+        ticket_ids: parseOptionalIds(form.elements.ticket_ids.value),
+        ...readToolList(form, "allowed_tools"),
+        ...readToolList(form, "denied_tools"),
+      };
+    } catch {
+      showStatus("Enter comma-separated numeric IDs.");
+      return;
+    }
+    const name = editingIdentity;
+    const response = await request(`/api/identities/${encodeURIComponent(name)}`, "PATCH", values);
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    stopEditingIdentity();
+    const refreshed = await request("/api/identities");
+    if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    showStatus(`${name} updated; its token and agent ID are unchanged.`);
+  }
+
+  function startEditingIdentity(identity) {
+    const form = document.querySelector("#create-identity");
+    editingIdentity = identity.name;
+    form.elements.name.value = identity.name;
+    form.elements.name.readOnly = true;
+    form.elements.role.value = identity.role;
+    form.elements.client_ids.value = identity.client_ids.join(", ");
+    form.elements.project_ids.value = identity.project_ids ? identity.project_ids.join(", ") : "";
+    form.elements.ticket_ids.value = identity.ticket_ids ? identity.ticket_ids.join(", ") : "";
+    form.elements.allowed_tools.value = identity.allowed_tools ? identity.allowed_tools.join(", ") : "";
+    form.elements.denied_tools.value = identity.denied_tools ? identity.denied_tools.join(", ") : "";
+    // The expiry fields are hidden rather than ignored, so nobody sets a term here and
+    // then wonders why the token still expires on the old date.
+    setEditingMode(true);
+    showStatus(`Editing ${identity.name}. Saving changes leaves its token alone.`);
+  }
+
+  function stopEditingIdentity() {
+    const form = document.querySelector("#create-identity");
+    editingIdentity = null;
+    form.reset();
+    form.elements.name.readOnly = false;
+    form.elements.client_ids.value = "0";
+    form.elements.expires_in_days.value = "90";
+    setEditingMode(false);
+  }
+
+  function setEditingMode(editing) {
+    const form = document.querySelector("#create-identity");
+    const submit = form.querySelector("button[type=submit]");
+    submit.textContent = editing ? "Save changes" : "Create identity";
+    const cancel = document.querySelector("#cancel-edit");
+    if (cancel) cancel.hidden = !editing;
+    for (const field of ["expires_in_days", "never_expires"]) {
+      const element = form.elements[field];
+      if (element && element.parentElement) element.parentElement.hidden = editing;
+    }
   }
 
   async function testIdentityConnection(name) {

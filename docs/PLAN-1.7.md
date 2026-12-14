@@ -290,6 +290,32 @@ prueba, no el panel.
 navegador real falló con `CancelledError` durante el desmontaje del servidor. Tres corridas seguidas
 después dieron 10 de 10. Queda anotado y vigilado en las rondas siguientes en vez de darlo por bueno.
 
+## 4g. Paso 6, hecho: editar alcances y listas sin perder la identidad
+
+Cambiar un alcance exigía revocar al agente y darlo de alta otra vez, lo que le cambiaba el
+`agent_id` y por tanto cortaba el hilo de su historial, por un número mal escrito en una lista.
+
+| | |
+|---|---|
+| Ruta | `PATCH /api/identities/{name}` |
+| Qué cambia | Rol, `client_ids`, `project_ids`, `ticket_ids`, `allowed_tools`, `denied_tools` |
+| Qué **no** toca | El token, su caducidad y el `agent_id`. Cambiar un alcance no debe entregar una credencial nueva ni romper el historial |
+| Validación | El **mismo** `validate_identity_mapping` que usa el cargador de ficheros, con un hash de token de relleno |
+| Auditoría | `identity.updated` con el **antes y el después** completos: «quién amplió el alcance de este agente y cuándo» es la pregunta que alguien hará |
+| Pantalla | Botón **Edit scopes** por fila; el mismo formulario pasa a modo edición, con el nombre bloqueado, el botón cambiado y los campos de caducidad ocultos |
+
+**Un solo formulario para alta y edición.** Dos formularios con los mismos campos acaban
+divergiendo, y obligaban a reescribir un alcance entero para cambiarle un número.
+
+**Estrechar es reversible.** Una lista se puede volver a vaciar; si no, el panel sería una trampa de
+un solo sentido. Hay prueba de ello.
+
+**Por qué la validación tiene que ser la del cargador, y no una propia:** mi primera prueba editó un
+`executor` sin alcance y recibió 400. No era un fallo del panel: el cargador exige desde siempre que
+un `executor` nombre proyectos o tickets, así que un panel con validación propia habría guardado una
+configuración desde la que el servicio no arranca. Convertí ese hallazgo en una prueba dedicada en
+vez de rodearlo.
+
 ## 5. Lo que necesito del owner para empezar
 
 | | Pregunta | Bloquea |
