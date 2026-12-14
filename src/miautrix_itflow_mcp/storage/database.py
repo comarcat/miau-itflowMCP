@@ -656,6 +656,10 @@ class Database:
             "correlation_id",
             "duration_ms",
             "audit_key",
+            # Added in migration 006. Historic rows keep NULL on purpose: they
+            # genuinely predate the stable agent id, and inventing one for them
+            # would be a lie the column cannot tell apart from the truth.
+            "agent_id",
         )
         values = []
         for key in keys:
@@ -665,6 +669,8 @@ class Database:
                 values.append(_now())
             elif key == "audit_key":
                 values.append(os.urandom(16).hex())
+            elif key == "agent_id":
+                values.append(None)
             else:
                 values.append(None)
         cursor = db.execute(
@@ -674,7 +680,9 @@ class Database:
         )
         if cursor.rowcount:
             return int(cursor.lastrowid or 0)
-        row = db.execute("SELECT id FROM audit WHERE audit_key=?", (values[-1],)).fetchone()
+        row = db.execute(
+            "SELECT id FROM audit WHERE audit_key=?", (values[keys.index("audit_key")],)
+        ).fetchone()
         return int(row[0]) if row is not None else 0
 
     def _audit(self, fields: dict[str, Any]) -> None:

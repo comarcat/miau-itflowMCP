@@ -84,8 +84,9 @@ _KEY_RE = re.compile(r"^[\x21-\x7e]+$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\-\[\]:*]+$")
 _ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:*]+$")
 _STATUS_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_AGENT_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _IDENTITY_KEYS = frozenset(
-    {"name", "role", "token_sha256", "client_ids", "project_ids", "ticket_ids"}
+    {"name", "role", "token_sha256", "client_ids", "project_ids", "ticket_ids", "agent_id"}
 )
 
 
@@ -366,6 +367,13 @@ def validate_identity_mapping(
         else:
             hashes.add(token_hash.lower())
 
+        agent_id = entry.get("agent_id")
+        if agent_id is not None and (
+            not isinstance(agent_id, str) or not _AGENT_ID_RE.match(agent_id)
+        ):
+            problems.add(f"{label}: 'agent_id' must be 32 hexadecimal characters.")
+            ok = False
+
         sets: dict[str, frozenset[int] | None] = {}
         for key, minimum, required in (
             ("client_ids", 0, True),
@@ -403,6 +411,7 @@ def validate_identity_mapping(
                     client_ids=client_ids,
                     project_ids=sets["project_ids"],
                     ticket_ids=sets["ticket_ids"],
+                    agent_id=None if agent_id is None else str(agent_id).lower(),
                 )
             )
             credentials.append(TokenCredential(name, token_hash.lower()))

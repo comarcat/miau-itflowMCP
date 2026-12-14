@@ -1343,6 +1343,10 @@ def _audit_fields(
         "correlation_id": op_id or uuid.uuid4().hex,
         "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
         "audit_key": audit_key or uuid.uuid4().hex,
+        # Both go in: the name is what a human reads in the grid, the agent id is what
+        # survives a rename. An identity imported from TOML and never enrolled has no
+        # agent id, and the row says so with NULL instead of guessing.
+        "agent_id": identity.agent_id if identity else None,
     }
 
 

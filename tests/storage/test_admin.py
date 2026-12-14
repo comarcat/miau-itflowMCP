@@ -17,6 +17,9 @@ from miautrix_itflow_mcp.storage import admin as admin_module
 from miautrix_itflow_mcp.storage.admin import AdminStorage, decrypt_secret, encrypt_secret
 from miautrix_itflow_mcp.storage.database import MIGRATIONS_DIR
 
+# Derived, not hard-coded: a new migration should not fail a test about an older one.
+LATEST_SCHEMA = max(int(path.name[:3]) for path in MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql"))
+
 FAKE_API_KEY = "FAKE-itflow-key-for-admin-storage-tests"
 FAKE_TOKEN = "FAKE-reader-token-for-admin-storage-tests"
 MASTER_KEY = base64.b64encode(b"FAKE-admin-storage-key-material-32b").decode("ascii")
@@ -109,7 +112,7 @@ async def test_import_verifies_encrypts_and_renames_legacy_sources(tmp_path: Pat
         await storage.reload_into(snapshot, settings, environment)
     assert snapshot.current().read_only and snapshot.current().allowed_client_ids == frozenset({0})
     with sqlite3.connect(settings.db_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == LATEST_SCHEMA
         raw_database = settings.db_path.read_bytes()
         assert FAKE_API_KEY.encode() not in raw_database
         assert FAKE_TOKEN.encode() not in raw_database
@@ -384,7 +387,7 @@ async def test_migration_005_upgrades_an_existing_v3_database(tmp_path: Path) ->
             },
         )
     )
-    assert version == 5
+    assert version == LATEST_SCHEMA
     assert {"identities", "admin_users", "mcp_settings", "mcp_secrets", "admin_audit"} <= tables
     columns = await database.admin_read(
         lambda db: {row[1] for row in db.execute("PRAGMA table_info(admin_users)").fetchall()}

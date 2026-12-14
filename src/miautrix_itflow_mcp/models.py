@@ -139,6 +139,14 @@ class Identity:
     client_ids: frozenset[int]
     project_ids: frozenset[int] | None = None
     ticket_ids: frozenset[int] | None = None
+    agent_id: str | None = None
+    """Opaque, immutable identifier assigned at enrolment (migration 006).
+
+    ``name`` is a label a human chose and may change; this does not, which is what makes
+    it usable as the stable agent identity the roadmap asks for. It is ``None`` only for
+    an identity that came from a TOML file and was never enrolled through the database,
+    and the audit keeps that ``None`` rather than inventing a value.
+    """
 
 
 @dataclass(frozen=True, slots=True)

@@ -322,8 +322,8 @@ class AdminStorage:
         """Return parsed rows in the same mapping shape used by TOML validation."""
         rows = await self.database.admin_read(
             lambda db: db.execute(
-                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
-                "FROM identities WHERE enabled=1 ORDER BY name"
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,"
+                "ticket_ids_json,agent_id FROM identities WHERE enabled=1 ORDER BY name"
             ).fetchall()
         )
         return {
@@ -335,6 +335,7 @@ class AdminStorage:
                     "client_ids": json.loads(row[3]),
                     **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
                     **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
+                    **({} if not row[6] else {"agent_id": row[6]}),
                 }
                 for row in rows
             ]
@@ -376,8 +377,8 @@ class AdminStorage:
                 "('legacy_import_complete','legacy_import_staged')"
             ).fetchall()
             identity_rows = db.execute(
-                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,ticket_ids_json "
-                "FROM identities WHERE enabled=1 ORDER BY name"
+                "SELECT name,role,token_sha256,client_ids_json,project_ids_json,"
+                "ticket_ids_json,agent_id FROM identities WHERE enabled=1 ORDER BY name"
             ).fetchall()
             secret_rows = db.execute(
                 "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
@@ -404,6 +405,7 @@ class AdminStorage:
                     "client_ids": json.loads(row[3]),
                     **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
                     **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
+                    **({} if not row[6] else {"agent_id": row[6]}),
                 }
                 for row in identity_rows
             ]
@@ -835,12 +837,15 @@ class AdminStorage:
 
         token = secrets.token_urlsafe(32)
         digest = hash_token(token)
+        # The stable agent id is minted here, in the same transaction as the identity,
+        # so an identity can never exist without one.
+        agent_id = secrets.token_bytes(16).hex()
         timestamp = datetime.now(UTC).isoformat()
 
         def write(db: sqlite3.Connection) -> None:
             db.execute(
                 "INSERT INTO identities(name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json) VALUES(?,?,?,?,?,?)",
+                "ticket_ids_json,agent_id) VALUES(?,?,?,?,?,?,?)",
                 (
                     name,
                     role,
@@ -848,6 +853,7 @@ class AdminStorage:
                     json.dumps(client_ids),
                     None if project_ids is None else json.dumps(project_ids),
                     None if ticket_ids is None else json.dumps(ticket_ids),
+                    agent_id,
                 ),
             )
             db.execute(
@@ -858,7 +864,10 @@ class AdminStorage:
                     actor,
                     "identity.created",
                     source,
-                    json.dumps({"name": name, "role": role}, separators=(",", ":")),
+                    json.dumps(
+                        {"name": name, "role": role, "agent_id": agent_id},
+                        separators=(",", ":"),
+                    ),
                 ),
             )
 

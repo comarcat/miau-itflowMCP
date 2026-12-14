@@ -115,7 +115,7 @@ reinicie el servicio (D-60), y no finge que el nombre del agente llegue a ITFlow
 
 | Orden | Trabajo | Por qué va aquí |
 |---|---|---|
-| 1 | Migración 006: `agent_id` en `identities` y en `audit` | Todo lo demás lo referencia. I01 |
+| 1 | ~~Migración 006: `agent_id`~~ | **Hecho** el 2026-12-13. Camino **A**, como recomendé. 8 pruebas, incluida la del relleno de las cinco identidades que ya existían. I01 |
 | 2 | Reactivar y rotar el token, las dos auditadas | Son la misma cirugía sobre la misma tabla. I04, I05 |
 | 3 | Caducidad por identidad, con razón de rechazo propia | I06 |
 | 4 | Permisos por herramienta, que solo estrechan | Es el cambio con más superficie de seguridad; va cuando lo anterior está fijo. I07 |
@@ -127,6 +127,30 @@ reinicie el servicio (D-60), y no finge que el nombre del agente llegue a ITFlow
 Los pasos 1 a 6 no necesitan nada del owner salvo la decisión del ID. El 7 sí.
 
 ---
+
+## 4b. Paso 1, hecho
+
+Migración **006**, por el camino A y sin tocar la clave primaria, como estaba propuesto.
+
+| | |
+|---|---|
+| `identities.agent_id` | 16 bytes aleatorios en hexadecimal, generados **en la misma transacción** que la identidad, así que no puede existir una identidad sin id |
+| Relleno de las existentes | `lower(hex(randomblob(16)))` por fila. Probado con las cinco nombres de producción: cinco ids distintos, ninguno vacío |
+| Cómo se impide el vacío | La columna se añadió con `DEFAULT ''` porque `ALTER TABLE` no admite `NOT NULL` sin defecto; el **índice único** impide que ese `''` se repita, y hay una prueba que lo comprueba insertando dos |
+| `audit.agent_id` | **Admite nulo a propósito.** Las filas anteriores a la migración no tenían id, e inventarles uno sería una mentira que la columna no podría distinguir de la verdad |
+| En la auditoría nueva | Van los **dos**: el nombre, que es lo que se lee en la rejilla, y el id, que es lo que sobrevive a un renombrado |
+
+**Un defecto que encontré al hacerlo, antes de que fuera uno.** La inserción en `audit` buscaba
+la fila ya existente con `values[-1]`, asumiendo que `audit_key` era siempre el último valor.
+Al añadir `agent_id` detrás, esa suposición pasaba a ser falsa y la deduplicación de auditoría
+habría empezado a buscar por la columna equivocada, en silencio. Ahora busca por
+`values[keys.index("audit_key")]`, que no depende del orden.
+
+**Medido:** `pytest` **1228 aprobadas, 17 omitidas** —las mismas 17 de siempre—, `ruff` 0 y 0,
+`mypy --strict` 0. Dos pruebas que fijaban el esquema en el número 5 ahora lo **derivan** del
+directorio de migraciones, para que la siguiente migración no vuelva a romperlas.
+
+**Sin instalar.** Esto no toca producción hasta que 1.7 esté completa y aprobada.
 
 ## 5. Lo que necesito del owner para empezar
 
