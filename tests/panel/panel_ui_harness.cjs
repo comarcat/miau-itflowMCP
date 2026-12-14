@@ -61,7 +61,7 @@ async function run() {
   const script = fs.readFileSync(`${root}/src/miautrix_itflow_mcp/static/panel.js`, "utf8");
   const ids = [
     "status", "logout", "create-identity", "cancel-edit", "token-notice", "new-token", "copy-token", "close-token",
-    "identities", "settings-form", "read-only", "allowed-client-ids", "allowed-project-ids",
+    "identities", "capabilities", "settings-form", "read-only", "allowed-client-ids", "allowed-project-ids",
     "allowed-sources", "itflow-base-url", "itflow-host-header", "itflow-api-key", "ceilings",
     "settings-status", "users", "audit-search", "audit-query", "clear-audit-search", "admin-audit",
     "operations-audit", "audit-previous", "audit-next", "audit-page",
@@ -121,12 +121,20 @@ async function run() {
     if (url === "/api/users") return response({ users: [] });
     if (url === "/api/identities" && (init.method || "GET") === "GET") return response({ identities });
     if (url === "/api/identities" && init.method === "POST") {
-      identities = [{ name: "reader-new", role: "reader", client_ids: [0], project_ids: null, ticket_ids: null, enabled: true }];
+      identities = [{ name: "reader-new", role: "reader", client_ids: [0], project_ids: null, ticket_ids: null, enabled: true, effective_tools: ["get_ticket", "itflow_health"] }];
       return response({ name: "reader-new", token: mintedToken }, 201);
     }
     if (url.includes("/revoke")) {
       identities = identities.map((identity) => ({ ...identity, enabled: false }));
       return response({ ok: true });
+    }
+    if (url === "/api/capabilities") {
+      return response({
+        identity: JSON.parse(init.body).identity,
+        read_endpoints: { "clients/read.php": "available", "tickets/read.php": "denied" },
+        known_gaps: [{ capability: "project phases", state: "absent from the ITFlow API", detail: "No phase endpoint." }],
+        duration_ms: 12,
+      });
     }
     if (url.includes("/api-key")) return response({ ok: true });
     if (url === "/api/settings" && (init.method || "GET") === "GET") return response({ settings });
@@ -192,6 +200,21 @@ async function run() {
   await processKeyButton.emit("click");
   const resetKeyCall = calls.filter((call) => call.url === "/api/identities/reader-new/api-key").at(-1);
   assert.equal(JSON.parse(resetKeyCall.init.body).api_key, null);
+
+  // W09: the row must state the effective set, not only the allowlist and the denial.
+  const effectiveCell = elements.identities.find((node) => node.textContent === "2 tools");
+  assert.ok(effectiveCell, "the identity row does not show the effective tool count");
+  assert.equal(effectiveCell.title, "get_ticket, itflow_health");
+
+  // W10: the capability probe fills its own container with endpoints and gaps.
+  const capabilitiesButton = elements.identities.find((node) => node.textContent === "API capabilities");
+  assert.ok(capabilitiesButton, "the identity row has no capability button");
+  await capabilitiesButton.emit("click");
+  const capabilityCall = calls.find((call) => call.url === "/api/capabilities");
+  assert.ok(capabilityCall);
+  assert.equal(JSON.parse(capabilityCall.init.body).identity, "reader-new");
+  assert.ok(elements.capabilities.find((node) => node.textContent === "clients/read.php"));
+  assert.ok(elements.capabilities.find((node) => node.textContent === "project phases"));
 
   const settingsForm = elements["settings-form"];
   settingsForm.elements.read_only.checked = true;

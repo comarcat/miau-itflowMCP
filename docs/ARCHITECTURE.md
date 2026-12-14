@@ -65,7 +65,7 @@ Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.loc
 
 ### `endpoints.py`
 
-`ReadEndpoint` y `WriteEndpoint` (StrEnum) contienen solo las rutas de la matriz de API-CONTRACT.md, más `ticket_replies/read.php`. Es una lista cerrada: no existe `task_approvals/approve.php`, ni cierre, borrado, archivo o `ticket_replies/update.php`.
+`ReadEndpoint` y `WriteEndpoint` (StrEnum) contienen solo las rutas de la matriz de API-CONTRACT.md, más `ticket_replies/read.php`. Es una lista cerrada: no existe `task_approvals/approve.php`, ni cierre, borrado o `ticket_replies/update.php`. Desde 1.8 si existen `projects/archive.php` y `projects/unarchive.php`, que son reversibles; `projects/complete.php` y `projects/reopen.php` siguen fuera por ser cierres del owner (D-67), y el contrato de rutas prohibidas lo comprueba nombrando las dos excepciones una a una.
 
 ### `models.py`
 

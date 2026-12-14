@@ -1,4 +1,6 @@
-# Limitaciones conocidas — 1.6.1
+# Limitaciones conocidas — 1.7.0
+
+Los huecos que son de la **API de ITFlow** y no de este servidor, con los pasos a mano que los suplen, estan en [MANUAL-STEPS.md](MANUAL-STEPS.md). El panel enseña la misma tabla en **API capabilities**, por identidad.
 
 Lo que el sistema **no** puede hacer hoy. Separado en lo que es deliberado y lo que es deuda,
 porque un revisor pierde el tiempo si no sabe cual es cual.

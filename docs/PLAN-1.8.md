@@ -144,6 +144,37 @@ reabrir. Resultado: **se exponen `archive_project` y `unarchive_project`; `compl
 
 Son **32 herramientas** desde esta versión, 19 de ellas de escritura.
 
+## 4c. Pasos 3 y 4, hechos: el panel dice la verdad sobre permisos y API (W09, W10, W05)
+
+**W09, conjunto efectivo.** Desde 1.7 el conjunto de una identidad es el del rol, cortado por una
+lista de permitidas y menos una de denegadas. El panel enseñaba las tres entradas y dejaba la
+aritmética al operador, que es exactamente donde se esconde un estrechamiento mal escrito: una
+errata en la lista quita una herramienta y todas las columnas siguen pareciendo correctas. Ahora la
+columna **Effective tools** la calcula el servidor llamando a `tools_for_identity`, la misma función
+que responde la petición real, así que columna y política no pueden discrepar. La celda dice el
+número y la lista completa va en el `title`.
+
+**W10, capacidades de la API.** `POST /api/capabilities` prueba cada endpoint de lectura con la
+credencial de **esa** identidad y devuelve una palabra por endpoint. Nunca una fila, ni un recuento,
+ni texto de ITFlow (D-41). Es POST y no GET, como la prueba de conexión, porque sale a la red y deja
+rastro en la auditoría; la comprobación CSRF solo aplica a una petición con cuerpo.
+
+| | |
+|---|---|
+| Qué prueba | Los seis endpoints de lectura, con `limit=1`. Credenciales **no**, porque «denegado» sería la respuesta de cualquier servidor sin contraseña de descifrado, y eso es configuración, no fallo |
+| Qué responde | `available`, `missing`, `denied`, `unavailable` o `unreachable` |
+| Huecos conocidos | Tabla fija, no sondeada: sondear una capacidad que ITFlow no publica solo inventaría una respuesta |
+| Auditoría | `capabilities.read`, con el nombre y cuántos endpoints respondieron. Nada más |
+
+**W05, pasos manuales.** `docs/MANUAL-STEPS.md`: qué falta, por qué falta, qué sí puede el MCP y
+qué pasos hay que dar a mano en la interfaz de ITFlow. Cubre fases, completar y reabrir, borrar,
+secretos de credenciales y los límites del panel. El panel enseña la misma tabla de huecos, para
+que quien encuentre la carencia la entienda en el mismo sitio donde la encuentra.
+
+Trece pruebas nuevas en `tests/panel/test_capabilities.py`, una de ellas recorriendo **todos** los
+roles para probar que la columna coincide con el resolutor en cada uno, más dos comprobaciones en
+el arnés de DOM falso.
+
 ## 5. Lo que necesito del owner
 
 1. ~~¿Pueden los agentes completar, reabrir o archivar un proyecto?~~ **Resuelto el 2026-12-14

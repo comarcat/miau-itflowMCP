@@ -31,6 +31,7 @@ from .config import (
 )
 from .endpoints import ReadEndpoint
 from .errors import AppError, ErrorCode
+from .models import Identity, Role, ToolName, tools_for_identity
 from .runtime import RuntimeSnapshot
 
 if TYPE_CHECKING:
@@ -113,6 +114,41 @@ def _tool_list(body: Mapping[str, object], key: str) -> list[str] | None:
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
         raise ValueError(f"{key} must be a list of tool names.")
     return [str(item) for item in raw]
+
+
+def _effective_tools(
+    role: str, allowed_json: str | None, denied_json: str | None
+) -> list[str] | None:
+    """The tool names an identity can actually call, for the panel to show (W09).
+
+    An operator reading the panel should not have to intersect a role with an allowlist
+    and subtract a denial in their head, because that arithmetic is exactly where a
+    narrowing mistake hides. This asks ``tools_for_identity`` itself, so the column can
+    never disagree with the policy that answers the live request.
+
+    Returns None when the stored row cannot be read as an identity at all -- an unknown
+    role or an unknown tool name, which a hand-edited database could hold. The panel then
+    shows nothing rather than a set it only guessed at.
+    """
+    try:
+        identity = Identity(
+            name="",
+            role=Role(role),
+            client_ids=frozenset(),
+            allowed_tools=(
+                frozenset(ToolName(name) for name in json.loads(allowed_json))
+                if allowed_json
+                else None
+            ),
+            denied_tools=(
+                frozenset(ToolName(name) for name in json.loads(denied_json))
+                if denied_json
+                else frozenset()
+            ),
+        )
+    except ValueError:
+        return None
+    return sorted(tool.value for tool in tools_for_identity(identity))
 
 
 def _expiry_days(body: Mapping[str, object]) -> int | None:
@@ -863,6 +899,14 @@ class Panel:
                             "denied_tools": json.loads(row["denied_tools_json"])
                             if row["denied_tools_json"]
                             else None,
+                            # The set the policy would actually allow, so the
+                            # operator reads an answer instead of doing set arithmetic
+                            # between the role, the allowlist and the denial (W09).
+                            "effective_tools": _effective_tools(
+                                row["role"],
+                                row["allowed_tools_json"],
+                                row["denied_tools_json"],
+                            ),
                             "last_seen": activity.get(row["name"], (None, 0, 0))[0],
                             "operations": activity.get(row["name"], (None, 0, 0))[1],
                             # Denials are shown next to the total because an agent whose
@@ -1135,6 +1179,124 @@ class Panel:
             }
         )
 
+    # The gaps are stated here, as a table, because an operator who finds a missing
+    # capability in the panel should learn in the same place whether it is missing
+    # because ITFlow has no endpoint for it or because this server chose not to expose
+    # one. Both are permanent-until-changed facts about the API, not probe results, so
+    # probing them would only invent an answer (W05, W10).
+    _KNOWN_API_GAPS: tuple[dict[str, str], ...] = (
+        {
+            "capability": "project phases",
+            "state": "absent from the ITFlow API",
+            "detail": (
+                "ITFlow publishes no phase endpoint anywhere in api/v1. Phases are read "
+                "inside projects/read.php and assigned through a ticket field. Creating, "
+                "renaming or deleting a phase is done in the ITFlow UI."
+            ),
+        },
+        {
+            "capability": "complete or reopen a project",
+            "state": "exists in ITFlow, deliberately not exposed",
+            "detail": (
+                "projects/complete.php and projects/reopen.php exist. Completion stays "
+                "with the owner (D-62, D-67), so no tool reaches them."
+            ),
+        },
+        {
+            "capability": "delete a project",
+            "state": "exists in ITFlow, never exposed",
+            "detail": "projects/delete.php exists. No tool here may delete anything.",
+        },
+        {
+            "capability": "credential secrets",
+            "state": "needs a decryption password",
+            "detail": (
+                "Credential reads and writes stay hidden until the server is configured "
+                "with ITFlow's decryption password; this is why an identity can publish "
+                "fewer tools than its role grants."
+            ),
+        },
+    )
+
+    async def capabilities(self, request: Request) -> Response:
+        """Report which ITFlow reads answer for one identity, and the known gaps (W10).
+
+        This is the panel's version of the health probe: endpoint names and one word of
+        state each, never a row, a count or any text ITFlow sent back (D-41). It is run
+        against a named identity because reachability is a property of that identity's
+        credential, not of the server.
+
+        It is a POST, like the per-identity connection test, because it reaches out to
+        ITFlow and records that it did. A GET would be cheaper to trigger from elsewhere,
+        and the CSRF check only applies to a request that carries a body.
+        """
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        name = body.get("identity") if isinstance(body, dict) else None
+        if not isinstance(name, str) or not name:
+            return JSONResponse({"error": "identity is required"}, status_code=400)
+        snapshot = self.admin.snapshot
+        if snapshot is None:
+            return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+        known = {identity.name for identity in snapshot.current().identities}
+        if name not in known:
+            # Revoked and never-existed look the same from here, as everywhere else.
+            return JSONResponse({"error": "not found"}, status_code=404)
+        api = snapshot.api_for_identity(name) if isinstance(snapshot, RuntimeSnapshot) else None
+        if api is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        source = request.client.host if request.client else "unknown"
+        started = time.monotonic()
+        endpoints: dict[str, str] = {}
+        for endpoint in ReadEndpoint:
+            if endpoint is ReadEndpoint.CREDENTIALS:
+                # Probing it would report "denied" for every server that simply has no
+                # decryption password, which is a configuration choice, not a fault. The
+                # gap table says so instead.
+                continue
+            params: dict[str, int | str] = {"limit": 1}
+            if endpoint is ReadEndpoint.TASKS:
+                params = {"task_id": 1}
+            elif endpoint is ReadEndpoint.TICKET_REPLIES:
+                params = {"ticket_id": 1, "limit": 1}
+            try:
+                await api.read(endpoint, params)
+                endpoints[endpoint.value] = "available"
+            except AppError as exc:
+                if exc.code is ErrorCode.UNSUPPORTED:
+                    endpoints[endpoint.value] = "missing"
+                elif exc.code in {ErrorCode.UPSTREAM_DENIED, ErrorCode.UNAUTHENTICATED}:
+                    endpoints[endpoint.value] = "denied"
+                else:
+                    endpoints[endpoint.value] = "unavailable"
+            except (httpx.HTTPError, ssl.SSLError, OSError):
+                endpoints[endpoint.value] = "unreachable"
+        elapsed = int((time.monotonic() - started) * 1000)
+        await self._audit_read(
+            session.username,
+            "capabilities.read",
+            source,
+            json.dumps(
+                {"name": name, "available": sum(1 for v in endpoints.values() if v == "available")},
+                separators=(",", ":"),
+            ),
+        )
+        return JSONResponse(
+            {
+                "identity": name,
+                "read_endpoints": endpoints,
+                "known_gaps": list(self._KNOWN_API_GAPS),
+                "duration_ms": elapsed,
+            }
+        )
+
     async def _reload_or_503(self, payload: dict[str, object]) -> Response:
         """Reload the runtime and prove the generation that is live is the saved one.
 
@@ -1346,6 +1508,7 @@ class Panel:
                 methods=["POST", "PATCH", "DELETE"],
             ),
             Route("/api/audit", self.audit, methods=["GET", "POST"]),
+            Route("/api/capabilities", self.capabilities, methods=["POST"]),
             Route(
                 "/api/{path:path}", self.api_not_found, methods=["GET", "POST", "PATCH", "DELETE"]
             ),

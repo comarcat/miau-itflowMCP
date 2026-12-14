@@ -281,6 +281,22 @@
     return parts.length ? parts.join("; ") : "role default";
   }
 
+  // W09: the set the policy would really allow, computed by the server with the same
+  // resolver the live request uses. The count is what an operator scans; the full list
+  // is on the tooltip, because a narrowed agent is read one row at a time.
+  function displayEffectiveTools(identity) {
+    const cell = document.createElement("td");
+    const tools = identity.effective_tools;
+    if (!tools) {
+      cell.textContent = "unknown";
+      cell.title = "The stored row names a role or a tool this server does not know.";
+      return cell;
+    }
+    cell.textContent = `${tools.length} tools`;
+    cell.title = tools.join(", ");
+    return cell;
+  }
+
   // Counted from the operations audit itself (I10), so there is no second number that
   // can disagree with it. "Never" means the agent has not called anything at all.
   function displayActivity(identity) {
@@ -326,6 +342,10 @@
       test.type = "button";
       test.textContent = "Test connection";
       test.addEventListener("click", () => testIdentityConnection(identity.name));
+      const capabilities = document.createElement("button");
+      capabilities.type = "button";
+      capabilities.textContent = "API capabilities";
+      capabilities.addEventListener("click", () => showCapabilities(identity.name));
       const revoke = document.createElement("button");
       revoke.type = "button";
       revoke.textContent = "Revoke";
@@ -336,18 +356,19 @@
       reinstate.textContent = "Reinstate";
       reinstate.disabled = Boolean(identity.enabled);
       reinstate.addEventListener("click", () => reinstateIdentity(identity.name));
-      actions.append(edit, rotate, useProcessKey, rotateToken, test, revoke, reinstate);
+      actions.append(edit, rotate, useProcessKey, rotateToken, test, capabilities, revoke, reinstate);
       const agent = document.createElement("code");
       agent.textContent = identity.agent_id ? identity.agent_id.slice(0, 8) : "—";
       agent.title = identity.agent_id || "enrolled before the stable agent id existed";
       return [identity.name, agent, identity.role, JSON.stringify(identity.client_ids),
         displayCeiling(identity.project_ids), displayCeiling(identity.ticket_ids),
         identity.enabled ? "Enabled" : "Revoked", displayExpiry(identity),
-        displayTools(identity), displayActivity(identity), actions];
+        displayTools(identity), displayEffectiveTools(identity), displayActivity(identity),
+        actions];
     });
     document.querySelector("#identities").replaceChildren(makeGrid(
       ["Name", "Agent ID", "Role", "Client IDs", "Project IDs", "Ticket IDs", "Status",
-        "Token expires", "Tools", "Last activity", "Actions"],
+        "Token expires", "Tools", "Effective tools", "Last activity", "Actions"],
       rows,
     ));
   }
@@ -456,6 +477,29 @@
     const result = await response.json();
     const detail = result.status ? ` (HTTP ${result.status})` : "";
     showStatus(`${name}: ${result.verdict}${detail}, ${result.duration_ms} ms.`);
+  }
+
+  // W10: endpoint names and one word of state each, plus the gaps that are the API's
+  // own. It is rendered into the page rather than an alert, because the gap table is
+  // several lines of text an operator will want to read, not dismiss.
+  async function showCapabilities(name) {
+    const response = await request("/api/capabilities", "POST", { identity: name });
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const result = await response.json();
+    const target = document.querySelector("#capabilities");
+    if (!target) { showStatus(`${name}: capability probe answered.`); return; }
+    const heading = document.createElement("h3");
+    heading.textContent = `ITFlow capabilities as ${result.identity} (${result.duration_ms} ms)`;
+    const endpoints = makeGrid(
+      ["Read endpoint", "State"],
+      Object.keys(result.read_endpoints).sort().map((path) => [path, result.read_endpoints[path]]),
+    );
+    const gaps = makeGrid(
+      ["Capability", "State", "Why"],
+      result.known_gaps.map((gap) => [gap.capability, gap.state, gap.detail]),
+    );
+    target.replaceChildren(heading, endpoints, gaps);
+    showStatus(`${name}: capability probe answered in ${result.duration_ms} ms.`);
   }
 
   async function reinstateIdentity(name) {
