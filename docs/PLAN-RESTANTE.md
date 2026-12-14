@@ -7,9 +7,10 @@ Este documento existe para que el owner vea el camino entero de una vez, con **t
 que dependen de él reunidas en un sitio**, en lugar de descubrirlas una por versión. Cada fila dice
 qué hay hoy, medido contra el código, y qué falta. Nada de lo que está aquí se ha construido.
 
-Estado al escribirlo: **1.7.0 en producción**, **1.8.0 empaquetada sin instalar**, paso 1 de 1.9
-hecho (37 herramientas), pasos 2 y 3 de 1.9 parados a la espera de las cinco preguntas de
-`docs/PLAN-1.9.md`.
+Estado al 2026-12-14, tras la aprobación del owner: **1.8.0 en producción** y **1.8 cerrada** (su
+criterio de salida, el proyecto representativo de punta a punta, se midió contra el ITFlow real ese
+mismo día). Paso 1 de 1.9 hecho (37 herramientas), pasos 2 y 3 de 1.9 parados a la espera de las
+cinco preguntas de `docs/PLAN-1.9.md`. 1.11 hecha y en `main`, todavía sin empaquetar.
 
 ---
 
@@ -64,8 +65,8 @@ servidor**, lo cual hay que decir en voz alta: un humano trabajando en la interf
 la reclamación.
 
 **Sin decisiones del owner.** Se construyó entera el 2026-12-14; el plan y lo que deliberadamente no
-hace están en `docs/PLAN-1.11.md`. Queda en `main`, **sin instalar**: 1.8.0 sigue esperando
-aprobación y 1.11 va detrás.
+hace están en `docs/PLAN-1.11.md`. Queda en `main`, **sin empaquetar ni instalar**: en producción
+corre 1.8.0, y 1.11 se empaqueta cuando el owner lo decida.
 
 ---
 
@@ -114,7 +115,7 @@ línea a línea, no un `.gitignore`.
 
 ## Resumen: todo lo que depende del owner, en una lista
 
-1. **1.8**: ¿se instala 1.8.0 en producción? Sin eso no hay criterio de salida de 1.8.
+1. ~~**1.8**: ¿se instala 1.8.0 en producción?~~ **Resuelto el 2026-12-14:** instalada y 1.8 cerrada.
 2. **1.9**: las cinco preguntas de `docs/PLAN-1.9.md` sobre la respuesta pública al cliente.
 3. **1.7, paso 7**: quién es el segundo administrador del panel.
 4. **1.10**: ¿se configura la contraseña de descifrado de ITFlow, y para qué credenciales?
@@ -122,7 +123,8 @@ línea a línea, no un `.gitignore`.
 6. **1.12**: ventana para el **ensayo de restauración**. Es el mayor riesgo abierto del proyecto.
 7. **1.12**: ¿Docker como despliegue primario?
 8. **2.0**: ¿se publica el repositorio? Con qué licencia y tras qué limpieza.
-9. **Transversal**: las ventanas de prueba contra el ITFlow real que arrastran 1.8 y 1.9.
+9. **Transversal**: la ventana de prueba contra el ITFlow real que arrastra 1.9, y la de agentes
+   concurrentes que arrastra 1.11.
 
 **Lo que puedo hacer sin preguntar nada:** 1.11 **ya está hecha**; queda de 1.12 el registro
 estructurado, las métricas, la exportación de auditoría y el paquete de diagnóstico.

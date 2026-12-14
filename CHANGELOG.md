@@ -6,8 +6,8 @@ Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su rep
 
 ## [No publicado] — en `main`
 
-Lo construido después de 1.7.0 y que todavía **no se ha empaquetado ni instalado**. 1.8.0 está
-empaquetada y esperando la aprobación del owner en `release/1.8.0`; esto va detrás de ella.
+Lo construido después de 1.8.0 y que todavía **no se ha empaquetado ni instalado**. En producción
+corre 1.8.0; esto va detrás de ella.
 
 ### Añadido
 - **1.9, paso 1 — mesa de servicio en modo lectura**: `list_contacts`, `list_assets`,
@@ -34,6 +34,42 @@ empaquetada y esperando la aprobación del owner en `release/1.8.0`; esto va det
 - **`UNSCOPED_READS`** sustituye al `if` escrito a mano del runner para `itflow_health`: las
   lecturas sin alcance de cliente son ahora un conjunto cerrado con su criterio escrito.
 - 41 herramientas declaradas (38 activas sin la contraseña de descifrado), 19 mutaciones.
+
+## [1.8.0] — 2026-12-14
+
+Versión **menor**: gestión de proyectos. Tres herramientas nuevas —32 en total, 19 de escritura— y
+dos vistas nuevas en el panel. **Sin migraciones de datos**: esta versión no toca el esquema.
+
+### Añadido
+- **`get_project_wbs`**: el proyecto como árbol de fases, tickets y tareas en **una** llamada.
+  Topes de 100 tickets y 200 tareas por ticket, dichos en las advertencias cuando recortan. Los
+  tickets sin fase van en un grupo propio en lugar de perderse. Dice `complete: true|false` en vez
+  de insinuar que el árbol está entero, y las incoherencias de datos salen en `inconsistencies`
+  en lugar de ocultarse. El alcance se comprueba **por ticket**, no solo en la raíz.
+- **`archive_project` y `unarchive_project`**, rol mínimo `orchestrator`. Idempotentes **por
+  estado**: pedir lo que ya es cierto devuelve un plan satisfecho y no hace POST. Archivar un
+  proyecto completado se rechaza con `precondition_failed`, porque la finalización es del owner
+  (D-67). Completar, reabrir y borrar **no se exponen**, y el contrato de rutas prohibidas lo
+  comprueba nombrando las dos excepciones una a una en vez de dejar de comprobar.
+- **Conjunto efectivo de herramientas por identidad** en el panel, calculado por el servidor con la
+  misma función que responde la petición real, así que la columna y la política no pueden
+  discrepar.
+- **`POST /api/capabilities`**: prueba cada endpoint de lectura con la credencial de esa identidad y
+  responde una palabra por endpoint. Nunca una fila, un recuento ni texto de ITFlow (D-41). Los
+  huecos conocidos de la API se publican como tabla fija, porque sondear una capacidad que ITFlow
+  nunca publicó solo inventaría una respuesta.
+- **`docs/MANUAL-STEPS.md`**: para cada hueco de la API, qué falta, por qué, qué sí puede el MCP y
+  los pasos exactos a mano en ITFlow. Fases, completar y reabrir, borrar, secretos de credenciales
+  y los límites del panel.
+
+### Criterio de salida, cumplido
+- **Instalada en producción el 2026-12-14** con la aprobación del owner, sin snapshot previa (D-68),
+  como `release-bd5ef4a862360f48`: `upgrade` código 0, `status` con `service=active`, `health=healthy`
+  y aislamiento verificado en el namespace del servicio. El artefacto instalado es **exactamente**
+  la punta de `release/1.8.0` (`704312c`): los módulos del wheel coinciden byte a byte con ese commit.
+- **Proyecto representativo de punta a punta** contra el ITFlow real: `get_project_wbs` sobre
+  `miau-itflowMCP` devolvió 4 fases más el grupo sin fase, 15 tickets y 5 tareas, con
+  `complete: true`, sin incoherencias y sin advertencias, con y sin tareas.
 
 ## [1.7.0] — 2026-12-14
 

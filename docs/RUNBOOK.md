@@ -490,6 +490,10 @@ Instalado y verificado en el LXC 10.11.1.30 el 2026-12-12. Lo medido ahi:
 | Rotación del token de `codex-reader` (2026-12-12) | el nuevo da 200, el anterior 401; el de `claude-reader` intacto |
 | Herramientas expuestas | 26 |
 | Reinicio de la unidad | vuelve activa y responde 200 |
+| `upgrade` a 1.8.0 (2026-12-14) | código 0, `release-bd5ef4a862360f48`, `status` con servicio activo, `health=healthy` y aislamiento verificado |
+| `itflow_health` en 1.8.0 | `mcp_version: 1.8.0`, `itflow_available: true`, los seis endpoints de lectura disponibles |
+| `get_project_wbs` en producción (2026-12-14) | proyecto 1: 4 fases más el grupo sin fase, 15 tickets, 5 tareas, `complete: true`, sin incoherencias ni advertencias |
+| Procedencia del artefacto 1.8.0 | el wheel del bundle coincide byte a byte con `704312c`, la punta de `release/1.8.0`, hoy etiquetada `v1.8.0` |
 
 Sigue sin probarse ahi: la escritura productiva, el rollback en este LXC, la interaccion real con Claude Code y Codex, y A01-A18 del checklist de UAT. Hermes queda fuera por D-24.
 

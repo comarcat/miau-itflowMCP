@@ -20,8 +20,8 @@ ejecuta y la registra.
 
 | | |
 |---|---|
-| Versión en producción | **1.7.0**, instalada el 2026-12-14 sin snapshot previo (D-68), verificada con una escritura real |
-| Versión en `main` | **1.8.0**, verificada y empaquetada en `release/1.8.0`, **sin instalar** y sin etiquetar: instalarla es decisión del owner |
+| Versión en producción | **1.8.0**, instalada el 2026-12-14 sin snapshot previo (D-68), `release-bd5ef4a862360f48`; servicio activo, `health=healthy`, aislamiento verificado |
+| Versión en `main` | **1.11**, verificada; empaquetada todavía no. 1.9 paso 1 y 1.11 están en `main` por encima de la 1.8.0 instalada |
 | Dónde | LXC en Proxmox, detrás de un túnel de Cloudflare |
 | Transporte | HTTP con TLS, token Bearer por identidad |
 | Escrituras | **habilitadas** |

@@ -179,8 +179,11 @@ el arnés de DOM falso.
 
 1. ~~¿Pueden los agentes completar, reabrir o archivar un proyecto?~~ **Resuelto el 2026-12-14
    (D-67):** archivar y desarchivar sí, completar y reabrir no, borrar nunca.
-2. **Ventana para el proyecto representativo** contra el ITFlow real, que es el criterio de salida
-   de 1.8.
+2. ~~**Ventana para el proyecto representativo** contra el ITFlow real, que es el criterio de salida
+   de 1.8.~~ **Resuelto el 2026-12-14:** el owner autorizó instalar, 1.8.0 quedó en producción como
+   `release-bd5ef4a862360f48`, y `get_project_wbs` leyó el proyecto `miau-itflowMCP` entero contra
+   el ITFlow real: 4 fases más el grupo sin fase, 15 tickets, 5 tareas, `complete: true`, sin
+   incoherencias y sin advertencias, con y sin tareas. **1.8 queda cerrada.**
 3. Sigue abierto de 1.7: quién es el **segundo administrador** del panel (paso 7).
 
 ---
