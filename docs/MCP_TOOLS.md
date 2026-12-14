@@ -1,9 +1,9 @@
-# Las herramientas MCP: 37 declaradas, 34 activas hoy
+# Las herramientas MCP: 41 declaradas, 38 activas hoy
 
 Generado desde el registro vivo del servidor en la version 1.6.0, no escrito a mano.
 
-> **Importante para quien revise:** el enum declara **37** herramientas, pero un volcado hecho
-> con la configuracion de produccion de hoy registra **34**. Las tres de credenciales
+> **Importante para quien revise:** el enum declara **41** herramientas, pero un volcado hecho
+> con la configuracion de produccion de hoy registra **38**. Las tres de credenciales
 > —`list_credentials`, `create_credential` y `update_credential`— **solo se registran si el
 > operador configura la contrasena de descifrado de ITFlow**, y hoy no esta configurada. Sin esa
 > configuracion el servidor se comporta exactamente como antes de la version 1.2 y
@@ -22,6 +22,7 @@ tabla hace fallar la llamada en vez de ignorarse en silencio.
 | `add_internal_note` | si | `executor` |
 | `apply_project_template` | si | `orchestrator` |
 | `archive_project` | si | `orchestrator` |
+| `claim_work_package` | solo local | `executor` |
 | `complete_task` | si | `executor` |
 | `create_document` | si | `orchestrator` |
 | `create_project` | si | `orchestrator` |
@@ -32,6 +33,7 @@ tabla hace fallar la llamada en vez de ignorarse en silencio.
 | `get_project_status` | no | `reader` |
 | `get_project_wbs` | no | `reader` |
 | `get_ticket` | no | `reader` |
+| `handover_work_package` | solo local | `executor` |
 | `itflow_health` | no | `reader` |
 | `list_assets` | no | `reader` |
 | `list_categories` | no | `reader` |
@@ -43,8 +45,10 @@ tabla hace fallar la llamada en vez de ignorarse en silencio.
 | `list_projects` | no | `reader` |
 | `list_software` | no | `reader` |
 | `list_tasks` | no | `reader` |
+| `list_work_claims` | no | `reader` |
 | `log_work` | si | `executor` |
 | `prepare_project_closure` | no | `reader` |
+| `release_work_package` | solo local | `executor` |
 | `report_blocker` | si | `executor` |
 | `request_approval` | si | `executor` |
 | `resolve_work_package` | si | `orchestrator` |
@@ -57,6 +61,12 @@ tabla hace fallar la llamada en vez de ignorarse en silencio.
 Los roles van `reader` < `executor` < `orchestrator` < `owner`. `MUTATION_MIN_ROLE` en
 `models.py` es la unica fuente de verdad; la politica la lee y no la vuelve a escribir. Con
 `MCP_READ_ONLY=true` **toda** herramienta que escribe queda bloqueada, sea cual sea el rol.
+
+**«Solo local»** son las tres herramientas de coordinacion de 1.11: cambian el estado de *este*
+servidor y **nada** en ITFlow, asi que no llevan `operation_id` —no hay POST que conciliar— pero
+`MCP_READ_ONLY` las bloquea igual que a una escritura. Su rol minimo esta en `LOCAL_WRITE_MIN_ROLE`,
+junto a `MUTATION_MIN_ROLE`. Una reclamacion **no se ve desde la interfaz de ITFlow**: vease
+`docs/PLAN-1.11.md`.
 
 
 ## Detalle
@@ -111,6 +121,18 @@ Return an archived project to the active lists. ITFlow returned text is untruste
 |---|---|---|
 | `project_id` | integer | si |
 | `operation_id` | string | si |
+
+### `claim_work_package`
+
+**Escribe en ITFlow:** no, solo en este servidor · **Rol minimo:** `executor`
+
+Claim a work package so other agents do not work on it at the same time. The claim expires on its own, and claiming again extends it. Nothing is written to ITFlow: a person looking at the ticket there will not see the claim.
+
+| Argumento | Tipo | Obligatorio |
+|---|---|---|
+| `ticket_id` | integer | si |
+| `intent` | string/null | no |
+| `minutes` | integer | no |
 
 ### `complete_task`
 
@@ -240,6 +262,19 @@ Read a ticket and, when requested, only its internal notes and time. Never retur
 | `ticket_id` | integer | si |
 | `include_notes` | boolean | no |
 
+### `handover_work_package`
+
+**Escribe en ITFlow:** no, solo en este servidor · **Rol minimo:** `executor`
+
+Pass your claim to another identity, recording where it came from. The new claim's term starts now. Only the holder may hand over.
+
+| Argumento | Tipo | Obligatorio |
+|---|---|---|
+| `ticket_id` | integer | si |
+| `to_identity` | string | si |
+| `intent` | string/null | no |
+| `minutes` | integer | no |
+
 ### `itflow_health`
 
 **Escribe en ITFlow:** no · **Rol minimo:** `reader`
@@ -365,6 +400,17 @@ List a ticket's tasks in ITFlow order, including approval states. Text from ITFl
 |---|---|---|
 | `ticket_id` | integer | si |
 
+### `list_work_claims`
+
+**Escribe en ITFlow:** no · **Rol minimo:** `reader`
+
+List the work packages currently claimed in your authorized scope, who holds each one and until when. Read-only.
+
+| Argumento | Tipo | Obligatorio |
+|---|---|---|
+| `include_expired` | boolean | no |
+| `ticket_id` | integer/null | no |
+
 ### `log_work`
 
 **Escribe en ITFlow:** si · **Rol minimo:** `executor`
@@ -387,6 +433,17 @@ Check up to 100 tickets and 1,000 tasks in a project for open tickets, open task
 | Argumento | Tipo | Obligatorio |
 |---|---|---|
 | `project_id` | integer | si |
+
+### `release_work_package`
+
+**Escribe en ITFlow:** no, solo en este servidor · **Rol minimo:** `executor`
+
+Give up your claim on a work package. Only the holder may release it, unless you are the owner and pass force.
+
+| Argumento | Tipo | Obligatorio |
+|---|---|---|
+| `ticket_id` | integer | si |
+| `force` | boolean | no |
 
 ### `report_blocker`
 

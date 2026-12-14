@@ -78,6 +78,17 @@
         <div id="users"></div>
       </section>
 
+      <section id="coordination-section">
+        <h2>Agent coordination</h2>
+        <p>Work claims live only in this server: a person looking at the ticket in ITFlow will not see them. An expired claim holds nothing and is shown so you can see what an agent walked away from.</p>
+        <p>An operation is open while it is <em>pending</em> (a write may be in flight) or <em>unknown</em> (a write was sent and the answer was lost, so it waits to be reconciled with the same key).</p>
+        <button id="refresh-coordination" type="button">Refresh coordination</button>
+        <h3>Work claims</h3>
+        <div id="work-claims"></div>
+        <h3>Open operations</h3>
+        <div id="open-operations"></div>
+      </section>
+
       <section id="audit-section">
         <h2>Audit</h2>
         <form id="audit-search">

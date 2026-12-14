@@ -46,4 +46,11 @@ EXPECTED_DESTRUCTIVE: dict[str, bool] = {
     "list_categories": False,
     "create_credential": False,
     "update_credential": True,
+    # 1.11 coordination. Nothing in ITFlow changes, and a claim replaces nothing that was
+    # there before, so none of them is destructive; they are not reads either (see
+    # LOCAL_WRITES), which is why read_only_hint is false for the three that write.
+    "claim_work_package": False,
+    "release_work_package": False,
+    "handover_work_package": False,
+    "list_work_claims": False,
 }

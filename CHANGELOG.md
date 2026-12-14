@@ -4,6 +4,37 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [No publicado] — en `main`
+
+Lo construido después de 1.7.0 y que todavía **no se ha empaquetado ni instalado**. 1.8.0 está
+empaquetada y esperando la aprobación del owner en `release/1.8.0`; esto va detrás de ella.
+
+### Añadido
+- **1.9, paso 1 — mesa de servicio en modo lectura**: `list_contacts`, `list_assets`,
+  `list_software`, `list_kb_articles` y `list_categories`. A quién se escribe, de qué equipo habla
+  el ticket, qué licencia tiene, qué conocimiento se puede citar y qué valores admiten las listas.
+  Las columnas con secretos —`software_key`, `contact_pin` y todo `*_notes`— **no salen**, porque
+  `entities.py` declara los campos en vez de dejar pasar la fila, y hay pruebas que las siembran a
+  propósito para comprobarlo.
+- **1.11 — coordinación entre agentes**: `claim_work_package`, `release_work_package`,
+  `handover_work_package` y `list_work_claims` (migración 009). Una reclamación caduca sola de 1 a
+  1440 minutos, reclamar de nuevo extiende, soltar es solo del dueño salvo `force` del owner, y un
+  traspaso deja constancia de quién venía. **Vive solo en este servidor**: quien mire el ticket en
+  ITFlow no verá la reclamación. Ver `docs/PLAN-1.11.md`.
+- **Panel: «Agent coordination»** (`GET /api/coordination`). Las reclamaciones, con las caducadas
+  marcadas, y las operaciones abiertas (`pending` o `unknown`). Solo contabilidad: ni `payload`, ni
+  resultado, ni texto alguno de ITFlow (D-41). No toca ITFlow, así que responde con ITFlow caído,
+  que es cuando un operador mira.
+
+### Cambiado
+- **`LOCAL_WRITES`, un tercer conjunto en `models.py`.** Hasta ahora una herramienta escribía en
+  ITFlow o leía. Una reclamación no es ninguna de las dos: no lleva `operation_id` —no hay POST que
+  conciliar— pero `MCP_READ_ONLY` la bloquea igual que a una escritura. `READ_TOOLS` pasa a ser lo
+  que queda al quitar los otros dos conjuntos, y una prueba exige que los tres cubran el enum.
+- **`UNSCOPED_READS`** sustituye al `if` escrito a mano del runner para `itflow_health`: las
+  lecturas sin alcance de cliente son ahora un conjunto cerrado con su criterio escrito.
+- 41 herramientas declaradas (38 activas sin la contraseña de descifrado), 19 mutaciones.
+
 ## [1.7.0] — 2026-12-14
 
 Versión **menor**: identidad de agente y permisos. Cada agente pasa a tener un identificador

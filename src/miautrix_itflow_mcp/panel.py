@@ -1297,6 +1297,73 @@ class Panel:
             }
         )
 
+    async def coordination(self, request: Request) -> Response:
+        """Who is holding what, and which operations have not finished (1.11).
+
+        One read for the two things an operator asks when agents are running: the live
+        work claims, and the operations still pending or waiting to be reconciled. Both
+        come from this server's own store, so the panel answers without touching ITFlow.
+
+        A GET, unlike the capability probe: nothing is sent anywhere and nothing changes.
+        Expired claims are included and marked, because an operator wants to see what an
+        agent walked away from; the tools themselves hide them, since an expired claim
+        holds nothing.
+
+        What is deliberately not here: the intent text of a claim is included (an agent
+        wrote it for exactly this reader), but no operation payload, result or ITFlow text
+        of any kind (D-41).
+        """
+        session, error = await self._authorized(request)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        source = request.client.host if request.client else "unknown"
+        now = datetime.now(UTC).isoformat()
+        claims = await self.admin.database.work_claims(include_expired=True)
+        operations = await self.admin.database.open_operations()
+        await self._audit_read(
+            session.username,
+            "coordination.read",
+            source,
+            json.dumps(
+                {"claims": len(claims), "operations": len(operations)}, separators=(",", ":")
+            ),
+        )
+        return JSONResponse(
+            {
+                "claims": [
+                    {
+                        "ticket_id": int(row["ticket_id"]),
+                        "identity": row["identity"],
+                        "agent_id": row["agent_id"] or None,
+                        "client_id": int(row["client_id"]),
+                        "project_id": row["project_id"],
+                        "claimed_at": row["claimed_at"],
+                        "expires_at": row["expires_at"],
+                        "expired": str(row["expires_at"]) <= now,
+                        "intent": row["intent"] or None,
+                        "handed_over_from": row["handed_over_from"],
+                    }
+                    for row in claims
+                ],
+                "operations": [
+                    {
+                        "identity": row["identity"],
+                        "operation_id": row["operation_id"],
+                        "tool": row["tool"],
+                        "status": row["status"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
+                        "client_id": row["client_id"],
+                        "project_id": row["project_id"],
+                        "ticket_id": row["ticket_id"],
+                    }
+                    for row in operations
+                ],
+            }
+        )
+
     async def _reload_or_503(self, payload: dict[str, object]) -> Response:
         """Reload the runtime and prove the generation that is live is the saved one.
 
@@ -1509,6 +1576,7 @@ class Panel:
             ),
             Route("/api/audit", self.audit, methods=["GET", "POST"]),
             Route("/api/capabilities", self.capabilities, methods=["POST"]),
+            Route("/api/coordination", self.coordination, methods=["GET"]),
             Route(
                 "/api/{path:path}", self.api_not_found, methods=["GET", "POST", "PATCH", "DELETE"]
             ),

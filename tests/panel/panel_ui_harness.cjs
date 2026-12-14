@@ -65,6 +65,7 @@ async function run() {
     "allowed-sources", "itflow-base-url", "itflow-host-header", "itflow-api-key", "ceilings",
     "settings-status", "users", "audit-search", "audit-query", "clear-audit-search", "admin-audit",
     "operations-audit", "audit-previous", "audit-next", "audit-page",
+    "refresh-coordination", "work-claims", "open-operations",
   ];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element("div", id)]));
   const form = (id, names) => {
@@ -147,6 +148,16 @@ async function run() {
       return response({ ok: true });
     }
     if (url.startsWith("/api/audit")) return response(auditRows);
+    if (url === "/api/coordination") {
+      return response({
+        claims: [{ ticket_id: 41, identity: "agent-one", agent_id: "AG-1", client_id: 0, project_id: 7,
+          claimed_at: "now", expires_at: "later", expired: false, intent: "Reading the logs",
+          handed_over_from: null }],
+        operations: [{ identity: "agent-one", operation_id: "op-7", tool: "add_internal_note",
+          status: "unknown", created_at: "now", updated_at: "now", client_id: 0, project_id: 7,
+          ticket_id: 41 }],
+      });
+    }
     return response({ error: "not found" }, 404);
   };
   const context = {
@@ -215,6 +226,14 @@ async function run() {
   assert.equal(JSON.parse(capabilityCall.init.body).identity, "reader-new");
   assert.ok(elements.capabilities.find((node) => node.textContent === "clients/read.php"));
   assert.ok(elements.capabilities.find((node) => node.textContent === "project phases"));
+
+  // 1.11: the coordination tables are filled on load, and the button refreshes them.
+  assert.ok(calls.some((call) => call.url === "/api/coordination"), "coordination is not loaded");
+  assert.ok(elements["work-claims"].find((node) => node.textContent === "agent-one"));
+  assert.ok(elements["work-claims"].find((node) => node.textContent === "Reading the logs"));
+  assert.ok(elements["open-operations"].find((node) => node.textContent === "op-7"));
+  await elements["refresh-coordination"].emit("click");
+  assert.equal(calls.filter((call) => call.url === "/api/coordination").length, 2);
 
   const settingsForm = elements["settings-form"];
   settingsForm.elements.read_only.checked = true;

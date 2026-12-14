@@ -733,3 +733,196 @@ class Database:
                 f"UPDATE audit SET {assignments} WHERE id=?",  # noqa: S608
                 (*values.values(), audit_id),
             )
+
+    # ------------------------------------------------------------------ work claims
+    def _stamp(self) -> str:
+        """The current time as this store sees it.
+
+        Deliberately ``self._clock`` and not the module-level ``_now``: a test that
+        injects a clock must govern **both** sides of an expiry comparison, or a frozen
+        clock in the past makes every claim it writes already expired.
+        """
+        return self._clock().isoformat()
+
+    def _claim_row(self, db: sqlite3.Connection, ticket_id: int) -> dict[str, Any] | None:
+        row = db.execute(
+            "SELECT ticket_id,identity,agent_id,client_id,project_id,claimed_at,expires_at,"
+            "intent,handed_over_from FROM work_claims WHERE ticket_id=?",
+            (ticket_id,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    @staticmethod
+    def _expired(row: dict[str, Any], now: str) -> bool:
+        """An expired claim is a free ticket.
+
+        Compared as ISO-8601 strings, which sort chronologically while they carry the same
+        offset -- every value written here is produced by ``_now`` in UTC. A row whose
+        date cannot be read at all counts as expired: a claim nobody can interpret must
+        not be able to hold a ticket forever.
+        """
+        expires = row.get("expires_at")
+        if not isinstance(expires, str):
+            return True
+        try:
+            datetime.fromisoformat(expires)
+        except ValueError:
+            return True
+        return expires <= now
+
+    async def claim_work(
+        self,
+        *,
+        ticket_id: int,
+        identity: str,
+        agent_id: str,
+        client_id: int,
+        project_id: int | None,
+        minutes: int,
+        intent: str,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Take or extend a claim on a ticket. Returns (whether it is ours, the claim).
+
+        One serialized ``BEGIN IMMEDIATE`` transaction does the read and the write, so two
+        agents racing for the same ticket cannot both win: the second sees the first's row.
+        A claim that has expired is overwritten, and a claim this identity already holds is
+        extended rather than refused, so retrying after a network wobble is harmless.
+        """
+
+        def transaction(db: sqlite3.Connection) -> tuple[bool, dict[str, Any]]:
+            now = self._stamp()
+            existing = self._claim_row(db, ticket_id)
+            if (
+                existing is not None
+                and existing["identity"] != identity
+                and not self._expired(existing, now)
+            ):
+                return False, existing
+            expires = (self._clock() + timedelta(minutes=minutes)).isoformat()
+            db.execute(
+                "INSERT INTO work_claims(ticket_id,identity,agent_id,client_id,project_id,"
+                "claimed_at,expires_at,intent,handed_over_from) VALUES(?,?,?,?,?,?,?,?,NULL) "
+                "ON CONFLICT(ticket_id) DO UPDATE SET identity=excluded.identity,"
+                "agent_id=excluded.agent_id,client_id=excluded.client_id,"
+                "project_id=excluded.project_id,claimed_at=excluded.claimed_at,"
+                "expires_at=excluded.expires_at,intent=excluded.intent,handed_over_from=NULL",
+                (
+                    ticket_id,
+                    identity,
+                    agent_id,
+                    client_id,
+                    project_id,
+                    existing["claimed_at"]
+                    if existing and existing["identity"] == identity
+                    else now,
+                    expires,
+                    intent,
+                ),
+            )
+            taken = self._claim_row(db, ticket_id)
+            if taken is None:  # pragma: no cover - the insert above just wrote it
+                raise RuntimeError("the claim disappeared inside its own transaction")
+            return True, taken
+
+        return await self.admin_write(transaction)
+
+    async def release_work(
+        self, *, ticket_id: int, identity: str, force: bool
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Give up a claim. Returns (whether a row was removed, the claim as it was).
+
+        Only the holder may release, unless ``force``, which exists for an owner clearing
+        a claim left behind by an agent that will not come back. Nothing claimed returns
+        ``(False, None)``; the tool above turns that into ``not_found``, because an agent
+        that thought it held something should be told plainly that it did not.
+        """
+
+        def transaction(db: sqlite3.Connection) -> tuple[bool, dict[str, Any] | None]:
+            existing = self._claim_row(db, ticket_id)
+            if existing is None:
+                return False, None
+            if existing["identity"] != identity and not force:
+                return False, existing
+            db.execute("DELETE FROM work_claims WHERE ticket_id=?", (ticket_id,))
+            return True, existing
+
+        return await self.admin_write(transaction)
+
+    async def handover_work(
+        self, *, ticket_id: int, identity: str, to_identity: str, minutes: int, intent: str
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Pass a claim to another identity, keeping who it came from.
+
+        Returns (whether it moved, the resulting or blocking claim). Only the current
+        holder may hand over, and the new claim starts a fresh term rather than inheriting
+        the remainder of the old one: the receiving agent is starting now.
+        """
+
+        def transaction(db: sqlite3.Connection) -> tuple[bool, dict[str, Any] | None]:
+            now = self._stamp()
+            existing = self._claim_row(db, ticket_id)
+            if existing is None:
+                return False, None
+            if existing["identity"] != identity and not self._expired(existing, now):
+                return False, existing
+            db.execute(
+                "UPDATE work_claims SET identity=?,agent_id='',claimed_at=?,expires_at=?,"
+                "intent=?,handed_over_from=? WHERE ticket_id=?",
+                (
+                    to_identity,
+                    now,
+                    (self._clock() + timedelta(minutes=minutes)).isoformat(),
+                    intent or existing["intent"],
+                    existing["identity"],
+                    ticket_id,
+                ),
+            )
+            return True, self._claim_row(db, ticket_id)
+
+        return await self.admin_write(transaction)
+
+    async def work_claims(
+        self, *, ticket_ids: Sequence[int] | None = None, include_expired: bool = False
+    ) -> list[dict[str, Any]]:
+        """Every live claim, or the claims on the named tickets.
+
+        Expired rows are filtered rather than deleted, because deleting on a read would
+        make a listing a write. They are cleaned up when the ticket is claimed again.
+        """
+
+        def read(db: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = db.execute(
+                "SELECT ticket_id,identity,agent_id,client_id,project_id,claimed_at,"
+                "expires_at,intent,handed_over_from FROM work_claims ORDER BY ticket_id"
+            ).fetchall()
+            now = self._stamp()
+            wanted = None if ticket_ids is None else {int(value) for value in ticket_ids}
+            return [
+                dict(row)
+                for row in rows
+                if (wanted is None or int(row["ticket_id"]) in wanted)
+                and (include_expired or not self._expired(dict(row), now))
+            ]
+
+        return await self.admin_read(read)
+
+    async def open_operations(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Operations that have not finished: what an operator needs to see at 3am.
+
+        ``pending`` means a POST may be in flight; ``unknown`` means one was sent and the
+        answer was lost, so it waits to be reconciled with the same key. Only those two
+        states are open, and only bookkeeping comes back: identity, tool, state, times and
+        the scope ids. No payload, no result, no ITFlow text (D-41) -- the panel shows an
+        operator what is stuck, not what it said.
+        """
+
+        def read(db: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = db.execute(
+                "SELECT identity,operation_id,tool,status,created_at,updated_at,"
+                "client_id,project_id,ticket_id FROM operations "
+                "WHERE status IN ('pending','unknown') ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self.admin_read(read)

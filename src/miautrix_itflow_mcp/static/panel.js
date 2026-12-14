@@ -42,6 +42,7 @@
   const auditLimit = 50;
   let auditSearch = "";
   await loadAudit();
+  await loadCoordination();
 
   // Which identity the form is editing, or null when it is enrolling a new one. The
   // same form does both on purpose: two forms with the same fields drift apart, and the
@@ -145,6 +146,7 @@
     auditOffset += auditLimit;
     await loadAudit();
   });
+  document.querySelector("#refresh-coordination").addEventListener("click", loadCoordination);
   document.querySelector("#logout").addEventListener("click", async () => {
     await request("/logout", "POST", {});
     location.assign("/login");
@@ -500,6 +502,31 @@
     );
     target.replaceChildren(heading, endpoints, gaps);
     showStatus(`${name}: capability probe answered in ${result.duration_ms} ms.`);
+  }
+
+  // 1.11: who holds what, and what has not finished. Both tables come from this
+  // server's own store, so the panel answers them without touching ITFlow.
+  async function loadCoordination() {
+    const response = await request("/api/coordination");
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const result = await response.json();
+    document.querySelector("#work-claims").replaceChildren(makeGrid(
+      ["Ticket", "Held by", "Agent ID", "Client", "Project", "Claimed", "Expires", "State", "Intent", "Handed over from"],
+      result.claims.map((claim) => [
+        claim.ticket_id, claim.identity, claim.agent_id, claim.client_id, claim.project_id,
+        claim.claimed_at, claim.expires_at, claim.expired ? "expired" : "held",
+        claim.intent, claim.handed_over_from,
+      ]),
+    ));
+    document.querySelector("#open-operations").replaceChildren(makeGrid(
+      ["Identity", "Operation", "Tool", "State", "Started", "Last change", "Client", "Project", "Ticket"],
+      result.operations.map((operation) => [
+        operation.identity, operation.operation_id, operation.tool, operation.status,
+        operation.created_at, operation.updated_at, operation.client_id, operation.project_id,
+        operation.ticket_id,
+      ]),
+    ));
+    showStatus(`${result.claims.length} work claims, ${result.operations.length} open operations.`);
   }
 
   async function reinstateIdentity(name) {

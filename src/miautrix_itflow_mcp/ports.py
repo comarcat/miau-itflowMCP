@@ -52,6 +52,7 @@ from .endpoints import ReadEndpoint, WriteEndpoint
 if TYPE_CHECKING:
     from .runtime import RuntimeSnapshot
     from .storage.admin import AdminStorage
+    from .storage.database import Database
 from .errors import AppError
 from .models import Identity, Scope, ToolName, ToolResult
 
@@ -451,6 +452,11 @@ class AppContext:
     identities: IdentityProvider
     runtime: RuntimeSnapshot | None = None
     admin_storage: AdminStorage | None = None
+    # The operations store, needed by the tools that change this server's own state
+    # rather than ITFlow's (1.11, work claims). Optional for the same reason
+    # ``admin_storage`` is: a context assembled for a narrow test need not carry it, and
+    # a tool that needs it says so instead of assuming.
+    database: Database | None = None
 
 
 def current_settings(app: AppContext) -> Settings:

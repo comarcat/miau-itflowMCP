@@ -28,7 +28,14 @@ from miautrix_itflow_mcp.config import Settings
 from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
 from miautrix_itflow_mcp.errors import ErrorCode
 from miautrix_itflow_mcp.identity import HttpIdentityProvider
-from miautrix_itflow_mcp.models import MUTATIONS, Role, ToolName, ToolResult, Verification
+from miautrix_itflow_mcp.models import (
+    LOCAL_WRITES,
+    MUTATIONS,
+    Role,
+    ToolName,
+    ToolResult,
+    Verification,
+)
 from miautrix_itflow_mcp.server import create_http_app, create_server, current_identity_name
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -164,6 +171,10 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
                 "list_software",
                 "list_kb_articles",
                 "list_categories",
+                "claim_work_package",
+                "release_work_package",
+                "handover_work_package",
+                "list_work_claims",
             }
             result = await client.call_tool("get_project", {"project_id": 1})
             assert result.structured_content["ok"] is True
@@ -1019,6 +1030,11 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                 "name": "Denied update",
                 "operation_id": "acceptance-denied-credential-update-001",
             },
+            # Local writes: no operation_id, by design (tools/collaboration.py).
+            "claim_work_package": {"ticket_id": 1},
+            "release_work_package": {"ticket_id": 1},
+            "handover_work_package": {"ticket_id": 1, "to_identity": "reader"},
+            "list_work_claims": {},
         }
         async with app.client("reader") as reader:
             tools = await reader.list_tools()
@@ -1041,7 +1057,9 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                 )
                 assert response.status_code == 401, name
 
-        mutation_names = {tool.value for tool in MUTATIONS}
+        # A reader is refused everything that changes state, whether the change lands in
+        # ITFlow (MUTATIONS) or only in this server's own store (LOCAL_WRITES).
+        mutation_names = {tool.value for tool in (*MUTATIONS, *LOCAL_WRITES)}
         for name in sorted(mutation_names):
             result = await app.call("reader", name, args_by_tool[name])
             assert result.error and result.error.code is ErrorCode.FORBIDDEN, name
@@ -1059,7 +1077,7 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
 
         app.settings = replace(app.settings, read_only=True)
         app.kit.app.policy._settings = app.settings
-        for tool in MUTATIONS:
+        for tool in (*MUTATIONS, *LOCAL_WRITES):
             role = (
                 "executor"
                 if tool
@@ -1069,6 +1087,9 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                     ToolName.REPORT_BLOCKER,
                     ToolName.REQUEST_APPROVAL,
                     ToolName.COMPLETE_TASK,
+                    ToolName.CLAIM_WORK_PACKAGE,
+                    ToolName.RELEASE_WORK_PACKAGE,
+                    ToolName.HANDOVER_WORK_PACKAGE,
                 }
                 else "orchestrator"
             )
@@ -1293,6 +1314,16 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                 {"ticket_id": 18, "operation_id": "hidden-resolve-001"},
                 {"ticket_id": 999, "operation_id": "missing-resolve-001"},
             ),
+            # The claim tools read the ticket from ITFlow before touching their own store,
+            # so a ticket outside the scope answers exactly like one that is not there.
+            ("claim_work_package", "executor", {"ticket_id": 18}, {"ticket_id": 999}),
+            ("release_work_package", "executor", {"ticket_id": 18}, {"ticket_id": 999}),
+            (
+                "handover_work_package",
+                "orchestrator",
+                {"ticket_id": 18, "to_identity": "executor"},
+                {"ticket_id": 999, "to_identity": "executor"},
+            ),
         )
         for tool, role, hidden_args, missing_args in hidden_to_missing:
             hidden = await app.call(role, tool, hidden_args)
@@ -1323,6 +1354,10 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                 "Admin > Lists picker values are reference data with no client entity at all."
             ),
             "list_software": ("Software listings filter each row using its ITFlow client scope."),
+            "list_work_claims": (
+                "Claims are this server's own rows; the listing filters each one by the "
+                "ITFlow scope recorded when it was claimed."
+            ),
             "create_credential": (
                 "Creation validates a supplied client scope and has no existing entity to hide."
             ),

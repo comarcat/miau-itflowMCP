@@ -51,11 +51,11 @@ varios agentes a la vez.
 | Reportar bloqueos | `report_blocker` | Nada |
 | Pedir aprobaciones | `request_approval`, `get_approval_status` | Nada |
 | Resumen de proyecto | `get_project_status`, `prepare_project_closure` | Nada |
-| **Reclamar, soltar y traspasar** un paquete de trabajo | **No existe** | Todo: reclamación con caducidad, comprobación de propiedad y recuperación tras caída del agente |
-| Evitar reclamaciones en conflicto | No existe | Todo |
+| **Reclamar, soltar y traspasar** un paquete de trabajo | **Hecho** (1.11): `claim_work_package`, `release_work_package`, `handover_work_package`, `list_work_claims`, con caducidad de 1 a 1440 minutos | Nada |
+| Evitar reclamaciones en conflicto | **Hecho**: una sola transacción serializada; el segundo agente recibe `conflict` | Nada |
 | Reconciliación de operaciones | **Existe y está probada**: la tabla `operations` guarda estado por identidad y operación, y `outcome_unknown` se reconcilia reusando la misma clave | Nada |
-| Control de duplicados **funcionales** entre agentes | No existe | Todo, y el roadmap avisa de lo importante: **no confundirlo con la idempotencia técnica**. Lo que hay hoy (`reserve` en el runner) impide que la *misma* operación se ejecute dos veces; no impide que dos agentes hagan *lo mismo* con claves distintas |
-| Panel: sesiones, reservas y operaciones pendientes | Desde 1.7 el panel ya muestra última actividad, recuento y denegaciones por identidad | Falta la vista de reservas y de operaciones en curso |
+| Control de duplicados **funcionales** entre agentes | **Hecho**, y sin confundirlo con la idempotencia técnica: `reserve` impide que la *misma* operación se ejecute dos veces, la reclamación impide que dos agentes hagan *lo mismo* con claves distintas. La tabla comparativa está en `docs/PLAN-1.11.md` | Nada |
+| Panel: sesiones, reservas y operaciones pendientes | **Completo**: 1.7 trajo última actividad, recuento y denegaciones por identidad; 1.11 añade `GET /api/coordination` con las reclamaciones (las caducadas marcadas) y las operaciones en `pending` o `unknown` | Nada |
 
 **Dónde vive una reclamación.** No en ITFlow: no hay campo donde ponerla sin inventar un uso nuevo
 de `ticket_assigned_to`, que significa otra cosa y lo usan personas. Va en la base local, como las
@@ -63,7 +63,9 @@ operaciones, con caducidad y con el agente dueño. Eso significa que es verdad *
 servidor**, lo cual hay que decir en voz alta: un humano trabajando en la interfaz de ITFlow no verá
 la reclamación.
 
-**Sin decisiones del owner.** Se puede construir entera.
+**Sin decisiones del owner.** Se construyó entera el 2026-12-14; el plan y lo que deliberadamente no
+hace están en `docs/PLAN-1.11.md`. Queda en `main`, **sin instalar**: 1.8.0 sigue esperando
+aprobación y 1.11 va detrás.
 
 ---
 
@@ -122,5 +124,5 @@ línea a línea, no un `.gitignore`.
 8. **2.0**: ¿se publica el repositorio? Con qué licencia y tras qué limpieza.
 9. **Transversal**: las ventanas de prueba contra el ITFlow real que arrastran 1.8 y 1.9.
 
-**Lo que puedo hacer sin preguntar nada:** 1.11 entera, y de 1.12 el registro estructurado, las
-métricas, la exportación de auditoría y el paquete de diagnóstico.
+**Lo que puedo hacer sin preguntar nada:** 1.11 **ya está hecha**; queda de 1.12 el registro
+estructurado, las métricas, la exportación de auditoría y el paquete de diagnóstico.

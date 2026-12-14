@@ -657,6 +657,7 @@ async def _build_context(settings: Settings) -> AsyncIterator[AppContext]:
             identities=identities,
             runtime=runtime,
             admin_storage=admin,
+            database=database,
         )
 
 

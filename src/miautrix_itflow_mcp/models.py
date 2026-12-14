@@ -29,7 +29,7 @@ ROLE_RANK: Mapping[Role, int] = MappingProxyType(
 
 
 class ToolName(StrEnum):
-    """The 37 MCP tools. Values are the public tool names."""
+    """The 41 MCP tools. Values are the public tool names."""
 
     ITFLOW_HEALTH = "itflow_health"
     LIST_CLIENTS = "list_clients"
@@ -67,6 +67,12 @@ class ToolName(StrEnum):
     LIST_SOFTWARE = "list_software"
     LIST_KB_ARTICLES = "list_kb_articles"
     LIST_CATEGORIES = "list_categories"
+    # 1.11, coordination between agents. These change state in **this server**, never in
+    # ITFlow: see LOCAL_WRITES.
+    CLAIM_WORK_PACKAGE = "claim_work_package"
+    RELEASE_WORK_PACKAGE = "release_work_package"
+    HANDOVER_WORK_PACKAGE = "handover_work_package"
+    LIST_WORK_CLAIMS = "list_work_claims"
     LIST_CREDENTIALS = "list_credentials"
     CREATE_CREDENTIAL = "create_credential"
     UPDATE_CREDENTIAL = "update_credential"
@@ -103,8 +109,27 @@ MUTATION_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
 MUTATIONS: frozenset[ToolName] = frozenset(MUTATION_MIN_ROLE)
 """Tools that write to ITFlow. All of them are blocked while ``MCP_READ_ONLY`` is true."""
 
-READ_TOOLS: frozenset[ToolName] = frozenset(ToolName) - MUTATIONS
-"""Tools that never write."""
+# Minimum role for each tool that changes state in **this server** and not in ITFlow
+# (1.11). They are kept apart from MUTATIONS because the difference is real: a mutation
+# goes through reservation, a POST that is never retried, and a re-read, and it needs an
+# operation_id so a replay cannot write twice. A claim is one serialized SQLite
+# transaction, so a second identical call is simply the same answer and there is nothing
+# to reconcile. What they share with a mutation is that they change something, which is
+# why ``MCP_READ_ONLY`` blocks them too: an operator who asks for a read-only server is
+# asking for an inert one, and a claim is state.
+LOCAL_WRITE_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
+    {
+        ToolName.CLAIM_WORK_PACKAGE: Role.EXECUTOR,
+        ToolName.RELEASE_WORK_PACKAGE: Role.EXECUTOR,
+        ToolName.HANDOVER_WORK_PACKAGE: Role.EXECUTOR,
+    }
+)
+
+LOCAL_WRITES: frozenset[ToolName] = frozenset(LOCAL_WRITE_MIN_ROLE)
+"""Tools that change this server's own state. Blocked while ``MCP_READ_ONLY`` is true."""
+
+READ_TOOLS: frozenset[ToolName] = frozenset(ToolName) - MUTATIONS - LOCAL_WRITES
+"""Tools that never write, to ITFlow or here."""
 
 UNSCOPED_READS: frozenset[ToolName] = frozenset({ToolName.ITFLOW_HEALTH, ToolName.LIST_CATEGORIES})
 """The only tools allowed to answer without naming a scope.
@@ -122,7 +147,9 @@ this by accident.
 
 def _tools_for(role: Role) -> frozenset[ToolName]:
     return READ_TOOLS | frozenset(
-        tool for tool, minimum in MUTATION_MIN_ROLE.items() if ROLE_RANK[role] >= ROLE_RANK[minimum]
+        tool
+        for tool, minimum in (*MUTATION_MIN_ROLE.items(), *LOCAL_WRITE_MIN_ROLE.items())
+        if ROLE_RANK[role] >= ROLE_RANK[minimum]
     )
 
 

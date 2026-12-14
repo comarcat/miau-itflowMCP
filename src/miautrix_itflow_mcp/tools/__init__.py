@@ -14,7 +14,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ..errors import AppError, ErrorCode
-from ..models import MUTATIONS, ToolName, ToolResult
+from ..models import LOCAL_WRITES, MUTATIONS, ToolName, ToolResult
 from ..ports import AppContext
 
 logger = logging.getLogger(__name__)
@@ -57,8 +57,14 @@ def register_tool[ArgsT: BaseModel](
     if args_model.model_config.get("extra") != "forbid":
         raise TypeError("tool argument models must forbid extra fields")
     mutation = name in MUTATIONS
+    # A local write changes this server's own state and nothing in ITFlow (1.11), so it
+    # needs no operation_id -- there is no POST to replay -- but it must not advertise
+    # itself as read-only either, because it does change something.
+    local_write = name in LOCAL_WRITES
     if mutation and "operation_id" not in args_model.model_fields:
         raise TypeError("mutating tool argument models must require operation_id")
+    if local_write and "operation_id" in args_model.model_fields:
+        raise TypeError("a local write has no POST to replay and must not take operation_id")
     if not mutation and destructive:
         raise TypeError("read-only tools cannot be marked destructive")
 
@@ -117,7 +123,7 @@ def register_tool[ArgsT: BaseModel](
         name=name.value,
         description=description,
         annotations=ToolAnnotations(
-            read_only_hint=not mutation,
+            read_only_hint=not (mutation or local_write),
             destructive_hint=destructive,
             idempotent_hint=True,
             open_world_hint=True,

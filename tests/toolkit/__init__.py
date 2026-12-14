@@ -363,7 +363,14 @@ class ToolKit:
         del self.fake.requests[probed_from:]
         from miautrix_itflow_mcp.ports import AppContext
 
-        self.app = AppContext(self.settings, self._api, policy, runner, identity_provider)
+        self.app = AppContext(
+            self.settings,
+            self._api,
+            policy,
+            runner,
+            identity_provider,
+            database=self._database,
+        )
         if self.discover:
             self.server = create_server(self.app)
         else:

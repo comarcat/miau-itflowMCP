@@ -1,7 +1,7 @@
--- Esquema de la base del Miautrix ITFlow MCP, version 1.6.0.
+-- Esquema de la base del Miautrix ITFlow MCP, 1.11 (rama main).
 -- Generado concatenando las migraciones de src/miautrix_itflow_mcp/storage/migrations/.
 -- Sin datos: aqui no hay ninguna fila de produccion.
--- user_version esperado tras aplicar todas: 5.
+-- user_version esperado tras aplicar todas: 9.
 
 -- ================= 001_initial.sql =================
 PRAGMA foreign_keys = ON;
@@ -88,3 +88,40 @@ ALTER TABLE admin_users ADD COLUMN last_login_source TEXT;
 ALTER TABLE admin_users ADD COLUMN last_failed_at TEXT;
 ALTER TABLE admin_users ADD COLUMN last_failed_source TEXT;
 
+-- ================= 006_agent_id.sql =================
+ALTER TABLE identities ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''
+;
+UPDATE identities SET agent_id = lower(hex(randomblob(16))) WHERE agent_id = ''
+;
+CREATE UNIQUE INDEX identities_agent_id ON identities(agent_id)
+;
+ALTER TABLE audit ADD COLUMN agent_id TEXT
+;
+CREATE INDEX audit_agent ON audit(agent_id)
+
+-- ================= 007_token_expiry.sql =================
+ALTER TABLE identities ADD COLUMN expires_at TEXT
+;
+CREATE INDEX identities_expires ON identities(expires_at)
+
+-- ================= 008_tool_permissions.sql =================
+ALTER TABLE identities ADD COLUMN allowed_tools_json TEXT
+;
+ALTER TABLE identities ADD COLUMN denied_tools_json TEXT
+
+-- ================= 009_work_claims.sql =================
+CREATE TABLE work_claims (
+ ticket_id INTEGER PRIMARY KEY,
+ identity TEXT NOT NULL,
+ agent_id TEXT NOT NULL,
+ client_id INTEGER NOT NULL,
+ project_id INTEGER,
+ claimed_at TEXT NOT NULL,
+ expires_at TEXT NOT NULL,
+ intent TEXT NOT NULL DEFAULT '',
+ handed_over_from TEXT
+)
+;
+CREATE INDEX work_claims_expiry ON work_claims(expires_at)
+;
+CREATE INDEX work_claims_identity ON work_claims(identity)

@@ -70,7 +70,15 @@ Cada tarea escribe sus pruebas en `tests/<módulo>/`. `pyproject.toml` y `uv.loc
 ### `models.py`
 
 - `Role`: `reader`, `executor`, `orchestrator`, `owner`.
-- `ToolName` (StrEnum): las 37 herramientas. `MUTATIONS`: conjunto de las que escriben.
+- `ToolName` (StrEnum): las 41 herramientas. Tres conjuntos disjuntos que las cubren todas:
+  `MUTATIONS` (escriben en ITFlow, llevan `operation_id`), `LOCAL_WRITES` (cambian el estado de
+  este servidor y nada en ITFlow: las tres reclamaciones de 1.11; **no** llevan `operation_id`,
+  porque no hay POST que conciliar, y `tools/__init__.py` rechaza una que lo declare) y
+  `READ_TOOLS = frozenset(ToolName) - MUTATIONS - LOCAL_WRITES`. `MCP_READ_ONLY` bloquea las dos
+  primeras. Los roles mínimos viven en `MUTATION_MIN_ROLE` y `LOCAL_WRITE_MIN_ROLE`.
+- `UNSCOPED_READS`: el conjunto cerrado de lecturas que no tienen alcance de cliente que
+  comprobar —hoy `itflow_health` y `list_categories`—. El runner lo consulta en vez de llevar
+  una herramienta escrita a mano en un `if`.
 - `Identity(name, role, client_ids, project_ids, ticket_ids)`: inmutable. `client_ids` es un conjunto explícito, donde 0 es interno. `project_ids` y `ticket_ids` son un conjunto o `None` (sin restricción adicional).
 - `Scope(client_id: int, project_id: int | None, ticket_id: int | None)`: alcance **leído de ITFlow**, nunca tomado del agente.
 - `Verification`: `verified`, `pending`, `not_applicable`.
@@ -120,7 +128,7 @@ class Runner(Protocol):
   - `VerifiedEntity(entity_id, data, verified=True, warnings=())`. `verify`, `reconcile` y `already_satisfied` pueden llevar avisos informativos con `verified=True`. En `already_satisfied` no se escribe nada y `verified` se ignora. `data` admite claves de envoltorio que crea nuestro código (`notes`, `blockers`, `ready`); todo campo que venga de ITFlow sale de `entities.py`.
   - `ReadOutcome` admite `warnings` opcionales con avisos fijos, que el runner copia al resultado.
 - El segundo argumento de `prepare` es `ref`, la referencia que hay que escribir en ITFlow.
-- `AppContext(settings, api, policy, runner, identities)`: lo que recibe cada módulo de herramientas.
+- `AppContext(settings, api, policy, runner, identities, database=None)`: lo que recibe cada módulo de herramientas. `database` solo lo usan las herramientas que guardan estado local (las reclamaciones de 1.11); si falta, responden `unsupported` en vez de fingir que guardaron algo.
 
 Cada módulo de `tools/` expone `def register(mcp: MCPServer, app: AppContext) -> None`.
 
@@ -258,4 +266,9 @@ Cualquier valor desconocido, duplicado o inválido impide arrancar. Los tokens s
 - `create_project` no acepta plantilla ni contacto. La plantilla va en `apply_project_template`.
 - `get_project_status` distingue tickets de tareas y usa `stats` de ITFlow.
 - `prepare_project_closure` devuelve `ready` y la lista de impedimentos, sin escribir.
+- Las reclamaciones (`claim_work_package`, `release_work_package`, `handover_work_package`) leen
+  el ticket de ITFlow para obtener su alcance y **autorizan ese alcance antes de escribir**, dentro
+  de la llamada: una reclamación guardada y luego ocultada sigue guardada. El runner la vuelve a
+  comprobar a la salida, como red. Caducan solas (de 1 a 1440 minutos), reclamar de nuevo extiende
+  en vez de fallar, y `force` al soltar es solo del rol `owner`.
 - Las descripciones avisan de que el texto de tickets, notas y documentos es contenido no confiable.
