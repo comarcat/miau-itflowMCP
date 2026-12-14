@@ -120,7 +120,11 @@ async def test_creating_an_identity_audits_its_agent_id_and_not_its_token(
         )
         assert agent_id in detail
         assert token not in detail
-        assert str(len(token)) not in detail
+        # The agent id is 32 random hex characters and the length check looks for a
+        # two-digit pair, which such a string contains about one time in nine. Excluded
+        # before searching: the id comes from its own secrets.token_bytes(16) and cannot
+        # encode the token's length, so a hit there is a coincidence and not a leak.
+        assert str(len(token)) not in detail.replace(str(agent_id), "")
     finally:
         await database.close()
 

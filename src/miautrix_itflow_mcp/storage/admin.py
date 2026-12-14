@@ -898,3 +898,86 @@ class AdminStorage:
             return True
 
         return await self.database.admin_write(write)
+
+    async def reinstate_identity(self, name: str, actor: str, source: str) -> bool:
+        """Bring a revoked identity back, atomically and audited (I05).
+
+        Revocation used to be one-way: the only ``UPDATE identities SET enabled=`` in the
+        code wrote ``0``. An operator who revoked the wrong agent had to create a new one
+        under a new name, which breaks the agent's history for the sake of a typo.
+
+        The stable ``agent_id`` is untouched, so the identity that comes back is the same
+        identity, not a lookalike.
+        """
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> bool:
+            cursor = db.execute(
+                "UPDATE identities SET enabled=1 WHERE name=? AND enabled=0", (name,)
+            )
+            if cursor.rowcount != 1:
+                return False
+            row = db.execute("SELECT agent_id FROM identities WHERE name=?", (name,)).fetchone()
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "identity.reinstated",
+                    source,
+                    json.dumps(
+                        {"name": name, "agent_id": None if row is None else row[0]},
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            return True
+
+        return await self.database.admin_write(write)
+
+    async def rotate_identity_token(self, name: str, actor: str, source: str) -> str | None:
+        """Issue a new bearer token for an identity, keeping everything else (I04).
+
+        What the panel could rotate until now was the per-identity **ITFlow API key**,
+        which is a different secret entirely. The agent's own bearer token could not be
+        replaced at all: the only way out was to revoke and enrol again under another
+        name, losing the agent's audit history to a routine credential rotation.
+
+        Only ``token_sha256`` changes. The name, the role, every scope and above all the
+        stable ``agent_id`` stay as they were, so the rotation is invisible to anything
+        that identifies the agent, and the old token stops working at the next reload.
+
+        Returns the new token, or None when there is no such identity. The token is never
+        written to the audit, not even its length.
+        """
+        from ..config import hash_token
+
+        token = secrets.token_urlsafe(32)
+        digest = hash_token(token)
+        timestamp = datetime.now(UTC).isoformat()
+
+        def write(db: sqlite3.Connection) -> bool:
+            cursor = db.execute("UPDATE identities SET token_sha256=? WHERE name=?", (digest, name))
+            if cursor.rowcount != 1:
+                return False
+            row = db.execute("SELECT agent_id FROM identities WHERE name=?", (name,)).fetchone()
+            db.execute(
+                "INSERT INTO admin_audit(timestamp,actor,action,source,detail_json) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    timestamp,
+                    actor,
+                    "identity.token_rotated",
+                    source,
+                    json.dumps(
+                        {"name": name, "agent_id": None if row is None else row[0]},
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            return True
+
+        if await self.database.admin_write(write):
+            return token
+        return None

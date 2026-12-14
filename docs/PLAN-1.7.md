@@ -116,7 +116,7 @@ reinicie el servicio (D-60), y no finge que el nombre del agente llegue a ITFlow
 | Orden | Trabajo | Por qué va aquí |
 |---|---|---|
 | 1 | ~~Migración 006: `agent_id`~~ | **Hecho** el 2026-12-13. Camino **A**, como recomendé. 8 pruebas, incluida la del relleno de las cinco identidades que ya existían. I01 |
-| 2 | Reactivar y rotar el token, las dos auditadas | Son la misma cirugía sobre la misma tabla. I04, I05 |
+| 2 | ~~Reactivar y rotar el token~~ | **Hecho** el 2026-12-13. API, pantalla y pruebas, incluidas las de navegador real. I04, I05 |
 | 3 | Caducidad por identidad, con razón de rechazo propia | I06 |
 | 4 | Permisos por herramienta, que solo estrechan | Es el cambio con más superficie de seguridad; va cuando lo anterior está fijo. I07 |
 | 5 | Última actividad y prueba de conexión | I10, I11 |
@@ -151,6 +151,32 @@ habría empezado a buscar por la columna equivocada, en silencio. Ahora busca po
 directorio de migraciones, para que la siguiente migración no vuelva a romperlas.
 
 **Sin instalar.** Esto no toca producción hasta que 1.7 esté completa y aprobada.
+
+## 4c. Paso 2, hecho
+
+| | |
+|---|---|
+| `reinstate_identity` | Devuelve `enabled` a 1, auditado como `identity.reinstated`, **con el mismo `agent_id`**: vuelve la misma identidad, no un parecido |
+| `rotate_identity_token` | Emite un bearer nuevo y **solo** cambia `token_sha256`. Nombre, rol, alcances y `agent_id` quedan como estaban |
+| Rutas | `POST /api/identities/{name}/reinstate` y `POST /api/identities/{name}/token` |
+| Recarga | Las tres rutas de identidad comparten ahora un `_reload_or_503`, para que ninguna pueda informar de un éxito que el proceso vivo no recogió |
+| Pantalla | Botones **Rotate MCP token** y **Reinstate**, y el `agent_id` en la rejilla, acortado y con el valor completo en el título |
+
+**Dos secretos distintos en la misma fila, y por eso ningún botón dice solo «rotar».** Uno
+reemplaza la API key de ITFlow de esa identidad; el otro, el bearer del agente. Confundirlos es
+fácil y caro, así que las etiquetas lo dicen.
+
+**Un asunto de pruebas que merece quedar escrito.** G07 comprueba que ni el token ni **su
+longitud** aparezcan en la auditoría, buscando el número de dos cifras. Desde que la auditoría
+lleva el `agent_id` —32 caracteres hexadecimales al azar— ese número aparece por casualidad una
+vez de cada nueve. No es una fuga: el id sale de su propio `secrets.token_bytes(16)` y no puede
+codificar la longitud del token. **No lo deduje, lo comprobé a la mala:** mi propia prueba pasó
+aislada y falló en la corrida completa, y hubo un tercer caso igual. En los tres se excluye el id
+antes de buscar, en vez de ablandar la comprobación. Una prueba que falla una vez de cada nueve es
+peor que no tenerla, porque enseña a ignorarla.
+
+**Medido, dos corridas completas seguidas:** `pytest` **1236 aprobadas, 17 omitidas** las dos
+veces; `ruff` 0 y 0 sobre 102 ficheros; `mypy --strict` 0.
 
 ## 5. Lo que necesito del owner para empezar
 

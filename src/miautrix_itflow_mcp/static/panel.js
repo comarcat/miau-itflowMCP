@@ -228,18 +228,34 @@
       useProcessKey.type = "button";
       useProcessKey.textContent = "Use process key";
       useProcessKey.addEventListener("click", () => resetIdentityKey(identity.name));
+      // Two different secrets live on this row, so neither button may say just
+      // "rotate": the one above replaces the ITFlow API key, this one replaces the
+      // agent's own bearer token.
+      const rotateToken = document.createElement("button");
+      rotateToken.type = "button";
+      rotateToken.textContent = "Rotate MCP token";
+      rotateToken.addEventListener("click", () => rotateIdentityToken(identity.name));
       const revoke = document.createElement("button");
       revoke.type = "button";
       revoke.textContent = "Revoke";
       revoke.disabled = !identity.enabled;
       revoke.addEventListener("click", () => revokeIdentity(identity.name));
-      actions.append(rotate, useProcessKey, revoke);
-      return [identity.name, identity.role, JSON.stringify(identity.client_ids),
+      const reinstate = document.createElement("button");
+      reinstate.type = "button";
+      reinstate.textContent = "Reinstate";
+      reinstate.disabled = Boolean(identity.enabled);
+      reinstate.addEventListener("click", () => reinstateIdentity(identity.name));
+      actions.append(rotate, useProcessKey, rotateToken, revoke, reinstate);
+      const agent = document.createElement("code");
+      agent.textContent = identity.agent_id ? identity.agent_id.slice(0, 8) : "—";
+      agent.title = identity.agent_id || "enrolled before the stable agent id existed";
+      return [identity.name, agent, identity.role, JSON.stringify(identity.client_ids),
         displayCeiling(identity.project_ids), displayCeiling(identity.ticket_ids),
         identity.enabled ? "Enabled" : "Revoked", actions];
     });
     document.querySelector("#identities").replaceChildren(makeGrid(
-      ["Name", "Role", "Client IDs", "Project IDs", "Ticket IDs", "Status", "Actions"], rows,
+      ["Name", "Agent ID", "Role", "Client IDs", "Project IDs", "Ticket IDs", "Status", "Actions"],
+      rows,
     ));
   }
 
@@ -250,6 +266,23 @@
     const refreshed = await request("/api/identities");
     if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
     showStatus("Identity revoked; the running process has reloaded.");
+  }
+
+  async function rotateIdentityToken(name) {
+    if (!confirm(`Issue a new MCP token for ${name}? The current token stops working.`)) return;
+    const response = await request(`/api/identities/${encodeURIComponent(name)}/token`, "POST", {});
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const rotated = await response.json();
+    renderOneTimeToken(rotated.token);
+    showStatus(`New token issued for ${name}; the previous one no longer authenticates.`);
+  }
+
+  async function reinstateIdentity(name) {
+    const response = await request(`/api/identities/${encodeURIComponent(name)}/reinstate`, "POST", {});
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const refreshed = await request("/api/identities");
+    if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
+    showStatus(`${name} is active again with the same agent ID; its token is unchanged.`);
   }
 
   async function rotateIdentityKey(name) {

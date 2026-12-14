@@ -296,3 +296,74 @@ async def test_sign_out_in_the_browser_ends_the_session_for_good(tmp_path: Path)
         await page.goto("/")
         await page.wait_for_url(f"{origin}/login", timeout=10_000)
         assert await page.is_visible('input[name="password"]')
+
+
+async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) -> None:
+    """1.7 steps I04 and I05 through the browser, buttons and confirm dialog included."""
+    async with _served_panel(tmp_path) as (origin, admin), _browser_page(origin) as page:
+        await _sign_in(page)
+        await page.wait_for_selector("#identities table", timeout=10_000)
+
+        await page.fill('#create-identity input[name="name"]', "browser-cycle")
+        await page.select_option('#create-identity select[name="role"]', "reader")
+        await page.fill('#create-identity input[name="client_ids"]', "0")
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
+        first_token = (await page.inner_text("#new-token")).strip()
+        await page.click("#close-token")
+        await page.wait_for_selector("#token-notice", state="hidden", timeout=10_000)
+
+        row = page.locator("#identities tbody tr", has_text="browser-cycle")
+        await row.wait_for(timeout=10_000)
+        # The stable agent id is on the row, shortened, with the whole value in the title.
+        shown_id = await row.locator("code").get_attribute("title")
+        assert shown_id is not None
+        assert len(shown_id) == 32
+
+        # Rotating the MCP token asks before it breaks the current one.
+        page.once("dialog", lambda dialog: dialog.accept())
+        await row.get_by_role("button", name="Rotate MCP token").click()
+        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
+        second_token = (await page.inner_text("#new-token")).strip()
+        assert second_token != first_token
+        await page.click("#close-token")
+
+        # Revoke, then bring it back, and check the row says so both times.
+        page.once("dialog", lambda dialog: dialog.accept())
+        await row.get_by_role("button", name="Revoke").click()
+        await page.wait_for_function(
+            "() => Array.from(document.querySelectorAll('#identities tbody tr'))"
+            ".some((tr) => tr.innerText.includes('browser-cycle')"
+            " && tr.innerText.includes('Revoked'))",
+            timeout=10_000,
+        )
+        await (
+            page.locator("#identities tbody tr", has_text="browser-cycle")
+            .get_by_role("button", name="Reinstate")
+            .click()
+        )
+        await page.wait_for_function(
+            "() => Array.from(document.querySelectorAll('#identities tbody tr'))"
+            ".some((tr) => tr.innerText.includes('browser-cycle')"
+            " && tr.innerText.includes('Enabled'))",
+            timeout=10_000,
+        )
+
+        # Same identity, not a lookalike: the agent id did not move.
+        after = await (
+            page.locator("#identities tbody tr", has_text="browser-cycle")
+            .locator("code")
+            .get_attribute("title")
+        )
+        assert after == shown_id
+
+        stored = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT enabled,agent_id FROM identities WHERE name='browser-cycle'"
+            ).fetchone()
+        )
+        assert stored[0] == 1
+        assert stored[1] == shown_id
+        assert first_token not in await page.content()
+        assert second_token not in await page.content()
+        assert page.console_errors == []

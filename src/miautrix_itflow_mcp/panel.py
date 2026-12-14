@@ -755,8 +755,8 @@ class Panel:
                 lambda db: [
                     dict(row)
                     for row in db.execute(
-                        "SELECT name,role,client_ids_json,project_ids_json,ticket_ids_json,enabled "
-                        "FROM identities ORDER BY name"
+                        "SELECT name,role,client_ids_json,project_ids_json,ticket_ids_json,"
+                        "enabled,agent_id FROM identities ORDER BY name"
                     ).fetchall()
                 ]
             )
@@ -774,6 +774,10 @@ class Panel:
                             if row["ticket_ids_json"]
                             else None,
                             "enabled": bool(row["enabled"]),
+                            # The stable id is shown because it is what an operator must
+                            # quote when an agent is renamed; it is an identifier, not a
+                            # secret, and it unlocks nothing on its own.
+                            "agent_id": row["agent_id"] or None,
                         }
                         for row in rows
                     ]
@@ -846,21 +850,71 @@ class Panel:
             )
             if not changed:
                 return JSONResponse({"error": "not found"}, status_code=404)
-            try:
-                boot_settings = self.admin.boot_settings
-                boot_environment = self.admin.boot_environment
-                if boot_settings is None or boot_environment is None:
-                    raise RuntimeError("Administration reload is not attached to a running server.")
-                expected, expected_keys = await self.admin.runtime_generation(
-                    boot_settings, boot_environment
-                )
-                await self.admin.reload()
-            except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
-                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
-            snapshot = self.admin.snapshot
-            if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
-                return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
-            return JSONResponse({"ok": True})
+            return await self._reload_or_503({"ok": True})
+
+    async def identity_reinstate(self, request: Request) -> Response:
+        """Bring a revoked identity back (I05), keeping its stable agent id."""
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            source = request.client.host if request.client else "unknown"
+            changed = await self.admin.reinstate_identity(
+                request.path_params["name"], session.username, source
+            )
+            if not changed:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return await self._reload_or_503({"ok": True})
+
+    async def identity_token(self, request: Request) -> Response:
+        """Issue a new bearer token for an identity (I04).
+
+        The token is in the response once and nowhere else: not in the audit, not in a
+        later read of the identity, and not in a log. The same rule as enrolment (G07).
+        """
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if self._configuration_lock.locked():
+            return JSONResponse({"error": "conflict"}, status_code=409)
+        async with self._configuration_lock:
+            source = request.client.host if request.client else "unknown"
+            token = await self.admin.rotate_identity_token(
+                request.path_params["name"], session.username, source
+            )
+            if token is None:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            # The reload is what retires the old token. If it does not land, say so
+            # rather than hand over a token that is not live yet.
+            return await self._reload_or_503({"ok": True, "token": token})
+
+    async def _reload_or_503(self, payload: dict[str, object]) -> Response:
+        """Reload the runtime and prove the generation that is live is the saved one.
+
+        Shared by every route that changes an identity, so none of them can drift into
+        reporting success on a change the running process never picked up.
+        """
+        try:
+            boot_settings = self.admin.boot_settings
+            boot_environment = self.admin.boot_environment
+            if boot_settings is None or boot_environment is None:
+                raise RuntimeError("Administration reload is not attached to a running server.")
+            expected, expected_keys = await self.admin.runtime_generation(
+                boot_settings, boot_environment
+            )
+            await self.admin.reload()
+        except (ConfigError, RuntimeError, ssl.SSLError, OSError, httpx.InvalidURL):
+            return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+        snapshot = self.admin.snapshot
+        if snapshot is None or not self._runtime_matches(snapshot, expected, expected_keys):
+            return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+        return JSONResponse(payload)
 
     async def identity_api_key(self, request: Request) -> Response:
         session, error = await self._authorized(request, mutating=True)
@@ -1029,6 +1083,12 @@ class Panel:
             Route("/api/users", self.users, methods=["GET"]),
             Route("/api/identities", self.identities, methods=["GET", "POST"]),
             Route("/api/identities/{name:str}/revoke", self.identity_action, methods=["POST"]),
+            Route(
+                "/api/identities/{name:str}/reinstate",
+                self.identity_reinstate,
+                methods=["POST"],
+            ),
+            Route("/api/identities/{name:str}/token", self.identity_token, methods=["POST"]),
             Route("/api/identities/{name:str}/api-key", self.identity_api_key, methods=["PATCH"]),
             Route("/api/settings", self.settings, methods=["GET", "PATCH"]),
             Route("/api/session", self.session_info, methods=["GET"]),

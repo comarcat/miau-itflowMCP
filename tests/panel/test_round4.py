@@ -123,8 +123,23 @@ async def test_g07_identity_token_is_returned_once_and_never_audited(
         audit = await admin.database.admin_read(
             lambda db: [row[0] for row in db.execute("SELECT detail_json FROM admin_audit")]
         )
+        agent_id = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT agent_id FROM identities WHERE name='new-reader'"
+            ).fetchone()[0]
+        )
         assert stored == digest
-        assert all(token not in entry and str(len(token)) not in entry for entry in audit)
+        assert token not in " ".join(audit)
+        # The length check searches for a two-character number, and since 1.7 the audit
+        # carries the stable agent id: 32 random hex characters, which contain any given
+        # two-digit pair about one time in nine. That is a coincidence, not a leak -- the
+        # id comes from its own secrets.token_bytes(16) and cannot encode the token's
+        # length -- so the id is excluded before searching, instead of weakening the
+        # check or dropping the id. Without this the test would fail roughly one run in
+        # nine, which is worse than either.
+        assert agent_id and len(agent_id) == 32
+        for entry in audit:
+            assert str(len(token)) not in entry.replace(agent_id, "")
         followups = [
             await client.get(path)
             for path in (
