@@ -4,6 +4,37 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.8.0] — 2026-12-14
+
+Versión **menor**: gestión de proyectos. Tres herramientas nuevas —32 en total, 19 de escritura— y
+dos vistas nuevas en el panel. **Sin migraciones de datos**: esta versión no toca el esquema.
+
+### Añadido
+- **`get_project_wbs`**: el proyecto como árbol de fases, tickets y tareas en **una** llamada.
+  Topes de 100 tickets y 200 tareas por ticket, dichos en las advertencias cuando recortan. Los
+  tickets sin fase van en un grupo propio en lugar de perderse. Dice `complete: true|false` en vez
+  de insinuar que el árbol está entero, y las incoherencias de datos salen en `inconsistencies`
+  en lugar de ocultarse. El alcance se comprueba **por ticket**, no solo en la raíz.
+- **`archive_project` y `unarchive_project`**, rol mínimo `orchestrator`. Idempotentes **por
+  estado**: pedir lo que ya es cierto devuelve un plan satisfecho y no hace POST. Archivar un
+  proyecto completado se rechaza con `precondition_failed`, porque la finalización es del owner
+  (D-67). Completar, reabrir y borrar **no se exponen**, y el contrato de rutas prohibidas lo
+  comprueba nombrando las dos excepciones una a una en vez de dejar de comprobar.
+- **Conjunto efectivo de herramientas por identidad** en el panel, calculado por el servidor con la
+  misma función que responde la petición real, así que la columna y la política no pueden
+  discrepar.
+- **`POST /api/capabilities`**: prueba cada endpoint de lectura con la credencial de esa identidad y
+  responde una palabra por endpoint. Nunca una fila, un recuento ni texto de ITFlow (D-41). Los
+  huecos conocidos de la API se publican como tabla fija, porque sondear una capacidad que ITFlow
+  nunca publicó solo inventaría una respuesta.
+- **`docs/MANUAL-STEPS.md`**: para cada hueco de la API, qué falta, por qué, qué sí puede el MCP y
+  los pasos exactos a mano en ITFlow. Fases, completar y reabrir, borrar, secretos de credenciales
+  y los límites del panel.
+
+### Pendiente dentro de 1.8
+- El **proyecto representativo de punta a punta** contra el ITFlow real, que es el criterio de
+  salida. Necesita que esta versión esté instalada en producción, y eso es decisión del owner.
+
 ## [1.7.0] — 2026-12-14
 
 Versión **menor**: identidad de agente y permisos. Cada agente pasa a tener un identificador
