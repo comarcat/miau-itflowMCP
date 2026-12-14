@@ -67,9 +67,24 @@ Ese diseño se escribió para 1.4 y no se implementó. 1.9 es donde el roadmap l
 
 ---
 
-## 2. Lo que hay que preguntarle al owner antes de escribir código
+## 2. Lo que había que preguntarle al owner — **respondido el 2026-12-14**
 
-Estas no son preguntas de cortesía: cada una cambia qué se construye.
+Estas no eran preguntas de cortesía: cada una cambiaba qué se construye. Las respuestas están en
+`docs/PROJECT_MANAGEMENT.md` como D-72 a D-76. Resumen:
+
+| # | Respuesta | Decisión |
+|---|---|---|
+| 1 | **Cualquier ticket dentro de su alcance de cliente**, no solo los que abrió el MCP | D-72 |
+| 2 | **Envío autónomo confirmado**, sin liberación humana | D-73 |
+| 3 | Firma con **solo el nombre de la empresa**, sin mencionar al asistente | D-74, con objeción del arquitecto registrada y no aceptada |
+| 4 | Sin respuesta del owner: el arquitecto fija **una por ticket cada 10 min y 20 por cliente al día**, configurables | D-76 |
+| 5 | Artículos de conocimiento: **lectura y escritura** | D-75, con objeción del arquitecto registrada y no aceptada |
+
+Las dos objeciones registradas no son reservas pendientes: el owner decidió con el riesgo delante y
+se construye lo que pidió. Quedan escritas porque el proyecto registra lo que se le dijo, no solo
+lo que se hizo.
+
+### Las preguntas, como se formularon
 
 1. **¿Responde el agente a tickets que no abrió él?** El roadmap lo marca explícitamente como
    decisión previa a habilitar nada. Un agente que solo responde a lo que abrió es casi inútil en
