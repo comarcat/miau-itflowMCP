@@ -202,8 +202,15 @@ class AdminStorage:
         def insert(db: sqlite3.Connection) -> None:
             for identity, credential in zip(identities, credentials, strict=True):
                 db.execute(
+                    # ERR-066: the agent_id must be minted here. Migration 006 gave the
+                    # column a DEFAULT '' and a UNIQUE index, so an import that left it
+                    # out wrote '' for every row and the **second** identity collided.
+                    # Production never saw it -- its import happened before 006 and the
+                    # migration backfilled those rows -- but a fresh install, and above
+                    # all a rebuild from scratch after a disaster, could not import more
+                    # than one identity.
                     "INSERT INTO identities(name,role,token_sha256,client_ids_json,"
-                    "project_ids_json,ticket_ids_json) VALUES(?,?,?,?,?,?)",
+                    "project_ids_json,ticket_ids_json,agent_id) VALUES(?,?,?,?,?,?,?)",
                     (
                         identity.name,
                         identity.role.value,
@@ -215,6 +222,7 @@ class AdminStorage:
                         None
                         if identity.ticket_ids is None
                         else json.dumps(sorted(identity.ticket_ids)),
+                        identity.agent_id or secrets.token_bytes(16).hex(),
                     ),
                 )
             for key, value in settings_rows.items():

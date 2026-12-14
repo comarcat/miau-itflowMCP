@@ -1340,7 +1340,19 @@ def _audit_fields(
         "entity_id": entity_id,
         "outcome": outcome,
         "error_code": error.code.value if error else None,
-        "correlation_id": op_id or uuid.uuid4().hex,
+        # I13. This used to be ``op_id or uuid4()``, which made the name a lie for every
+        # read: a fresh random value correlates nothing with anything. What the column
+        # really holds is the operation a call belongs to, which **does** correlate --
+        # every attempt and every idempotent replay of one mutation shares it. A read has
+        # no operation, so the honest value is NULL rather than a number that looks like
+        # a link and is not one.
+        #
+        # The column keeps its stored name on purpose. Renaming it would need a migration
+        # that an older version cannot read, and rollback between 1.5 and later versions
+        # is a safety net that works today (measured on 2026-12-13); breaking the audit
+        # grid of 1.6.1 to improve a label is a bad trade. Correlating a whole agent
+        # *session* is a different and bigger feature, and it needs an owner decision.
+        "correlation_id": op_id,
         "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
         "audit_key": audit_key or uuid.uuid4().hex,
         # Both go in: the name is what a human reads in the grid, the agent id is what

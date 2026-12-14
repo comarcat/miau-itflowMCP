@@ -316,6 +316,42 @@ un `executor` nombre proyectos o tickets, así que un panel con validación prop
 configuración desde la que el servicio no arranca. Convertí ese hallazgo en una prueba dedicada en
 vez de rodearlo.
 
+## 4h. Paso 8, hecho: diez agentes a la vez (I02, I03, I08, I09)
+
+El roadmap pide diez agentes porque es donde se caen las suposiciones que aguantan con uno. **Lo
+primero que encontró fue un defecto grave:** ERR-066. La migración 006 puso `DEFAULT ''` y un índice
+UNIQUE en `agent_id`, pero `import_legacy` no escribía la columna, así que la **segunda** identidad
+de cualquier importación nueva chocaba. Producción no lo vio —su importación es anterior a 006— pero
+**una instalación nueva, y sobre todo una reconstrucción desde cero tras un desastre, se quedaba en
+el segundo agente**: justo el camino de recuperación, que ya es el mayor riesgo abierto. Con una
+sola identidad el defecto es invisible, y por eso ninguna prueba anterior lo vio.
+
+| Criterio | Cómo queda medido |
+|---|---|
+| I02 | Diez identidades con formas distintas —los cuatro roles, clientes, proyectos, tickets, lista vacía y sin lista— importadas y releídas **exactamente** como se escribieron |
+| I03 | Revocada una, las otras nueve siguen autenticando con su propio token y la revocada ya no |
+| I08 | Para cada una de las diez: un cliente ajeno se rechaza, y un proyecto que no nombra también |
+| I09 | Una fila de auditoría por llamada, con el nombre **y** el `agent_id` correcto, diez identificadores distintos |
+
+**`None` y `[]` siguen siendo cosas distintas** después del viaje por SQLite, que es lo que la
+ERR-058 dejó dicho: la lista vacía es «no reclamo proyecto propio» y la ausencia es «sin
+restricción». La prueba lo comprueba campo a campo, no por encima.
+
+## 4i. I13, resuelto: `correlation_id` dice lo que contiene
+
+Guardaba `op_id or uuid4()`. Para una escritura eso **sí** correlaciona —todos los intentos y la
+reproducción idempotente de una misma operación comparten el id— pero para **toda lectura** era un
+valor aleatorio nuevo que no enlazaba con nada: un campo con forma de enlace que no enlazaba.
+
+Ahora guarda el `operation_id` y nada más: NULL en una lectura, porque una lectura no pertenece a
+ninguna operación. El nombre pasa a ser cierto sin tocar el esquema.
+
+**Por qué no lo renombré, que era la otra opción del roadmap.** Renombrar la columna exige una
+migración que una versión anterior no sabe leer, y el rollback entre 1.5 y posteriores es una red
+que hoy funciona —medido el 2026-12-13—. Romper la rejilla de auditoría de 1.6.1 para mejorar una
+etiqueta es mal cambio. **Correlacionar una sesión entera de agente** es otra función, más grande, y
+necesita decisión del owner: queda apuntada para 2.0, no hecha a escondidas.
+
 ## 5. Lo que necesito del owner para empezar
 
 | | Pregunta | Bloquea |

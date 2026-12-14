@@ -2149,3 +2149,31 @@ async def test_rate_window_boundary_and_replay_deadline_constants_are_pinned(tmp
 
 async def _outcome(value):
     return value
+
+
+@pytest.mark.anyio
+async def test_a_read_leaves_the_operation_link_empty_instead_of_inventing_one(tmp_path):
+    """I13: the column names what it holds, and a read belongs to no operation.
+
+    It used to store ``op_id or uuid4()``, so every read carried a fresh random value
+    that correlated nothing -- a link-shaped field that linked nothing. A mutation's
+    value is the operation id, which is a real link: every attempt and every idempotent
+    replay of one operation shares it.
+    """
+    api = API()
+    runner, db = await make_runner(tmp_path, api)
+    try:
+        read = await runner.read(ToolName.GET_TICKET, lambda identity: _outcome(None))
+        assert read.ok or read.error is not None
+        rows = await asyncio.to_thread(
+            lambda: db._connection.execute(
+                "SELECT tool,operation_id,correlation_id FROM audit ORDER BY id"
+            ).fetchall()
+        )
+        assert rows, "the read was not audited at all"
+        for tool, operation_id, correlation_id in rows:
+            assert correlation_id == operation_id, tool
+            assert correlation_id is None, "a read invented an operation link"
+    finally:
+        await runner.shutdown()
+        await db.close()
