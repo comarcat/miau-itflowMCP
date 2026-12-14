@@ -4,6 +4,53 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). V
 
 Cada entrada indica el ID de la tarea. Los agentes proponen la entrada en su reporte; el arquitecto la añade al integrar, para evitar conflictos entre worktrees.
 
+## [1.7.0] — 2026-12-14
+
+Versión **menor**: identidad de agente y permisos. Cada agente pasa a tener un identificador
+estable, un token que caduca y, si se quiere, un conjunto de herramientas más estrecho que su rol.
+**Tres migraciones de datos** (006, 007, 008); el rollback entre versiones 1.5 y posteriores deja el
+servicio en la anterior pero **no devuelve la base** (D-35, D-36).
+
+### Añadido
+- **Identificador estable por agente** (`agent_id`, migración 006). El nombre es una etiqueta que un
+  humano puede cambiar; esto no. Va también en cada fila de auditoría.
+- **Rotar el token** de un agente sin tocar su identidad ni su historial, y **reactivar** una
+  identidad revocada. Antes, revocar era de ida y rotar el bearer exigía dar de alta otro nombre y
+  perder el historial.
+- **Caducidad por identidad** (migración 007): 90 días por defecto, el plazo que elija el operador
+  entre 1 y 3650 días, y un «no caducar» detrás de una advertencia de seguridad que se puede
+  cancelar (D-66). Rotar reinicia el plazo. **Las identidades que ya existen quedan sin caducidad**,
+  porque caducar tokens vivos en una migración deja agentes fuera sin avisar.
+- **Permisos por herramienta** (migración 008): listas «solo estas» y «nunca estas» por identidad,
+  que **solo pueden estrechar** lo que da el rol. Se parte del conjunto del rol y los pasos
+  siguientes solo quitan, así que ampliar es imposible por construcción, no por validación.
+- **Última actividad y recuento por agente** en el panel, calculados de la propia auditoría.
+- **Prueba de conexión por identidad**: responde una palabra de un vocabulario fijo, el código HTTP
+  y los milisegundos. Nunca la clave, ni su longitud, ni texto de ITFlow (D-41).
+- **Editar alcances y listas** de una identidad existente sin tocar su token, su caducidad ni su
+  `agent_id`. La auditoría guarda el antes y el después.
+
+### Corregido
+- **ERR-066**, el más grave de esta versión: desde la migración 006, **una instalación nueva no
+  podía importar más de una identidad**. El índice único sobre `agent_id` con valor por defecto
+  vacío chocaba en la segunda. Producción nunca lo vio —su importación es anterior— pero rompía la
+  reconstrucción desde cero, es decir, el camino de recuperación. Lo encontró la prueba de diez
+  agentes al primer intento.
+- **ERR-065**: la cadena de la advertencia de «no caducar» se escribió con saltos de línea reales
+  dentro del literal de `panel.js`, lo que dejó el panel entero sin JavaScript. Lo encontraron las
+  nueve pruebas en navegador real fallando a la vez.
+
+### Cambiado
+- `correlation_id` guarda la operación a la que pertenece la llamada, y **NULL en una lectura**.
+  Antes guardaba un valor aleatorio por lectura, que no correlacionaba nada. La columna conserva su
+  nombre a propósito: renombrarla exige una migración que una versión anterior no sabe leer.
+- El motivo de rechazo de un token vencido es **propio** («Authentication has expired.»), distinto
+  de «is invalid.», para que un agente distinga «rota tu token» de «tu token está mal».
+
+### Pendiente dentro de 1.7
+- El **ensayo de recuperación de acceso administrativo** con un segundo administrador necesita
+  ventana del owner y decidir quién es esa persona.
+
 ## [1.6.1] — 2026-12-13
 
 Versión de **parche** que cierra 1.6.x contra el roadmap de producto 2.0 (D-64). No añade ninguna
