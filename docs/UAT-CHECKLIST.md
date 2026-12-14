@@ -129,8 +129,24 @@ cada escritura **leyéndola en la UI de ITFlow**, no en la respuesta del MCP.
   - Simulación: cubierta por la historia A02–A09
   - Producción: hay paquetes de trabajo reales en PRJ-1 (MST-3 entre ellos), **sin
     verificación anotada contra la UI ni captura**. IDs: `__________` · Captura: `__________`
-- [ ] **A04 · Actualización** — un campo permitido cambia y se verifica releyendo
-  - Simulación: cubierta. Producción: Antes `__________` → Después `__________`
+- [x] **A04 · Actualización** — un campo permitido cambia y se verifica releyendo
+  - **Medido el 2026-12-13 contra el ITFlow real**, por el servidor recién actualizado a 1.6.1
+  - Operación: `update_work_package` sobre MST-3 (ticket 7), `operation_id =
+    mst3-uat-state-20261213-161`, campo `details`, con `expected_updated_at` para control de
+    concurrencia. Respuesta `ok: true`, **`verification: verified`**
+  - Antes: `ticket_updated_at = 2026-12-12 20:03:46` → Después: `2026-12-13 19:25:31`
+  - Auditoría: fila 203, `claude-pm · update_work_package · succeeded`, 38 ms, acotada
+    correctamente a cliente 1, proyecto 1, ticket 7
+  - El estado **no se tocó**: sigue en `New`. Por D-62 el cierre es del owner
+- [x] **A10 · Repetición sin duplicar** — reenviar la misma operación no escribe dos veces
+  - **Medido el 2026-12-13**, aprovechando A04: repetí `update_work_package` con el **mismo**
+    `operation_id`. Devolvió el resultado guardado con `verification: verified` **sin volver a
+    escribir**
+  - Las tres pruebas de que no hubo segundo POST: `ticket_updated_at` **no se movió** de
+    `19:25:31` —ITFlow lo habría subido—, `operations` tiene **una** fila, y `operation_steps`
+    tiene **un** paso `update_ticket · succeeded`
+  - La auditoría sí tiene dos filas, 203 y 204, y debe tenerlas: audita cada **llamada**, no cada
+    POST. Confundir las dos cosas es el error que haría parecer esto un duplicado
 - [ ] **A05 · Nota y horas** — nota **interna**, duración correcta, **sin correo público**
   - Simulación: cubierta, incluido que no hay evento de contacto con el cliente
   - Producción: hay notas internas reales publicadas en MST-3. **Falta** la verificación de
@@ -180,7 +196,6 @@ internas del servidor. Se anotan para que nadie los dé por probados en producci
 
 | Criterio | Prueba | Lo que la simulación **no** prueba |
 |---|---|---|
-| A10 · repetición y carga distinta | `test_A10_repeat_and_payload_mismatch_across_mutation_tools` | Carreras reales contra ITFlow |
 | A11 · respuesta perdida | `test_A11_lost_write_answer_reconciles_without_reposting` | Pérdida de respuesta en la red real |
 | A13 · errores del proveedor | `test_A13_every_upstream_endpoint_handles_error_shapes_without_leaking_body` | Las respuestas reales de ITFlow y de Cloudflare |
 | A15 · reinicio del proceso | `test_A15_process_restart_reconciles_write_applied_before_crash` | Recuperación real de proceso y almacenamiento |
@@ -211,7 +226,7 @@ casillas hacia atrás.
 
 | | Simulación | Producción |
 |---|---|---|
-| A01–A18 cubiertos | **18 de 18** | **2 de 18** (A01, A02) |
+| A01–A18 cubiertos | **18 de 18** | **4 de 18** (A01, A02, A04, A10) |
 | LAN-1 a LAN-4 | no aplica | **3 de 4**, y LAN-1b **falla** (S-24) |
 | Gates | — | **G5 saltado, G6 sin firmar** |
 

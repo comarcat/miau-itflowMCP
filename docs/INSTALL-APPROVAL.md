@@ -819,3 +819,27 @@ sigue siendo la red de seguridad para ese caso.
 
 **Desviación de procedimiento: ninguna.** Snapshot antes, bundle verificado dos veces, `status`
 después del `upgrade` y no en lugar de él, y cada afirmación de arriba medida en el servidor.
+
+### Validación posterior pedida por el owner: «actualiza un ticket y compara los tools»
+
+**Comparación de herramientas.** Las 26 documentadas para 1.6.0 contra las 26 que 1.6.1 expone
+hoy: `diff` vacío. Ninguna añadida, quitada ni renombrada. Las tres de credenciales siguen sin
+registrarse porque `credentials_configured: false`, que es lo previsto.
+
+**Escritura real, que de paso cierra dos casos de aceptación en producción.**
+
+| | |
+|---|---|
+| Operación | `update_work_package` sobre MST-3 (ticket 7), campo `details`, con `expected_updated_at` |
+| Resultado | `ok: true`, **`verification: verified`** |
+| Antes → después | `ticket_updated_at` 2026-12-12 20:03:46 → 2026-12-13 19:25:31 |
+| Auditoría | fila 203, `claude-pm · update_work_package · succeeded`, 38 ms, cliente 1 / proyecto 1 / ticket 7 |
+| Estado del ticket | **sin tocar**, sigue en `New`. Por D-62 el cierre es del owner |
+
+Repetí la misma operación con el **mismo** `operation_id`: devolvió el resultado guardado sin
+volver a escribir. Las pruebas de que no hubo segundo POST son tres y no una: `ticket_updated_at`
+no se movió —ITFlow lo habría subido—, `operations` tiene una fila y `operation_steps` tiene un
+solo paso `update_ticket · succeeded`. La auditoría sí tiene dos filas y **debe** tenerlas, porque
+audita cada llamada y no cada POST.
+
+Con esto **A04 y A10 pasan a tener evidencia de producción**, y el recuento sube de 2 a 4 de 18.
