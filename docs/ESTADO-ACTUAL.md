@@ -1,6 +1,6 @@
 # Estado del Miautrix ITFlow MCP — definición para revisión externa
 
-Fecha: **2026-12-13**. Escrito por el arquitecto del proyecto para que una persona de fuera pueda
+Fecha: **2026-12-14**. Escrito por el arquitecto del proyecto para que una persona de fuera pueda
 juzgarlo sin leer 63 decisiones y 63 defectos. Dice lo que hay, lo que no hay a propósito, lo que
 está roto y lo que nadie ha comprobado todavía. Donde una afirmación está medida, lo dice; donde no,
 también.
@@ -14,14 +14,14 @@ a ITFlow, el sistema de tickets y proyectos de la empresa. El agente nunca habla
 directamente: pide una operación, el servidor decide si la identidad que llama puede hacerla, la
 ejecuta y la registra.
 
-Unas 13.100 líneas de Python en `src/`, 29 herramientas MCP, 1.180 pruebas automáticas.
+Unas 13.100 líneas de Python en `src/`, **32 herramientas MCP** desde 1.8, 1.340 pruebas automáticas.
 
 ## 2. Qué está instalado ahora mismo
 
 | | |
 |---|---|
-| Versión en producción | **1.5.0**, instalada el 2026-12-13 |
-| Versión en `main` | **1.6.0**, verificada y empaquetada, **sin instalar** |
+| Versión en producción | **1.7.0**, instalada el 2026-12-14 sin snapshot previo (D-68), verificada con una escritura real |
+| Versión en `main` | **1.8.0**, verificada y empaquetada en `release/1.8.0`, **sin instalar** y sin etiquetar: instalarla es decisión del owner |
 | Dónde | LXC en Proxmox, detrás de un túnel de Cloudflare |
 | Transporte | HTTP con TLS, token Bearer por identidad |
 | Escrituras | **habilitadas** |
