@@ -30,6 +30,12 @@ class WriteEndpoint(StrEnum):
     PROJECTS_CREATE = "projects/create.php"
     PROJECTS_UPDATE = "projects/update.php"
     PROJECTS_APPLY_TEMPLATE = "projects/apply_template.php"
+    # 1.8. ITFlow also exposes complete.php, reopen.php and delete.php; none of the three
+    # is here, and that is a decision, not an oversight. Completing a project is closing
+    # it and reopening undoes a closure -- both belong to the owner (D-62, D-67) -- and
+    # deleting is irreversible, which no version of the roadmap asks for.
+    PROJECTS_ARCHIVE = "projects/archive.php"
+    PROJECTS_UNARCHIVE = "projects/unarchive.php"
     TICKETS_CREATE = "tickets/create.php"
     TICKETS_UPDATE = "tickets/update.php"
     TICKETS_RESOLVE = "tickets/resolve.php"

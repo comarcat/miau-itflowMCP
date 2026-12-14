@@ -133,9 +133,12 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
                 "get_project",
                 "list_project_tickets",
                 "get_project_status",
+                "get_project_wbs",
                 "create_project",
                 "update_project",
                 "apply_project_template",
+                "archive_project",
+                "unarchive_project",
                 "get_ticket",
                 "create_work_package",
                 "update_work_package",
@@ -901,6 +904,7 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             "get_project": {"project_id": 1},
             "list_project_tickets": {"project_id": 1},
             "get_project_status": {"project_id": 1},
+            "get_project_wbs": {"project_id": 1},
             "create_project": {
                 "project_name": "Denied project",
                 "client_id": 0,
@@ -910,6 +914,14 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                 "project_id": 1,
                 "project_name": "Denied rename",
                 "operation_id": "acceptance-denied-project-update-001",
+            },
+            "archive_project": {
+                "project_id": 1,
+                "operation_id": "acceptance-denied-archive-001",
+            },
+            "unarchive_project": {
+                "project_id": 1,
+                "operation_id": "acceptance-denied-unarchive-001",
             },
             "apply_project_template": {
                 "project_id": 1,
@@ -1085,6 +1097,12 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                 {"project_id": 999},
             ),
             (
+                "get_project_wbs",
+                "reader",
+                {"project_id": 18},
+                {"project_id": 999},
+            ),
+            (
                 "prepare_project_closure",
                 "orchestrator",
                 {"project_id": 18},
@@ -1149,6 +1167,18 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
                     "project_name": "Hidden",
                     "operation_id": "missing-project-001",
                 },
+            ),
+            (
+                "archive_project",
+                "orchestrator",
+                {"project_id": 18, "operation_id": "hidden-project-archive-001"},
+                {"project_id": 999, "operation_id": "missing-project-archive-001"},
+            ),
+            (
+                "unarchive_project",
+                "orchestrator",
+                {"project_id": 18, "operation_id": "hidden-project-unarchive-001"},
+                {"project_id": 999, "operation_id": "missing-project-unarchive-001"},
             ),
             (
                 "create_work_package",

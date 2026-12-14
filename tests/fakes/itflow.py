@@ -915,6 +915,8 @@ class FakeITFlow:
             WriteEndpoint.PROJECTS_CREATE: self._projects_create,
             WriteEndpoint.PROJECTS_UPDATE: self._projects_update,
             WriteEndpoint.PROJECTS_APPLY_TEMPLATE: self._projects_apply_template,
+            WriteEndpoint.PROJECTS_ARCHIVE: self._projects_archive,
+            WriteEndpoint.PROJECTS_UNARCHIVE: self._projects_unarchive,
             WriteEndpoint.TICKETS_CREATE: self._tickets_create,
             WriteEndpoint.TICKETS_UPDATE: self._tickets_update,
             WriteEndpoint.TICKETS_RESOLVE: self._tickets_resolve,
@@ -1050,6 +1052,30 @@ class FakeITFlow:
         if error:
             return self._fail(error, 400)
         row.update(values)
+        row["project_updated_at"] = self._now()
+        return self._updated(), 200
+
+    def _projects_archive(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """projects/archive.php: sets project_archived_at on an open project."""
+        row = self._scoped("projects", "project_id", b, exact=False)
+        if not row:
+            return self._fail(UPDATE_FAILURE)
+        ref = self._project_ref(row)
+        if row.get("project_archived_at"):
+            return self._fail(f"Project {ref} is already archived.", 400)
+        row["project_archived_at"] = self._now()
+        row["project_updated_at"] = self._now()
+        return self._updated(), 200
+
+    def _projects_unarchive(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """projects/unarchive.php: clears project_archived_at."""
+        row = self._scoped("projects", "project_id", b, exact=False)
+        if not row:
+            return self._fail(UPDATE_FAILURE)
+        ref = self._project_ref(row)
+        if not row.get("project_archived_at"):
+            return self._fail(f"Project {ref} is not archived.", 400)
+        row["project_archived_at"] = None
         row["project_updated_at"] = self._now()
         return self._updated(), 200
 

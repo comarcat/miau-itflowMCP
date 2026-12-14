@@ -28,9 +28,16 @@ EXECUTOR_TOOLS = {
 }
 
 
-def test_there_are_exactly_29_tools() -> None:
-    assert len(ToolName) == 29
-    assert len({t.value for t in ToolName}) == 29
+def test_there_are_exactly_32_tools() -> None:
+    """The count is asserted on purpose: adding a tool is never incidental.
+
+    Thirty-two since 1.8 added ``get_project_wbs``, ``archive_project`` and
+    ``unarchive_project``. The second line matters more than the
+    first: two tools with the same public name would shadow each other in a client's
+    listing with no error anywhere.
+    """
+    assert len(ToolName) == 32
+    assert len({t.value for t in ToolName}) == 32
 
 
 def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
@@ -39,7 +46,7 @@ def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
     assert set(ToolName) == MUTATIONS | READ_TOOLS
     assert not any(t in MUTATION_MIN_ROLE for t in READ_TOOLS)
     assert ToolName.PREPARE_PROJECT_CLOSURE in READ_TOOLS
-    assert len(MUTATIONS) == 17
+    assert len(MUTATIONS) == 19
 
 
 def test_role_table_matches_architecture_section_6() -> None:

@@ -59,6 +59,21 @@ class _ProjectId(_Args):
     project_id: StrictInt = Field(ge=1, description="ITFlow project ID.")
 
 
+class _ProjectWbs(_Args):
+    project_id: StrictInt = Field(ge=1, description="ITFlow project ID.")
+    include_tasks: StrictBool = Field(
+        default=True,
+        description="Include each ticket's tasks; set false for one ITFlow call instead of many.",
+    )
+
+
+class _ArchiveProject(_Args):
+    project_id: StrictInt = Field(ge=1, description="ITFlow project ID.")
+    operation_id: OperationId = Field(
+        description="Stable idempotency ID; reuse it after an uncertain result."
+    )
+
+
 class _CreateProject(_Args):
     project_name: StrictStr = Field(
         min_length=1, max_length=255, description="Project name, up to 255 characters."
@@ -410,6 +425,132 @@ async def _list_project_tickets(app: AppContext, args: _ProjectId) -> ToolResult
     return await app.runner.read(ToolName.LIST_PROJECT_TICKETS, call)
 
 
+# Bounds for the consolidated tree (W07). A WBS read must not turn into an unbounded
+# fan-out of ITFlow calls: one project read, then one task read per visible ticket. The
+# caller is told when either bound bit, because a silently truncated tree is a lie about
+# the shape of the work.
+_MAX_WBS_TICKETS = 100
+_MAX_WBS_TASKS_PER_TICKET = 200
+
+
+async def _get_project_wbs(app: AppContext, args: _ProjectWbs) -> ToolResult:
+    """Project -> phase -> ticket -> task in one call, with scope checked at every level.
+
+    The WBS model is the roadmap's: project, phase (level 1), ticket or work package
+    (level 2), ticket task (level 3). Nothing here is a new source of truth. Phases come
+    from ``projects/read.php?project_id``, tickets from the same read, tasks from
+    ``tasks/read.php``; there is no parallel phase store, which the roadmap forbids and
+    which would drift from ITFlow the moment somebody edited a phase in the UI.
+
+    Membership is validated rather than assumed (W02): a ticket is placed under a phase
+    only when its ``ticket_project_phase_id`` says so, and a task is placed under a ticket
+    only when its ``task_ticket_id`` matches the ticket it was read for. Anything that
+    does not match is reported in ``inconsistencies`` instead of being quietly dropped --
+    silence would hide exactly the ITFlow data problem an operator needs to see.
+    """
+
+    async def call(identity: Any) -> ReadOutcome:
+        project = await _read_project(app, args.project_id)
+        visible = _visible_project_tickets(app, identity, project)
+        hidden = len(visible) != len(project.tickets)
+        warnings: list[str] = [_UNAVAILABLE_CHILD_WARNING] if hidden else []
+        inconsistencies: list[str] = []
+
+        truncated_tickets = len(visible) > _MAX_WBS_TICKETS
+        tickets = visible[:_MAX_WBS_TICKETS]
+        if truncated_tickets:
+            warnings.append(
+                f"Only the first {_MAX_WBS_TICKETS} tickets of this project are included."
+            )
+
+        phase_names = {phase.project_phase_id: phase.project_phase_name for phase in project.phases}
+        buckets: dict[int, list[dict[str, Any]]] = {
+            phase.project_phase_id: [] for phase in project.phases
+        }
+        # Tickets with no phase are a real and common state, not an error: ITFlow stores
+        # 0. They get their own bucket so they cannot vanish from the tree (W03).
+        buckets[0] = []
+
+        for ticket in tickets:
+            node = _compact_ticket(ticket)
+            node.pop("ticket_details", None)
+            phase_id = ticket.ticket_project_phase_id or 0
+            if phase_id and phase_id not in phase_names:
+                # ITFlow validates this on write, so a mismatch here means the phase was
+                # deleted in the UI afterwards. Say so; do not reshuffle the ticket.
+                inconsistencies.append(
+                    f"ticket {ticket.ticket_id} names phase {phase_id}, "
+                    "which this project does not have"
+                )
+                phase_id = 0
+            tasks: list[dict[str, Any]] = []
+            if args.include_tasks:
+                rows = await app.api.read_all(
+                    ReadEndpoint.TASKS,
+                    {"ticket_id": ticket.ticket_id},
+                    max_items=_MAX_WBS_TASKS_PER_TICKET,
+                )
+                for raw in rows:
+                    task_ticket_id = raw.get("task_ticket_id")
+                    if task_ticket_id is not None and int(task_ticket_id) != ticket.ticket_id:
+                        inconsistencies.append(
+                            f"task {raw.get('task_id')} came back for ticket "
+                            f"{ticket.ticket_id} but names ticket {task_ticket_id}"
+                        )
+                        continue
+                    tasks.append(
+                        {
+                            "task_id": raw.get("task_id"),
+                            "task_name": raw.get("task_name"),
+                            "task_completed_at": raw.get("task_completed_at"),
+                            "task_assigned_to": raw.get("task_assigned_to"),
+                        }
+                    )
+                if len(rows) >= _MAX_WBS_TASKS_PER_TICKET:
+                    warnings.append(
+                        f"Ticket {ticket.ticket_id} has more tasks than this tool returns."
+                    )
+                node["tasks"] = tasks
+                node["task_count"] = len(tasks)
+            buckets.setdefault(phase_id, []).append(node)
+
+        phases_data: list[dict[str, Any]] = []
+        for phase in project.phases:
+            phases_data.append(
+                {
+                    "project_phase_id": phase.project_phase_id,
+                    "project_phase_number": phase.project_phase_number,
+                    "project_phase_name": phase.project_phase_name,
+                    "tickets": buckets.get(phase.project_phase_id, []),
+                }
+            )
+        phases_data.append(
+            {
+                "project_phase_id": 0,
+                "project_phase_number": None,
+                "project_phase_name": "",
+                "tickets": buckets.get(0, []),
+            }
+        )
+
+        data: dict[str, Any] = {
+            "project_id": project.project_id,
+            "project_name": project.project_name,
+            "project_client_id": project.project_client_id,
+            "phases": phases_data,
+            "ticket_count": sum(len(phase["tickets"]) for phase in phases_data),
+            # Said out loud so a caller never has to guess whether the tree is complete.
+            "complete": not (hidden or truncated_tickets),
+        }
+        if inconsistencies:
+            data["inconsistencies"] = inconsistencies
+        return ReadOutcome.single(
+            "project", project.project_id, data, project.scope(), warnings=tuple(warnings)
+        )
+
+    return await app.runner.read(ToolName.GET_PROJECT_WBS, call)
+
+
 def _compact_ticket(ticket: Ticket) -> dict[str, Any]:
     data = ticket.to_data()
     data.pop("ticket_details", None)
@@ -613,6 +754,75 @@ async def _update_project(app: AppContext, args: _UpdateProject) -> ToolResult:
     return await app.runner.mutate(ToolName.UPDATE_PROJECT, args.operation_id, payload, prepare)
 
 
+async def _set_archive(app: AppContext, args: _ArchiveProject, *, archived: bool) -> ToolResult:
+    """Archive or unarchive a project (1.8), which is the one lifecycle pair agents own.
+
+    The owner approved agents moving the project's other stages and kept closing for
+    himself (D-67). So ``complete`` and ``reopen`` are deliberately absent: completing a
+    project is closing it, reopening undoes a closure, and both are the same decision seen
+    from either side. ``delete`` is absent and stays absent, because it cannot be undone.
+
+    Archiving is the reversible one, which is why it is the one an agent may do: the pair
+    here can put a project back exactly as it was.
+    """
+    tool = ToolName.ARCHIVE_PROJECT if archived else ToolName.UNARCHIVE_PROJECT
+    endpoint = WriteEndpoint.PROJECTS_ARCHIVE if archived else WriteEndpoint.PROJECTS_UNARCHIVE
+
+    async def prepare(identity: Any, _ref: str) -> Plan:
+        project = await _read_project(app, args.project_id)
+        app.policy.authorize_scope(identity, tool, project.scope())
+        if archived and project.project_completed_at:
+            # A completed project is the owner's state. Archiving it would move something
+            # he closed, so it is refused rather than done quietly.
+            raise AppError(
+                ErrorCode.PRECONDITION_FAILED,
+                "A completed project is not archived through the MCP.",
+            )
+        already = (project.project_archived_at is not None) == archived
+        if already:
+            # Idempotent by state, not by retry: asking for what is already true is a
+            # satisfied plan, never a second POST.
+            return Plan(
+                "project",
+                project.scope(),
+                [],
+                already_satisfied=VerifiedEntity(project.project_id, _project_write_data(project)),
+            )
+        body = {"project_id": project.project_id, "client_id": project.project_client_id}
+
+        async def verify(_written: Any) -> VerifiedEntity:
+            current = await _read_project(app, project.project_id)
+            reached = (current.project_archived_at is not None) == archived
+            return VerifiedEntity(
+                current.project_id, _project_write_data(current), verified=reached
+            )
+
+        async def reconcile() -> VerifiedEntity | None:
+            current = await _read_project(app, project.project_id)
+            if (current.project_archived_at is not None) != archived:
+                return None
+            return VerifiedEntity(current.project_id, _project_write_data(current))
+
+        async def precheck() -> None:
+            latest = await _read_project(app, project.project_id)
+            app.policy.authorize_scope(identity, tool, latest.scope())
+            if archived and latest.project_completed_at:
+                raise AppError(
+                    ErrorCode.PRECONDITION_FAILED,
+                    "A completed project is not archived through the MCP.",
+                )
+
+        return Plan(
+            "project",
+            project.scope(),
+            [Step(tool.value, endpoint, body, verify, reconcile)],
+            precheck=precheck,
+        )
+
+    payload = args.model_dump(mode="json")
+    return await app.runner.mutate(tool, args.operation_id, payload, prepare)
+
+
 async def _apply_template(app: AppContext, args: _ApplyTemplate) -> ToolResult:
     async def prepare(identity: Any, _ref: str) -> Plan:
         project = await _read_project(app, args.project_id)
@@ -707,6 +917,9 @@ def register(mcp: MCPServer, app: AppContext) -> None:
     async def status(args: _ProjectId) -> ToolResult:
         return await _get_project(app, args, status=True)
 
+    async def wbs(args: _ProjectWbs) -> ToolResult:
+        return await _get_project_wbs(app, args)
+
     async def tickets(args: _ProjectId) -> ToolResult:
         return await _list_project_tickets(app, args)
 
@@ -715,6 +928,12 @@ def register(mcp: MCPServer, app: AppContext) -> None:
 
     async def update(args: _UpdateProject) -> ToolResult:
         return await _update_project(app, args)
+
+    async def archive(args: _ArchiveProject) -> ToolResult:
+        return await _set_archive(app, args, archived=True)
+
+    async def unarchive(args: _ArchiveProject) -> ToolResult:
+        return await _set_archive(app, args, archived=False)
 
     async def apply(args: _ApplyTemplate) -> ToolResult:
         return await _apply_template(app, args)
@@ -763,6 +982,43 @@ def register(mcp: MCPServer, app: AppContext) -> None:
         description=(
             "Read compact ITFlow project progress: tickets, tasks, hours, dates, and activity. "
             "Percentages appear only when a total is above zero. "
+            f"{common}"
+        ),
+        destructive=False,
+    )
+    register_tool(
+        mcp,
+        app,
+        ToolName.ARCHIVE_PROJECT,
+        _ArchiveProject,
+        archive,
+        description=(
+            "Archive an open project, hiding it from active lists. Reversible with "
+            "unarchive_project. Completing and reopening a project are not available here. "
+            f"{common}"
+        ),
+        destructive=True,
+    )
+    register_tool(
+        mcp,
+        app,
+        ToolName.UNARCHIVE_PROJECT,
+        _ArchiveProject,
+        unarchive,
+        description=(f"Return an archived project to the active lists. {common}"),
+        destructive=True,
+    )
+    register_tool(
+        mcp,
+        app,
+        ToolName.GET_PROJECT_WBS,
+        _ProjectWbs,
+        wbs,
+        description=(
+            "Read a project's whole work breakdown in one call: phases, the tickets in each "
+            "phase, and each ticket's tasks. Tickets with no phase are listed under phase 0. "
+            "Phases are read-only and are created in the ITFlow UI. The reply says whether the "
+            "tree is complete, and reports any ticket or task whose parent does not match. "
             f"{common}"
         ),
         destructive=False,

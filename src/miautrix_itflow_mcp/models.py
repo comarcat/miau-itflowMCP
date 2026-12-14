@@ -29,7 +29,7 @@ ROLE_RANK: Mapping[Role, int] = MappingProxyType(
 
 
 class ToolName(StrEnum):
-    """The 29 MCP tools. Values are the public tool names."""
+    """The 32 MCP tools. Values are the public tool names."""
 
     ITFLOW_HEALTH = "itflow_health"
     LIST_CLIENTS = "list_clients"
@@ -37,6 +37,9 @@ class ToolName(StrEnum):
     GET_PROJECT = "get_project"
     LIST_PROJECT_TICKETS = "list_project_tickets"
     GET_PROJECT_STATUS = "get_project_status"
+    GET_PROJECT_WBS = "get_project_wbs"
+    ARCHIVE_PROJECT = "archive_project"
+    UNARCHIVE_PROJECT = "unarchive_project"
     CREATE_PROJECT = "create_project"
     UPDATE_PROJECT = "update_project"
     APPLY_PROJECT_TEMPLATE = "apply_project_template"
@@ -75,6 +78,8 @@ MUTATION_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
         ToolName.CREATE_PROJECT: Role.ORCHESTRATOR,
         ToolName.UPDATE_PROJECT: Role.ORCHESTRATOR,
         ToolName.APPLY_PROJECT_TEMPLATE: Role.ORCHESTRATOR,
+        ToolName.ARCHIVE_PROJECT: Role.ORCHESTRATOR,
+        ToolName.UNARCHIVE_PROJECT: Role.ORCHESTRATOR,
         ToolName.CREATE_WORK_PACKAGE: Role.ORCHESTRATOR,
         ToolName.UPDATE_WORK_PACKAGE: Role.ORCHESTRATOR,
         ToolName.RESOLVE_WORK_PACKAGE: Role.ORCHESTRATOR,
