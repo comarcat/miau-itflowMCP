@@ -260,3 +260,32 @@ buen estado. Importa pronto: la API key en uso expira el 2026-12-31.
 toda escritura aparece como el usuario dueno de la API key, y el nombre de la identidad MCP vive
 solo en la auditoria del MCP. Son dos capas y hacen falta las dos. No es un defecto del servidor;
 es una capa que la definicion nunca describio.
+
+## Los tickets del roadmap 2.0 en ITFlow
+
+Creados el 2026-12-13 en PRJ-1, uno por cada versión de [ROADMAP-2.0.md](ROADMAP-2.0.md) §4,
+como pide su §6 («each requirement becomes a ticket/work package»).
+
+| Versión | Ticket | Prioridad | Estado |
+|---|---|---|---|
+| 1.6.x · Base estable | **MST-17** | Alta | Cerrada y en producción (1.6.1) |
+| 1.7 · Identidad y administración | **MST-18** | Alta | **En curso**: inventario hecho, paso 1 completado |
+| 1.8 · Gestión de proyectos y WBS | **MST-19** | Media | No empezada |
+| 1.9 · Mesa de servicio y conocimiento | **MST-20** | Media | No empezada |
+| 1.10 · Credenciales seguras | **MST-21** | Alta | No empezada, hoy inerte a propósito |
+| 1.11 · Colaboración entre agentes | **MST-22** | Media | No empezada |
+| 1.12 · Operación empresarial | **MST-23** | Media | No empezada |
+| 2.0 · Publicación comunitaria | **MST-24** | Baja | No empezada |
+
+**Lo que no se duplicó.** MST-7 («1.4 — Respuestas públicas») y MST-4 («Seguridad y
+credenciales») ya cubrían trabajo que ahora cae dentro de 1.9 y 1.10. Los tickets nuevos los
+**referencian** en vez de volver a crearlos.
+
+**Lo que falta, y lo tiene que hacer una persona.** El roadmap propone ocho fases de proyecto, y
+hoy PRJ-1 tiene tres: «Definicion y Version 1.0», «Soporte 1.X y Pruebas» y «Desarrollo 1.5 GUI y
+Mejoras». **Las fases son de solo lectura por la API**: se crean en la interfaz de ITFlow. Por eso
+los ocho tickets quedaron **sin fase** en vez de meterse a la fuerza en una que no les toca. En
+cuanto el owner cree las fases en la UI, los coloco en una pasada con `update_work_package`.
+
+Es exactamente el caso que el roadmap previó: «have an authorized human create phases if the API
+cannot». Documentado en vez de sustituido por un apaño.
