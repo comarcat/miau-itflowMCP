@@ -452,3 +452,34 @@ async def test_a_chosen_term_shows_as_a_date_on_the_row(tmp_path: Path) -> None:
         text = await row.inner_text()
         assert "(5d)" in text or "(4d)" in text, text
         assert page.console_errors == []
+
+
+async def test_a_narrowed_identity_shows_its_tool_rule_on_the_row(tmp_path: Path) -> None:
+    """I07 through the real page: the narrowing is typed, stored and visible."""
+    async with _served_panel(tmp_path) as (origin, admin), _browser_page(origin) as page:
+        await _sign_in(page)
+        await page.wait_for_selector("#identities table", timeout=10_000)
+
+        await page.fill('#create-identity input[name="name"]', "no-closing")
+        await page.select_option('#create-identity select[name="role"]', "orchestrator")
+        await page.fill('#create-identity input[name="client_ids"]', "0")
+        await page.fill(
+            '#create-identity input[name="denied_tools"]',
+            "resolve_work_package, complete_task",
+        )
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
+        await page.click("#close-token")
+
+        row = page.locator("#identities tbody tr", has_text="no-closing")
+        await row.wait_for(timeout=10_000)
+        text = await row.inner_text()
+        assert "never resolve_work_package, complete_task" in text, text
+
+        stored = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT denied_tools_json FROM identities WHERE name='no-closing'"
+            ).fetchone()[0]
+        )
+        assert stored == '["resolve_work_package", "complete_task"]'
+        assert page.console_errors == []

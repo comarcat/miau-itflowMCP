@@ -115,6 +115,15 @@ class RuntimeSnapshot:
             raise AppError(ErrorCode.UNAUTHENTICATED, "Authentication is invalid.")
         return client
 
+    def api_for_identity(self, identity_name: str) -> HttpxITFlowApi | None:
+        """The client bound to a named identity, without binding it as the active one.
+
+        The panel needs this for the per-identity connection test (I11): it has no MCP
+        session to bind, and faking one would mean the test ran as somebody else and
+        proved nothing about the identity being tested.
+        """
+        return self._active_generation().clients_by_identity.get(identity_name)
+
     def active_generation_number(self) -> int:
         return self._active_generation().number
 

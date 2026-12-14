@@ -37,7 +37,7 @@ from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from .models import Identity, Role
+from .models import Identity, Role, ToolName
 
 DEFAULT_TIMEOUT_SECONDS = 20.0
 DEFAULT_BIND = "127.0.0.1"
@@ -96,6 +96,8 @@ _IDENTITY_KEYS = frozenset(
         "ticket_ids",
         "agent_id",
         "expires_at",
+        "allowed_tools",
+        "denied_tools",
     }
 )
 
@@ -418,6 +420,29 @@ def validate_identity_mapping(
                     problems.add(f"{label}: 'expires_at' must be an ISO-8601 instant.")
                     ok = False
 
+        tool_sets: dict[str, frozenset[ToolName] | None] = {}
+        for key in ("allowed_tools", "denied_tools"):
+            raw_tools = entry.get(key)
+            if raw_tools is None:
+                tool_sets[key] = None
+                continue
+            if not isinstance(raw_tools, (list, tuple)) or not all(
+                isinstance(item, str) for item in raw_tools
+            ):
+                problems.add(f"{label}: '{key}' must be a list of tool names.")
+                ok = False
+                tool_sets[key] = None
+                continue
+            unknown = sorted({str(item) for item in raw_tools} - {tool.value for tool in ToolName})
+            if unknown:
+                # Fail loudly rather than ignore a name nobody recognises. A typo in an
+                # allowlist silently widens it back to the role, and a typo in a denial
+                # silently stops denying: both look like the rule is working.
+                problems.add(f"{label}: '{key}' names unknown tools: {', '.join(unknown)}.")
+                ok = False
+                tool_sets[key] = None
+                continue
+            tool_sets[key] = frozenset(ToolName(str(item)) for item in raw_tools)
         sets: dict[str, frozenset[int] | None] = {}
         for key, minimum, required in (
             ("client_ids", 0, True),
@@ -457,6 +482,8 @@ def validate_identity_mapping(
                     ticket_ids=sets["ticket_ids"],
                     agent_id=None if agent_id is None else str(agent_id).lower(),
                     expires_at=None if expires_at is None else str(expires_at),
+                    allowed_tools=tool_sets["allowed_tools"],
+                    denied_tools=tool_sets["denied_tools"] or frozenset(),
                 )
             )
             credentials.append(TokenCredential(name, token_hash.lower()))

@@ -34,7 +34,10 @@
             <input name="expires_in_days" type="number" min="1" max="3650" value="90" inputmode="numeric">
           </label>
           <label><input name="never_expires" type="checkbox"> This token never expires</label>
+          <label>Only these tools <input name="allowed_tools" autocomplete="off" placeholder="blank = every tool the role allows"></label>
+          <label>Never these tools <input name="denied_tools" autocomplete="off" placeholder="e.g. resolve_work_package, complete_task"></label>
           <p>Enter comma-separated numeric IDs. Leave project or ticket IDs blank for no identity-specific list.</p>
+          <p>Tool lists can only narrow what the role already allows. Naming a tool the role does not grant adds nothing.</p>
           <p>Tokens last 90 days unless you choose another term. A token that never expires has to be revoked or rotated by hand to ever stop working.</p>
           <button type="submit">Create identity</button>
         </form>

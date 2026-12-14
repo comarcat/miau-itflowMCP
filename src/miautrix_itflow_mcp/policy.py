@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .config import Settings, SettingsSnapshot
 from .errors import AppError, ErrorCode
-from .models import MUTATIONS, Identity, Role, Scope, ToolName, role_allows
+from .models import MUTATIONS, Identity, Role, Scope, ToolName, identity_allows
 from .ports import ProjectRegistry
 from .runtime import RuntimeSnapshot
 
@@ -29,7 +29,11 @@ class DefaultPolicy:
 
     def authorize_tool(self, identity: Identity, tool: ToolName) -> None:
         settings = self._current_settings()
-        if not role_allows(identity.role, tool) or (tool in MUTATIONS and settings.read_only):
+        # identity_allows, not role_allows: since 1.7 an identity can carry its own
+        # per-tool lists, and those can only narrow what the role grants (I07). The
+        # message stays the same for every reason, so a caller cannot enumerate which
+        # of role, allowlist, denial or read-only mode stopped it.
+        if not identity_allows(identity, tool) or (tool in MUTATIONS and settings.read_only):
             raise AppError(ErrorCode.FORBIDDEN, "This operation is not permitted.")
 
     def allows(self, identity: Identity, scope: Scope) -> bool:

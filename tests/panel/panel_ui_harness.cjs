@@ -72,7 +72,7 @@ async function run() {
     elements[id].elements = Object.fromEntries(names.map((name) => [name, new Element("input")]));
   };
   form("create-identity", ["name", "role", "client_ids", "project_ids", "ticket_ids",
-    "expires_in_days", "never_expires"]);
+    "expires_in_days", "never_expires", "allowed_tools", "denied_tools"]);
   elements["create-identity"].elements.client_ids.value = "0";
   // The real page ships 90 in the term field and the checkbox clear (I06). The fake DOM
   // has to carry both, or the enrolment path throws on a field that is not there: that

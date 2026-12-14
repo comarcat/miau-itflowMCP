@@ -223,6 +223,73 @@ haya ningún campo de más.
 formulario, el alta reventaba al leer un campo que el arnés no tenía. Lo arreglé añadiéndolos, pero
 queda dicho otra vez que ese arnés solo comprueba lo que alguien se acuerda de declararle.
 
+## 4e. Paso 4, hecho: permisos por herramienta (I07)
+
+Hasta 1.7 el permiso salía del rol y de nada más: dos agentes con el mismo rol podían llamar
+exactamente a las mismas herramientas, así que «este orquestador crea tickets pero no resuelve
+ninguno» no se podía escribir sin inventar un rol.
+
+| | |
+|---|---|
+| Esquema | `008_tool_permissions.sql`: `allowed_tools_json` y `denied_tools_json`, las dos NULL para todo lo que ya existe |
+| Modelo | `Identity.allowed_tools` (None = lo que dé el rol) y `Identity.denied_tools` |
+| Resolución | `tools_for_identity()`: **parte del rol**, interseca con la lista permitida, resta la denegada. Ese orden es el argumento entero |
+| Política | `authorize_tool` usa `identity_allows`, no `role_allows` |
+| Validación | Un nombre de herramienta desconocido **es un error de configuración y se nombra**. Un typo que se ignora deja de denegar y parece que funciona |
+| Pantalla | Dos campos en el alta y una columna **Tools** que dice «role default», «only …» o «never …» |
+
+**Ampliar es imposible por construcción, no por validación.** La lista de la identidad nunca es el
+punto de partida: se parte del conjunto del rol y los dos pasos siguientes solo pueden quitar. Un
+lector que se liste las 29 herramientas sigue siendo un lector, porque el paso 1 nunca metió las de
+escritura en el conjunto. Lo compruebo de forma exhaustiva —cada rol contra cada herramienta— en
+`tests/policy/test_tool_permissions.py`, en vez de con un caso de ejemplo.
+
+**Una denegación gana siempre**, también sobre la lista permitida de la propia identidad. La D-62
+del owner tiene exactamente esta forma: un orquestador que no debe cerrar nada es un orquestador
+con `resolve_work_package` y `complete_task` denegados, no un rol nuevo.
+
+**El mensaje de rechazo no cambia.** Rol, lista, denegación y modo solo-lectura devuelven la misma
+frase, así que nadie puede deducir la política probando herramientas. Hay una prueba dedicada a que
+las tres rutas den literalmente el mismo texto.
+
+**Un fallo mío que atrapó su propia prueba:** escribí `None if denied_tools else json.dumps(...)`,
+invertido, de modo que **toda denegación se guardaba como NULL**. Pasaba la política, pasaba el
+panel, y la regla no existía en la base. Lo cazó la prueba de extremo a extremo al releer la fila,
+que es justo para lo que está.
+
+## 4f. Paso 5, hecho: última actividad y prueba de conexión (I10, I11)
+
+El panel sabía que una identidad existía, pero no si estaba viva. Con diez agentes, el que dejó de
+funcionar la semana pasada y el que no se usó nunca se veían igual.
+
+| | |
+|---|---|
+| I10 | Columna **Last activity**: fecha del último `audit`, número de operaciones y cuántas fueron denegadas |
+| Fuente | `max(timestamp)`, `count(*)` y la suma de `outcome='denied'` **sobre la propia tabla de auditoría** |
+| I11 | Botón **Test connection** y `POST /api/identities/{name}/test` |
+| Qué responde | Una palabra de un vocabulario fijo —`ok`, `unauthorized`, `unreachable`, `error`—, el código HTTP si lo hubo, y los milisegundos |
+| Qué no responde | Ni la clave, ni su longitud, ni **nada de texto que haya dicho ITFlow**: un cuerpo de error es contenido de ITFlow y la D-41 lo deja fuera del panel |
+
+**El recuento se calcula de la auditoría, no de un contador.** Un contador es un segundo número que
+puede discrepar del registro que importa; aquí no hay nada que mantener en sincronía. La prueba
+compara el valor mostrado con `max(timestamp)` directamente.
+
+**La prueba de conexión corre con la credencial de esa identidad, no con la del panel.** Para eso
+`RuntimeSnapshot` expone `api_for_identity`, que entrega el cliente de un nombre sin enlazarlo como
+identidad activa: fingir una sesión habría hecho que la prueba corriera como otro y no demostrara
+nada. Si lo que hay es un `SettingsSnapshot` y no un runtime vivo, responde 503 en vez de fingir que
+probó algo.
+
+**Una identidad desconocida y una revocada dan el mismo 404**, a propósito.
+
+**Una prueba mía esperaba 403 donde el panel contesta 401.** No es un defecto del panel: contesta lo
+mismo a toda petición rechazada para que nadie distinga «falta sesión» de «falta CSRF». Corregí la
+prueba, no el panel.
+
+**Un fallo intermitente observado, sin cerrar:** en una de cuatro corridas, la prueba de la cookie en
+navegador real falló con `CancelledError` durante el desmontaje del servidor. Tres corridas seguidas
+después dieron 10 de 10. Queda anotado y vigilado en las rondas siguientes en vez de darlo por bueno.
+
 ## 5. Lo que necesito del owner para empezar
 
 | | Pregunta | Bloquea |

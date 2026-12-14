@@ -111,6 +111,30 @@ def role_allows(role: Role, tool: ToolName) -> bool:
     return tool in ROLE_TOOLS[role]
 
 
+def tools_for_identity(identity: Identity) -> frozenset[ToolName]:
+    """The tools an identity may call: its role's set, narrowed by its own lists (I07).
+
+    Three lines, in this order, and the order is the whole point:
+
+    1. start from what the **role** grants, never from the identity's list;
+    2. intersect with ``allowed_tools`` when it is set;
+    3. subtract ``denied_tools``.
+
+    Starting from the role is what makes widening impossible. A list that names a tool
+    the role does not grant cannot add it, because step 1 never put it in the set and
+    step 2 can only remove. There is no code path that turns a reader into a writer.
+    """
+    permitted = ROLE_TOOLS[identity.role]
+    if identity.allowed_tools is not None:
+        permitted &= identity.allowed_tools
+    return permitted - identity.denied_tools
+
+
+def identity_allows(identity: Identity, tool: ToolName) -> bool:
+    """Return True if ``identity`` may call ``tool``, ignoring scope and read-only mode."""
+    return tool in tools_for_identity(identity)
+
+
 @dataclass(frozen=True, slots=True)
 class Identity:
     """An authenticated MCP client. Immutable. Never carries a token or its hash.
@@ -147,6 +171,22 @@ class Identity:
     identity is enrolled, not here: a value missing from an old row means never, and
     silently expiring agents that were enrolled before expiry existed would be a
     migration that locks people out.
+    """
+    allowed_tools: frozenset[ToolName] | None = None
+    """Tools this identity may call, or None for "every tool its role allows" (I07).
+
+    This can only ever **narrow**. The effective set is the intersection with what the
+    role already grants, so naming a tool the role does not have grants nothing: the
+    intersection drops it. That is deliberate and structural rather than a validation
+    rule, because a validation rule can be bypassed by a future caller and an
+    intersection cannot.
+    """
+    denied_tools: frozenset[ToolName] = frozenset()
+    """Tools this identity may never call, whatever its role or allowlist says (I07).
+
+    Subtracted last, so a denial always wins. The owner's D-62 is exactly this shape:
+    an orchestrator that must not close anything is an orchestrator with
+    ``resolve_work_package`` and ``complete_task`` denied, not a new role.
     """
     agent_id: str | None = None
     """Opaque, immutable identifier assigned at enrolment (migration 006).

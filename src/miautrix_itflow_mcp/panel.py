@@ -29,6 +29,9 @@ from .config import (
     ConfigError,
     validate_identity_mapping,
 )
+from .endpoints import ReadEndpoint
+from .errors import AppError, ErrorCode
+from .runtime import RuntimeSnapshot
 
 if TYPE_CHECKING:
     from .storage.admin import AdminStorage
@@ -92,6 +95,24 @@ def _verify_unknown_password(password: str) -> bool:
         maxmem=64 * 1024 * 1024,
     )
     return hmac.compare_digest(actual, secrets.token_bytes(64))
+
+
+def _tool_list(body: Mapping[str, object], key: str) -> list[str] | None:
+    """Read a per-tool allowlist or denial from a request body (I07).
+
+    Absent or null means "not stated". The names are not checked here: they are checked
+    by ``validate_identity_mapping`` along with everything else, so there is one place
+    that decides what a tool name is, and the panel cannot drift from the file loader.
+
+    Raises ValueError when the value is not a list of strings, which the route turns
+    into a 400.
+    """
+    raw = body.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"{key} must be a list of tool names.")
+    return [str(item) for item in raw]
 
 
 def _expiry_days(body: Mapping[str, object]) -> int | None:
@@ -788,12 +809,27 @@ class Panel:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         source = request.client.host if request.client else "unknown"
         if request.method == "GET":
+            # Last activity and the operation count per agent (I10), read straight from
+            # the operations audit so the figure cannot drift from it: there is no
+            # counter to keep in step, the audit **is** the count. Identities that never
+            # called anything simply have no row, which reads as "never".
+            activity = await self.admin.database.admin_read(
+                lambda db: {
+                    str(row[0]): (str(row[1]), int(row[2]), int(row[3]))
+                    for row in db.execute(
+                        "SELECT identity,max(timestamp),count(*),"
+                        "sum(CASE WHEN outcome='denied' THEN 1 ELSE 0 END) "
+                        "FROM audit GROUP BY identity"
+                    ).fetchall()
+                }
+            )
             rows = await self.admin.database.admin_read(
                 lambda db: [
                     dict(row)
                     for row in db.execute(
                         "SELECT name,role,client_ids_json,project_ids_json,ticket_ids_json,"
-                        "enabled,agent_id,expires_at FROM identities ORDER BY name"
+                        "enabled,agent_id,expires_at,allowed_tools_json,denied_tools_json "
+                        "FROM identities ORDER BY name"
                     ).fetchall()
                 ]
             )
@@ -819,6 +855,20 @@ class Panel:
                             # operator had to confirm, so the panel states it plainly
                             # instead of leaving the column blank.
                             "expires_at": row["expires_at"] or None,
+                            # Shown so an operator can see at a glance which agents are
+                            # narrowed. None means "whatever the role grants" (I07).
+                            "allowed_tools": json.loads(row["allowed_tools_json"])
+                            if row["allowed_tools_json"]
+                            else None,
+                            "denied_tools": json.loads(row["denied_tools_json"])
+                            if row["denied_tools_json"]
+                            else None,
+                            "last_seen": activity.get(row["name"], (None, 0, 0))[0],
+                            "operations": activity.get(row["name"], (None, 0, 0))[1],
+                            # Denials are shown next to the total because an agent whose
+                            # calls are mostly refused is a misconfiguration, and the
+                            # panel is where somebody would notice.
+                            "denied": activity.get(row["name"], (None, 0, 0))[2],
                         }
                         for row in rows
                     ]
@@ -838,6 +888,8 @@ class Panel:
                 if not isinstance(name, str) or not isinstance(role, str):
                     raise ValueError
                 expires_in_days = _expiry_days(body)
+                allowed_tools = _tool_list(body, "allowed_tools")
+                denied_tools = _tool_list(body, "denied_tools")
                 mapping = {
                     "identity": [
                         {
@@ -847,6 +899,8 @@ class Panel:
                             "client_ids": clients,
                             **({} if projects is None else {"project_ids": projects}),
                             **({} if tickets is None else {"ticket_ids": tickets}),
+                            **({} if allowed_tools is None else {"allowed_tools": allowed_tools}),
+                            **({} if denied_tools is None else {"denied_tools": denied_tools}),
                         }
                     ]
                 }
@@ -865,6 +919,8 @@ class Panel:
                     session.username,
                     source,
                     expires_in_days=expires_in_days,
+                    allowed_tools=allowed_tools,
+                    denied_tools=denied_tools,
                 )
             except sqlite3.IntegrityError:
                 return JSONResponse({"error": "conflict"}, status_code=409)
@@ -953,6 +1009,67 @@ class Panel:
             # The reload is what retires the old token. If it does not land, say so
             # rather than hand over a token that is not live yet.
             return await self._reload_or_503({"ok": True, "token": token})
+
+    async def identity_connection_test(self, request: Request) -> Response:
+        """Check that a named identity can still reach ITFlow (I11).
+
+        What it answers is narrow on purpose: whether the credential this identity uses
+        is accepted by ITFlow right now. It never returns the key, its length, or any
+        text ITFlow sent back -- D-41 keeps ITFlow content out of the panel, and an error
+        body is ITFlow content. The answer is one word from a fixed vocabulary plus the
+        HTTP status, which is the server's own and names no client.
+        """
+        session, error = await self._authorized(request, mutating=True)
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        name = request.path_params["name"]
+        snapshot = self.admin.snapshot
+        if snapshot is None:
+            return JSONResponse({"error": "hay cambios guardados sin cargar"}, status_code=503)
+        known = {identity.name for identity in snapshot.current().identities}
+        if name not in known:
+            # Revoked and never-existed look the same from here, which is deliberate.
+            return JSONResponse({"error": "not found"}, status_code=404)
+        # A SettingsSnapshot has no clients: only a running runtime can be tested, and
+        # saying so beats pretending the test ran.
+        api = snapshot.api_for_identity(name) if isinstance(snapshot, RuntimeSnapshot) else None
+        if api is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        source = request.client.host if request.client else "unknown"
+        started = time.monotonic()
+        verdict = "ok"
+        status_code: int | None = None
+        try:
+            # One cheap read, with a page size of one. Clients is the smallest endpoint
+            # every identity is allowed to call, so the test does not depend on scope.
+            await api.read(ReadEndpoint.CLIENTS, {"limit": 1})
+        except AppError as exc:
+            verdict = "unauthorized" if exc.code is ErrorCode.UNAUTHENTICATED else "error"
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            verdict = "unauthorized" if status_code in {401, 403} else "error"
+        except (httpx.HTTPError, ssl.SSLError, OSError):
+            verdict = "unreachable"
+        elapsed = int((time.monotonic() - started) * 1000)
+        await self._audit_read(
+            session.username,
+            "identity.connection_tested",
+            source,
+            json.dumps(
+                {"name": name, "verdict": verdict, "duration_ms": elapsed},
+                separators=(",", ":"),
+            ),
+        )
+        return JSONResponse(
+            {
+                "name": name,
+                "verdict": verdict,
+                **({} if status_code is None else {"status": status_code}),
+                "duration_ms": elapsed,
+            }
+        )
 
     async def _reload_or_503(self, payload: dict[str, object]) -> Response:
         """Reload the runtime and prove the generation that is live is the saved one.
@@ -1149,6 +1266,11 @@ class Panel:
                 methods=["POST"],
             ),
             Route("/api/identities/{name:str}/token", self.identity_token, methods=["POST"]),
+            Route(
+                "/api/identities/{name:str}/test",
+                self.identity_connection_test,
+                methods=["POST"],
+            ),
             Route("/api/identities/{name:str}/api-key", self.identity_api_key, methods=["PATCH"]),
             Route("/api/settings", self.settings, methods=["GET", "PATCH"]),
             Route("/api/session", self.session_info, methods=["GET"]),

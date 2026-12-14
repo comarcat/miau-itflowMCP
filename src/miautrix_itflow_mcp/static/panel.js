@@ -55,6 +55,8 @@
         project_ids: parseOptionalIds(form.elements.project_ids.value),
         ticket_ids: parseOptionalIds(form.elements.ticket_ids.value),
         ...readExpiry(form),
+        ...readToolList(form, "allowed_tools"),
+        ...readToolList(form, "denied_tools"),
       };
     } catch (error) {
       showStatus(error && error.expiry ? error.message : "Enter comma-separated numeric IDs.");
@@ -248,6 +250,33 @@
     return { expires_in_days: days };
   }
 
+  // Blank means "not stated", which is not the same as an empty list: an empty allowlist
+  // would mean this identity may call nothing at all (I07).
+  function readToolList(form, field) {
+    const element = form.elements[field];
+    if (!element) return {};
+    const raw = element.value.trim();
+    if (raw === "") return {};
+    return { [field]: raw.split(",").map((item) => item.trim()).filter((item) => item !== "") };
+  }
+
+  function displayTools(identity) {
+    const parts = [];
+    if (identity.allowed_tools) parts.push(`only ${identity.allowed_tools.join(", ")}`);
+    if (identity.denied_tools) parts.push(`never ${identity.denied_tools.join(", ")}`);
+    return parts.length ? parts.join("; ") : "role default";
+  }
+
+  // Counted from the operations audit itself (I10), so there is no second number that
+  // can disagree with it. "Never" means the agent has not called anything at all.
+  function displayActivity(identity) {
+    if (!identity.last_seen) return "Never";
+    const when = new Date(identity.last_seen);
+    const stamp = Number.isNaN(when.getTime()) ? identity.last_seen : when.toISOString().slice(0, 16).replace("T", " ");
+    const denied = identity.denied ? `, ${identity.denied} denied` : "";
+    return `${stamp} (${identity.operations} ops${denied})`;
+  }
+
   function displayExpiry(identity) {
     if (!identity.expires_at) return "Never";
     const when = new Date(identity.expires_at);
@@ -275,6 +304,10 @@
       rotateToken.type = "button";
       rotateToken.textContent = "Rotate MCP token";
       rotateToken.addEventListener("click", () => rotateIdentityToken(identity.name));
+      const test = document.createElement("button");
+      test.type = "button";
+      test.textContent = "Test connection";
+      test.addEventListener("click", () => testIdentityConnection(identity.name));
       const revoke = document.createElement("button");
       revoke.type = "button";
       revoke.textContent = "Revoke";
@@ -285,17 +318,18 @@
       reinstate.textContent = "Reinstate";
       reinstate.disabled = Boolean(identity.enabled);
       reinstate.addEventListener("click", () => reinstateIdentity(identity.name));
-      actions.append(rotate, useProcessKey, rotateToken, revoke, reinstate);
+      actions.append(rotate, useProcessKey, rotateToken, test, revoke, reinstate);
       const agent = document.createElement("code");
       agent.textContent = identity.agent_id ? identity.agent_id.slice(0, 8) : "—";
       agent.title = identity.agent_id || "enrolled before the stable agent id existed";
       return [identity.name, agent, identity.role, JSON.stringify(identity.client_ids),
         displayCeiling(identity.project_ids), displayCeiling(identity.ticket_ids),
-        identity.enabled ? "Enabled" : "Revoked", displayExpiry(identity), actions];
+        identity.enabled ? "Enabled" : "Revoked", displayExpiry(identity),
+        displayTools(identity), displayActivity(identity), actions];
     });
     document.querySelector("#identities").replaceChildren(makeGrid(
       ["Name", "Agent ID", "Role", "Client IDs", "Project IDs", "Ticket IDs", "Status",
-        "Token expires", "Actions"],
+        "Token expires", "Tools", "Last activity", "Actions"],
       rows,
     ));
   }
@@ -328,6 +362,16 @@
     const rotated = await response.json();
     renderOneTimeToken(rotated.token);
     showStatus(`New token issued for ${name}; the previous one no longer authenticates.`);
+  }
+
+  async function testIdentityConnection(name) {
+    // The answer is one word from a fixed vocabulary; the panel never shows a key, its
+    // length, or anything ITFlow said back (D-41).
+    const response = await request(`/api/identities/${encodeURIComponent(name)}/test`, "POST", {});
+    if (!response.ok) { showStatus(await responseError(response)); return; }
+    const result = await response.json();
+    const detail = result.status ? ` (HTTP ${result.status})` : "";
+    showStatus(`${name}: ${result.verdict}${detail}, ${result.duration_ms} ms.`);
   }
 
   async function reinstateIdentity(name) {

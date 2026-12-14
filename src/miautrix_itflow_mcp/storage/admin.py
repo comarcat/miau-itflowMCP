@@ -324,8 +324,8 @@ class AdminStorage:
         rows = await self.database.admin_read(
             lambda db: db.execute(
                 "SELECT name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id,expires_at FROM identities WHERE enabled=1 "
-                "ORDER BY name"
+                "ticket_ids_json,agent_id,expires_at,allowed_tools_json,denied_tools_json "
+                "FROM identities WHERE enabled=1 ORDER BY name"
             ).fetchall()
         )
         return {
@@ -339,6 +339,8 @@ class AdminStorage:
                     **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
                     **({} if not row[6] else {"agent_id": row[6]}),
                     **({} if not row[7] else {"expires_at": row[7]}),
+                    **({} if not row[8] else {"allowed_tools": json.loads(row[8])}),
+                    **({} if not row[9] else {"denied_tools": json.loads(row[9])}),
                 }
                 for row in rows
             ]
@@ -381,8 +383,8 @@ class AdminStorage:
             ).fetchall()
             identity_rows = db.execute(
                 "SELECT name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id,expires_at FROM identities WHERE enabled=1 "
-                "ORDER BY name"
+                "ticket_ids_json,agent_id,expires_at,allowed_tools_json,denied_tools_json "
+                "FROM identities WHERE enabled=1 ORDER BY name"
             ).fetchall()
             secret_rows = db.execute(
                 "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
@@ -411,6 +413,8 @@ class AdminStorage:
                     **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
                     **({} if not row[6] else {"agent_id": row[6]}),
                     **({} if not row[7] else {"expires_at": row[7]}),
+                    **({} if not row[8] else {"allowed_tools": json.loads(row[8])}),
+                    **({} if not row[9] else {"denied_tools": json.loads(row[9])}),
                 }
                 for row in identity_rows
             ]
@@ -838,6 +842,8 @@ class AdminStorage:
         source: str,
         *,
         expires_in_days: int | None = DEFAULT_TOKEN_DAYS,
+        allowed_tools: list[str] | None = None,
+        denied_tools: list[str] | None = None,
     ) -> str:
         """Create an identity and atomically store only its token fingerprint."""
         from ..config import expiry_from_days, hash_token
@@ -853,7 +859,8 @@ class AdminStorage:
         def write(db: sqlite3.Connection) -> None:
             db.execute(
                 "INSERT INTO identities(name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+                "ticket_ids_json,agent_id,expires_at,allowed_tools_json,denied_tools_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
                     name,
                     role,
@@ -863,6 +870,8 @@ class AdminStorage:
                     None if ticket_ids is None else json.dumps(ticket_ids),
                     agent_id,
                     expires_at,
+                    None if allowed_tools is None else json.dumps(allowed_tools),
+                    None if not denied_tools else json.dumps(denied_tools),
                 ),
             )
             db.execute(
@@ -879,6 +888,11 @@ class AdminStorage:
                             "role": role,
                             "agent_id": agent_id,
                             "expires_at": expires_at,
+                            # The lists go in the audit because narrowing a tool set is a
+                            # security decision, and the only record of who narrowed it is
+                            # this row.
+                            "allowed_tools": allowed_tools,
+                            "denied_tools": denied_tools or None,
                         },
                         separators=(",", ":"),
                     ),
