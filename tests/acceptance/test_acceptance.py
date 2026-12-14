@@ -162,6 +162,8 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
                 "list_contacts",
                 "list_assets",
                 "list_software",
+                "list_kb_articles",
+                "list_categories",
             }
             result = await client.call_tool("get_project", {"project_id": 1})
             assert result.structured_content["ok"] is True
@@ -1004,6 +1006,8 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             "list_contacts": {},
             "list_assets": {},
             "list_software": {},
+            "list_kb_articles": {},
+            "list_categories": {},
             "create_credential": {
                 "name": "Denied credential",
                 "client_id": 0,
@@ -1311,6 +1315,13 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             ),
             "list_contacts": ("Contact listings filter each row using its ITFlow client scope."),
             "list_assets": ("Asset listings filter each row using its ITFlow client scope."),
+            "list_kb_articles": (
+                "An article belongs to no single client; the listing is scoped to the client "
+                "it is read for."
+            ),
+            "list_categories": (
+                "Admin > Lists picker values are reference data with no client entity at all."
+            ),
             "list_software": ("Software listings filter each row using its ITFlow client scope."),
             "create_credential": (
                 "Creation validates a supplied client scope and has no existing entity to hide."

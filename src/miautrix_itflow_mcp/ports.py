@@ -132,8 +132,8 @@ class ReadOutcome:
     * ``LISTING``: the runner authorises ``parent`` first, if given, then keeps only the
       ``items`` for which ``policy.allows(identity, item.scope)`` is true and returns
       ``{"items": [item.data, ...]}``. Tools never filter listings themselves.
-    * ``UNSCOPED``: no entity is involved. The runner accepts it only from
-      ``ToolName.ITFLOW_HEALTH`` and treats it as an internal error for any other tool.
+    * ``UNSCOPED``: no entity is involved. The runner accepts it only from the tools in
+      ``models.UNSCOPED_READS`` and treats it as an internal error for any other tool.
 
     Attributes:
         kind: Which of the three forms this is.
@@ -398,7 +398,7 @@ class Runner(Protocol):
 
         By ``outcome.kind``: ``SINGLE`` is authorised with ``authorize_scope``; ``LISTING``
         authorises ``parent`` if given and keeps only items passing ``policy.allows``;
-        ``UNSCOPED`` is accepted only for ``ToolName.ITFLOW_HEALTH``.
+        ``UNSCOPED`` is accepted only for the tools in ``models.UNSCOPED_READS``.
 
         ``AppError`` raised by ``call`` becomes a failed ``ToolResult``; any other
         exception becomes ``internal`` without detail.

@@ -607,3 +607,73 @@ class Software(_Entity):
     def scope(self) -> Scope:
         """Scope read from ITFlow: the software record's client."""
         return Scope(client_id=self.software_client_id)
+
+
+class KbArticle(_Entity):
+    """A knowledge-base article (``kb_articles/read.php``).
+
+    An article belongs to **no single client**: it is shared with all of them, with some
+    of them, or with none. The tool therefore supplies the client whose knowledge is
+    being read and scopes the row to it; an article read with no client is internal
+    knowledge and is scoped to client ``0``, which is how this project has always modelled
+    something internal.
+
+    ``kb_article_text`` is the Markdown source when the article was written in Markdown,
+    otherwise the HTML converted to plain text, exactly as ``Document`` does it. The HTML
+    itself never leaves. ``kb_article_public_url`` is **absent**: a public help-centre
+    address is a customer-facing link, and no read of this server returns one.
+    """
+
+    kb_article_id: int
+    kb_article_title: str
+    kb_article_summary: PlainText = None
+    kb_article_text: str = ""
+    kb_article_category_id: OptionalId = None
+    kb_article_category_name: OptionalStr = None
+    kb_article_visibility: OptionalStr = None
+    kb_article_all_clients: Flag = None
+    kb_article_published_at: Date = None
+    kb_article_reviewed_at: Date = None
+    kb_article_next_review: Date = None
+    kb_article_created_at: Date = None
+    kb_article_updated_at: Date = None
+    kb_article_archived_at: Date = None
+    scope_client_id: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        row = dict(data)
+        if "kb_article_text" not in row:
+            markdown = row.get("kb_article_markdown")
+            if isinstance(markdown, str) and markdown.strip():
+                row["kb_article_text"] = markdown
+            else:
+                row["kb_article_text"] = from_itflow_html(row.get("kb_article_content"))
+        return row
+
+    def scope(self) -> Scope:
+        """The client this article was read on behalf of; ``0`` means internal knowledge."""
+        return Scope(client_id=self.scope_client_id)
+
+
+class Category(_Entity):
+    """A picker value from Admin > Lists (``categories/read.php``).
+
+    Reference data, not client data: the names, kinds and colours an administrator typed
+    in. ``category_used`` and ``category_used_by`` are **absent**, and that is the whole
+    reason this model exists rather than a passthrough -- a count of how many records hold
+    a category is a count of a client's records, and this is the one listing with no
+    client scope to filter it (``models.UNSCOPED_READS``).
+    """
+
+    category_id: int
+    category_name: str
+    category_description: PlainText = None
+    category_type: OptionalStr = None
+    category_color: OptionalStr = None
+    category_icon: OptionalStr = None
+    category_order: OptionalId = None
+    category_archived_at: Date = None

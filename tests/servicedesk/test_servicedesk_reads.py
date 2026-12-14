@@ -206,3 +206,113 @@ async def test_unknown_arguments_are_refused(tmp_path: Path) -> None:
         assert not result.ok
         assert result.error is not None
         assert result.error.code is ErrorCode.INVALID_INPUT
+
+
+# ------------------------------------------------- knowledge base and classification
+
+
+async def test_internal_knowledge_is_scoped_to_client_zero(tmp_path: Path) -> None:
+    """An article belongs to no client, so reading it with none means internal."""
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [0, 17]}) as kit:
+        kit.fake.seed_kb_article(
+            kb_article_title="Runbook: restart the widget",
+            kb_article_visibility="agents",
+            kb_article_markdown="Step one. Step two.",
+        )
+
+        result = await kit.call("list_kb_articles")
+        assert result.ok, result.error
+        titles = [item["kb_article_title"] for item in result.data["items"]]
+        assert titles == ["Runbook: restart the widget"]
+
+
+async def test_an_identity_without_internal_scope_sees_no_internal_knowledge(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [17]}) as kit:
+        kit.fake.seed_kb_article(kb_article_title="Internal only", kb_article_visibility="agents")
+
+        result = await kit.call("list_kb_articles")
+        assert result.ok, result.error
+        assert result.data["items"] == []
+
+
+async def test_reading_for_a_client_returns_only_what_that_client_may_see(
+    tmp_path: Path,
+) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [0, 17]}) as kit:
+        kit.fake.seed_kb_article(
+            kb_article_title="Shared with 17",
+            kb_article_visibility="clients",
+            kb_article_published_at="2026-01-01 00:00:00",
+            kb_article_client_ids=[17],
+        )
+        kit.fake.seed_kb_article(
+            kb_article_title="Shared with 18",
+            kb_article_visibility="clients",
+            kb_article_published_at="2026-01-01 00:00:00",
+            kb_article_client_ids=[18],
+        )
+        kit.fake.seed_kb_article(kb_article_title="Agents only", kb_article_visibility="agents")
+
+        result = await kit.call("list_kb_articles", client_id=17)
+        assert result.ok, result.error
+        titles = {item["kb_article_title"] for item in result.data["items"]}
+        assert titles == {"Shared with 17"}
+
+
+async def test_the_full_article_text_comes_only_with_an_id(tmp_path: Path) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [0]}) as kit:
+        article = kit.fake.seed_kb_article(
+            kb_article_title="Long one",
+            kb_article_visibility="agents",
+            kb_article_markdown="The whole procedure, at length.",
+        )
+
+        listing = await kit.call("list_kb_articles")
+        assert "kb_article_text" not in listing.data["items"][0]
+
+        single = await kit.call("list_kb_articles", kb_article_id=int(article["kb_article_id"]))
+        assert single.ok, single.error
+        assert single.data["kb_article_text"] == "The whole procedure, at length."
+        # A public help-centre address is a customer-facing link and never comes back.
+        assert "kb_article_public_url" not in single.data
+
+
+async def test_categories_are_reference_data_without_usage_counts(tmp_path: Path) -> None:
+    """The one listing with no client scope, so the counts must not be in it."""
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [17]}) as kit:
+        kit.fake.seed_category(
+            category_name="Hardware",
+            category_type="Ticket",
+            category_color="#ff0000",
+            category_used=42,
+            category_used_by={"tickets": 42},
+        )
+
+        result = await kit.call("list_categories", kind="Ticket")
+        assert result.ok, result.error
+        row = result.data["items"][0]
+        assert row["category_name"] == "Hardware"
+        assert row["category_color"] == "#ff0000"
+        assert "category_used" not in row
+        assert "category_used_by" not in row
+        assert "42" not in str(result.data)
+
+
+async def test_categories_are_the_only_unscoped_read_besides_health(tmp_path: Path) -> None:
+    from miautrix_itflow_mcp.models import UNSCOPED_READS
+
+    assert {ToolName.ITFLOW_HEALTH, ToolName.LIST_CATEGORIES} == UNSCOPED_READS
+
+
+async def test_a_category_kind_narrows_the_listing(tmp_path: Path) -> None:
+    async with ToolKit(tmp_path, role=Role.READER, scopes={"client_ids": [17]}) as kit:
+        kit.fake.seed_category(category_name="Hardware", category_type="Ticket")
+        kit.fake.seed_category(category_name="How-to", category_type="kb")
+
+        tickets = await kit.call("list_categories", kind="Ticket")
+        assert [row["category_name"] for row in tickets.data["items"]] == ["Hardware"]
+
+        every = await kit.call("list_categories")
+        assert len(every.data["items"]) == 2

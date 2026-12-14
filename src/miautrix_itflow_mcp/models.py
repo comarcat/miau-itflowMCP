@@ -29,7 +29,7 @@ ROLE_RANK: Mapping[Role, int] = MappingProxyType(
 
 
 class ToolName(StrEnum):
-    """The 35 MCP tools. Values are the public tool names."""
+    """The 37 MCP tools. Values are the public tool names."""
 
     ITFLOW_HEALTH = "itflow_health"
     LIST_CLIENTS = "list_clients"
@@ -65,6 +65,8 @@ class ToolName(StrEnum):
     LIST_CONTACTS = "list_contacts"
     LIST_ASSETS = "list_assets"
     LIST_SOFTWARE = "list_software"
+    LIST_KB_ARTICLES = "list_kb_articles"
+    LIST_CATEGORIES = "list_categories"
     LIST_CREDENTIALS = "list_credentials"
     CREATE_CREDENTIAL = "create_credential"
     UPDATE_CREDENTIAL = "update_credential"
@@ -103,6 +105,19 @@ MUTATIONS: frozenset[ToolName] = frozenset(MUTATION_MIN_ROLE)
 
 READ_TOOLS: frozenset[ToolName] = frozenset(ToolName) - MUTATIONS
 """Tools that never write."""
+
+UNSCOPED_READS: frozenset[ToolName] = frozenset({ToolName.ITFLOW_HEALTH, ToolName.LIST_CATEGORIES})
+"""The only tools allowed to answer without naming a scope.
+
+A read is unscoped when **no client's data is involved at all**, not merely when the
+scope would be inconvenient to work out. Two qualify: ``itflow_health`` reports on this
+server and its link to ITFlow, and ``list_categories`` returns the picker values an
+administrator typed into Admin > Lists -- names, kinds and colours, with the per-client
+usage counts dropped, because a count of how many records a client has is that client's
+data. Everything else declares a scope and is filtered by the runner. The runner treats
+an unscoped answer from any other tool as an internal error, so a tool cannot acquire
+this by accident.
+"""
 
 
 def _tools_for(role: Role) -> frozenset[ToolName]:

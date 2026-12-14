@@ -128,7 +128,7 @@ igual sobre un modelo que dejara pasar la fila entera.
 
 | | |
 |---|---|
-| Herramientas | `list_contacts`, `list_assets`, `list_software`. **35 herramientas** desde aquí, 19 de escritura |
+| Herramientas | `list_contacts`, `list_assets`, `list_software`, `list_kb_articles`, `list_categories` |
 | Rol | Lector, como toda lectura: no hay entrada en `MUTATION_MIN_ROLE` |
 | Alcance | Por fila y por cliente. El filtro lo hace el runner, nunca la herramienta, para que una herramienta no pueda olvidarse |
 | Oculto frente a inexistente | Una fila fuera de alcance responde exactamente igual que una que no existe |
@@ -141,11 +141,28 @@ llamante recibía «The read could not be completed.», que no nombra nada (ERR-
 contrato que exige una entrada por cada miembro de `ReadEndpoint`, así que el próximo endpoint
 falla en una prueba que lo nombra.
 
-**Pendiente de este paso.** Artículos de conocimiento (`kb_articles`) y categorías quedan para el
-siguiente commit, y no por falta de tiempo: un artículo **no pertenece a un cliente**, se comparte
-con varios o con todos, y una categoría no pertenece a ninguno. El runner solo acepta una lectura
-sin alcance de `itflow_health`, así que exponer categorías exige decidir antes si se amplía esa
-excepción o si se les da un alcance artificial. Eso es una decisión de diseño, no una tarea.
+### Conocimiento y clasificación, la parte que exigía decidir algo
+
+Un artículo de conocimiento **no pertenece a un cliente**: se comparte con todos, con algunos o con
+ninguno. Una categoría no pertenece a ninguno. Eso obligaba a decidir, no solo a programar.
+
+**Artículos.** `list_kb_articles` recibe el cliente para el que se lee el conocimiento y acota la
+fila a ese cliente. ITFlow filtra con ese mismo valor: dado un cliente devuelve solo sus artículos
+publicados, visibles para clientes o públicos, y **nunca los de solo agentes**
+(`functions/kb.php:98`). Sin cliente, lo que vuelve es conocimiento interno, y se acota al cliente
+`0`, que es como este proyecto modela lo interno desde `create_document`. Una identidad sin alcance
+sobre el `0` no ve conocimiento interno. El texto completo solo vuelve con `kb_article_id`, igual
+que en los documentos, y `kb_article_public_url` **no vuelve nunca**: es un enlace de cara al
+cliente.
+
+**Categorías.** `list_categories` es la **segunda y última** lectura sin alcance, junto a
+`itflow_health`. El runner ya no nombra a `itflow_health` en un `if`: lee `models.UNSCOPED_READS`,
+que es una lista cerrada con su criterio escrito —no hay dato de ningún cliente involucrado, no es
+que el alcance resulte incómodo de calcular—. Y por eso la entidad **descarta** `category_used` y
+`category_used_by`: un recuento de cuántos registros tienen una categoría es un recuento de los
+registros de un cliente, y esta es la única lectura sin alcance que lo filtre.
+
+Son **37 herramientas** desde aquí, 19 de escritura.
 
 ---
 

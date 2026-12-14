@@ -622,6 +622,8 @@ _PRIMARY_KEYS = {
     ReadEndpoint.CONTACTS: "contact_id",
     ReadEndpoint.ASSETS: "asset_id",
     ReadEndpoint.SOFTWARE: "software_id",
+    ReadEndpoint.KB_ARTICLES: "kb_article_id",
+    ReadEndpoint.CATEGORIES: "category_id",
 }
 """The id column each read endpoint paginates on, used by ``read_all`` to detect a page
 it has already seen. **Every** member of ``ReadEndpoint`` must appear here: a missing

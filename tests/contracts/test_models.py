@@ -28,17 +28,18 @@ EXECUTOR_TOOLS = {
 }
 
 
-def test_there_are_exactly_35_tools() -> None:
+def test_there_are_exactly_37_tools() -> None:
     """The count is asserted on purpose: adding a tool is never incidental.
 
     Thirty-two after 1.8 added ``get_project_wbs``, ``archive_project`` and
     ``unarchive_project``; thirty-five after 1.9 step 1 added ``list_contacts``,
-    ``list_assets`` and ``list_software``. The second line matters more than the first:
+    ``list_assets`` and ``list_software``, and thirty-seven once it added
+    ``list_kb_articles`` and ``list_categories``. The second line matters more than the first:
     two tools with the same public name would shadow each other in a client's listing
     with no error anywhere.
     """
-    assert len(ToolName) == 35
-    assert len({t.value for t in ToolName}) == 35
+    assert len(ToolName) == 37
+    assert len({t.value for t in ToolName}) == 37
 
 
 def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:

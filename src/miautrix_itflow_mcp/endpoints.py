@@ -28,6 +28,10 @@ class ReadEndpoint(StrEnum):
     CONTACTS = "contacts/read.php"
     ASSETS = "assets/read.php"
     SOFTWARE = "software/read.php"
+    # 1.9. Knowledge an agent may quote, and the picker values that classify a ticket.
+    # Categories are read-only in ITFlow itself: they are created in Admin > Lists.
+    KB_ARTICLES = "kb_articles/read.php"
+    CATEGORIES = "categories/read.php"
 
 
 class WriteEndpoint(StrEnum):

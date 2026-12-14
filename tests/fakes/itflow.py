@@ -38,6 +38,8 @@ TABLES = {
     ReadEndpoint.CONTACTS: "contacts",
     ReadEndpoint.ASSETS: "assets",
     ReadEndpoint.SOFTWARE: "software",
+    ReadEndpoint.KB_ARTICLES: "kb_articles",
+    ReadEndpoint.CATEGORIES: "categories",
 }
 KEYS = {
     "clients": "client_id",
@@ -54,6 +56,8 @@ KEYS = {
     "ticket_ccs": "ticket_cc_id",
     "assets": "asset_id",
     "software": "software_id",
+    "kb_articles": "kb_article_id",
+    "categories": "category_id",
 }
 SCOPE = {
     "clients": "client_id",
@@ -276,6 +280,12 @@ class FakeITFlow:
 
     def seed_document(self, **values: Any) -> dict[str, Any]:
         return self.seed("documents", **values)
+
+    def seed_kb_article(self, **values: Any) -> dict[str, Any]:
+        return self.seed("kb_articles", **values)
+
+    def seed_category(self, **values: Any) -> dict[str, Any]:
+        return self.seed("categories", **values)
 
     def seed_asset(self, **values: Any) -> dict[str, Any]:
         return self.seed("assets", **values)
@@ -686,6 +696,53 @@ class FakeITFlow:
                     rows = [r for r in rows if r.get("ticket_reply_type") == reply_type]
             if not _intval(p.get("include_archived", 0)):
                 rows = [r for r in rows if not r.get("ticket_reply_archived_at")]
+        if table == "kb_articles":
+            # functions/kb.php:98 kbClientSql: given a client, ITFlow returns only its
+            # published, client-visible or public articles, and never an agents-only one.
+            if not _intval(p.get("archived", 0)):
+                rows = [r for r in rows if not r.get("kb_article_archived_at")]
+            if "client_id" in p:
+                cid = _intval(p["client_id"])
+                rows = [
+                    r
+                    for r in rows
+                    if r.get("kb_article_published_at")
+                    and (
+                        r.get("kb_article_visibility") == "public"
+                        or (
+                            r.get("kb_article_visibility") == "clients"
+                            and (
+                                _intval(r.get("kb_article_all_clients", 0))
+                                or cid in [_intval(c) for c in r.get("kb_article_client_ids", [])]
+                            )
+                        )
+                    )
+                ]
+            if "category_id" in p:
+                cat = _intval(p["category_id"])
+                rows = [r for r in rows if _intval(r.get("kb_article_category_id", 0)) == cat]
+            if "q" in p:
+                needle = str(p["q"]).casefold()
+                rows = [
+                    r
+                    for r in rows
+                    if needle
+                    in " ".join(
+                        str(r.get(field) or "")
+                        for field in (
+                            "kb_article_title",
+                            "kb_article_summary",
+                            "kb_article_markdown",
+                            "kb_article_content",
+                        )
+                    ).casefold()
+                ]
+        if table == "categories":
+            if not _intval(p.get("archived", 0)):
+                rows = [r for r in rows if not r.get("category_archived_at")]
+            if "kind" in p:
+                kind = str(p["kind"]).casefold()
+                rows = [r for r in rows if str(r.get("category_type", "")).casefold() == kind]
         if table in {"contacts", "assets", "software"} and not _intval(p.get("archived", 0)):
             archived = {
                 "contacts": "contact_archived_at",

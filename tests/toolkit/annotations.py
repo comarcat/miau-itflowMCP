@@ -42,6 +42,8 @@ EXPECTED_DESTRUCTIVE: dict[str, bool] = {
     "list_contacts": False,
     "list_assets": False,
     "list_software": False,
+    "list_kb_articles": False,
+    "list_categories": False,
     "create_credential": False,
     "update_credential": True,
 }

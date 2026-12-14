@@ -18,6 +18,7 @@ from .errors import AppError, ErrorCode, UpstreamRejected, UpstreamUncertain
 from .models import (
     MAX_WARNING_LENGTH,
     MAX_WARNINGS,
+    UNSCOPED_READS,
     Identity,
     Scope,
     ToolName,
@@ -139,7 +140,7 @@ class OperationRunner:
                     },
                     warnings=_clean(outcome.warnings),
                 )
-            elif tool is ToolName.ITFLOW_HEALTH:
+            elif tool in UNSCOPED_READS:
                 result = ToolResult(
                     ok=True,
                     entity_type=outcome.entity_type,
