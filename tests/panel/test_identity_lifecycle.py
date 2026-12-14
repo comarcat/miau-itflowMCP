@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -195,19 +196,26 @@ async def test_the_rotated_token_is_never_written_to_the_audit(tmp_path: Path) -
         joined = " ".join(rows)
         assert "identity.token_rotated" in joined
         assert token not in joined
-        # Same coincidence as in G07, and this test proved it is not theoretical: it
-        # passed alone and failed in the full run. The audit carries the 32-hex agent id,
-        # which contains any given two-digit pair about one time in nine, and the length
-        # check looks for exactly such a pair. The id comes from its own
-        # secrets.token_bytes(16) and cannot encode the token's length, so it is excluded
-        # before searching rather than the check being softened.
-        agent_id = await admin.database.admin_read(
-            lambda db: db.execute("SELECT agent_id FROM identities WHERE name='quiet'").fetchone()[
-                0
-            ]
+        # The length check looks for a two-digit number, so it cannot be run over the
+        # whole audit text: since 1.7 the detail carries the 32-hex agent id and, after
+        # the expiry work, an ISO timestamp, and either contains any given pair by chance
+        # (the timestamp does whenever the clock's seconds match). Both are machine-made
+        # from their own sources and cannot encode a token's length. So the check is run
+        # on what is left after dropping them, and it is made stronger instead of weaker:
+        # the detail's keys must be exactly the expected set, which is what actually rules
+        # out a field carrying anything token-derived.
+        detail = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT detail_json FROM admin_audit WHERE action='identity.token_rotated'"
+            ).fetchone()[0]
         )
-        assert agent_id and len(agent_id) == 32
-        assert str(len(token)) not in joined.replace(agent_id, "")
+        recorded = json.loads(detail)
+        assert set(recorded) == {"name", "agent_id", "expires_at"}
+        assert len(recorded["agent_id"]) == 32
+        remainder = json.dumps(
+            {key: value for key, value in recorded.items() if key not in {"agent_id", "expires_at"}}
+        )
+        assert str(len(token)) not in remainder
         # And a later read of the identity must not hand it back either.
         listing = await client.get("/api/identities", headers=headers)
         assert token not in listing.text

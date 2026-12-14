@@ -31,6 +31,7 @@ import threading
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -86,7 +87,16 @@ _ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:*]+$")
 _STATUS_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _AGENT_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _IDENTITY_KEYS = frozenset(
-    {"name", "role", "token_sha256", "client_ids", "project_ids", "ticket_ids", "agent_id"}
+    {
+        "name",
+        "role",
+        "token_sha256",
+        "client_ids",
+        "project_ids",
+        "ticket_ids",
+        "agent_id",
+        "expires_at",
+    }
 )
 
 
@@ -121,6 +131,28 @@ class Secret:
 
     def __reduce__(self) -> Any:
         raise TypeError("Secret cannot be pickled")
+
+
+DEFAULT_TOKEN_DAYS = 90
+"""Days a freshly minted bearer token lasts when the operator names no other term.
+
+The owner set this: ninety days by default, the operator may choose more or less, and
+"never" is a deliberate, warned-about choice rather than the path of least resistance.
+"""
+
+MAX_TOKEN_DAYS = 3650
+"""Upper bound on a chosen term. Past ten years a number is a typo, not an intention."""
+
+
+def expiry_from_days(days: int | None) -> str | None:
+    """Turn a term in days into the stored instant, or None for a token that never expires.
+
+    None is not "unset" here: it is the recorded decision that this token has no deadline,
+    which is why the panel makes the operator confirm a warning before it can send one.
+    """
+    if days is None:
+        return None
+    return (datetime.now(UTC) + timedelta(days=days)).isoformat()
 
 
 def hash_token(token: str) -> str:
@@ -374,6 +406,18 @@ def validate_identity_mapping(
             problems.add(f"{label}: 'agent_id' must be 32 hexadecimal characters.")
             ok = False
 
+        expires_at = entry.get("expires_at")
+        if expires_at is not None:
+            if not isinstance(expires_at, str):
+                problems.add(f"{label}: 'expires_at' must be an ISO-8601 instant.")
+                ok = False
+            else:
+                try:
+                    datetime.fromisoformat(expires_at)
+                except ValueError:
+                    problems.add(f"{label}: 'expires_at' must be an ISO-8601 instant.")
+                    ok = False
+
         sets: dict[str, frozenset[int] | None] = {}
         for key, minimum, required in (
             ("client_ids", 0, True),
@@ -412,6 +456,7 @@ def validate_identity_mapping(
                     project_ids=sets["project_ids"],
                     ticket_ids=sets["ticket_ids"],
                     agent_id=None if agent_id is None else str(agent_id).lower(),
+                    expires_at=None if expires_at is None else str(expires_at),
                 )
             )
             credentials.append(TokenCredential(name, token_hash.lower()))

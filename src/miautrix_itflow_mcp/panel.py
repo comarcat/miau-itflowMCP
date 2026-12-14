@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import ssl
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.resources import files
@@ -22,7 +23,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from .config import ConfigError, validate_identity_mapping
+from .config import (
+    DEFAULT_TOKEN_DAYS,
+    MAX_TOKEN_DAYS,
+    ConfigError,
+    validate_identity_mapping,
+)
 
 if TYPE_CHECKING:
     from .storage.admin import AdminStorage
@@ -86,6 +92,37 @@ def _verify_unknown_password(password: str) -> bool:
         maxmem=64 * 1024 * 1024,
     )
     return hmac.compare_digest(actual, secrets.token_bytes(64))
+
+
+def _expiry_days(body: Mapping[str, object]) -> int | None:
+    """Read the requested token term from a request body (I06).
+
+    Three answers are possible and all three are explicit. Absent means the owner's
+    default of ninety days. A number means that many days. ``never_expires: true`` means
+    no deadline at all, and only that spelling will do: a client cannot ask for a token
+    that never expires by sending a blank field, a zero or a null, because each of those
+    is what a broken form sends. The panel pairs the flag with a warning the operator has
+    to confirm, so a token without a deadline is always somebody's decision.
+
+    Raises ValueError on anything else, which the routes turn into a 400.
+    """
+    if body.get("never_expires") is True:
+        if body.get("expires_in_days") is not None:
+            # A term and "never" together is a contradiction, most likely a form that
+            # kept a stale value. Refusing is safer than picking one of the two.
+            raise ValueError("A term and never_expires cannot both be given.")
+        return None
+    if "never_expires" in body and body["never_expires"] not in (False, None):
+        raise ValueError("never_expires must be a boolean.")
+    raw = body.get("expires_in_days")
+    if raw is None:
+        return DEFAULT_TOKEN_DAYS
+    # bool is an int in Python; True would silently mean "one day".
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError("expires_in_days must be a whole number of days.")
+    if not 1 <= raw <= MAX_TOKEN_DAYS:
+        raise ValueError(f"expires_in_days must be between 1 and {MAX_TOKEN_DAYS}.")
+    return raw
 
 
 @dataclass(slots=True)
@@ -756,7 +793,7 @@ class Panel:
                     dict(row)
                     for row in db.execute(
                         "SELECT name,role,client_ids_json,project_ids_json,ticket_ids_json,"
-                        "enabled,agent_id FROM identities ORDER BY name"
+                        "enabled,agent_id,expires_at FROM identities ORDER BY name"
                     ).fetchall()
                 ]
             )
@@ -778,6 +815,10 @@ class Panel:
                             # quote when an agent is renamed; it is an identifier, not a
                             # secret, and it unlocks nothing on its own.
                             "agent_id": row["agent_id"] or None,
+                            # None means this token never expires: a decision the
+                            # operator had to confirm, so the panel states it plainly
+                            # instead of leaving the column blank.
+                            "expires_at": row["expires_at"] or None,
                         }
                         for row in rows
                     ]
@@ -796,6 +837,7 @@ class Panel:
                 )
                 if not isinstance(name, str) or not isinstance(role, str):
                     raise ValueError
+                expires_in_days = _expiry_days(body)
                 mapping = {
                     "identity": [
                         {
@@ -815,7 +857,14 @@ class Panel:
                 return JSONResponse({"error": "invalid request"}, status_code=400)
             try:
                 token = await self.admin.create_identity(
-                    name, role, clients, projects, tickets, session.username, source
+                    name,
+                    role,
+                    clients,
+                    projects,
+                    tickets,
+                    session.username,
+                    source,
+                    expires_in_days=expires_in_days,
                 )
             except sqlite3.IntegrityError:
                 return JSONResponse({"error": "conflict"}, status_code=409)
@@ -885,8 +934,19 @@ class Panel:
             return JSONResponse({"error": "conflict"}, status_code=409)
         async with self._configuration_lock:
             source = request.client.host if request.client else "unknown"
+            try:
+                body = await request.json()
+            except (ValueError, TypeError):
+                body = {}
+            try:
+                expires_in_days = _expiry_days(body if isinstance(body, dict) else {})
+            except ValueError:
+                return JSONResponse({"error": "invalid request"}, status_code=400)
             token = await self.admin.rotate_identity_token(
-                request.path_params["name"], session.username, source
+                request.path_params["name"],
+                session.username,
+                source,
+                expires_in_days=expires_in_days,
             )
             if token is None:
                 return JSONResponse({"error": "not found"}, status_code=404)

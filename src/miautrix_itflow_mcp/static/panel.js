@@ -54,9 +54,10 @@
         client_ids: parseIds(form.elements.client_ids.value),
         project_ids: parseOptionalIds(form.elements.project_ids.value),
         ticket_ids: parseOptionalIds(form.elements.ticket_ids.value),
+        ...readExpiry(form),
       };
-    } catch {
-      showStatus("Enter comma-separated numeric IDs.");
+    } catch (error) {
+      showStatus(error && error.expiry ? error.message : "Enter comma-separated numeric IDs.");
       return;
     }
     const response = await request("/api/identities", "POST", values);
@@ -65,6 +66,7 @@
     renderOneTimeToken(minted.token);
     form.reset();
     form.elements.client_ids.value = "0";
+    form.elements.expires_in_days.value = "90";
     const refreshed = await request("/api/identities");
     if (refreshed.ok) renderIdentities((await refreshed.json()).identities);
     showStatus("Identity created.");
@@ -217,6 +219,44 @@
     else showStatus(await responseError(response));
   }
 
+  // One place decides what the server is told about expiry, so the enrolment form and
+  // the rotate button cannot disagree about what "never" means (I06).
+  const NEVER_WARNING =
+    "Security warning: a token that never expires stays valid until somebody revokes or " +
+    "rotates it by hand. If it leaks, nothing takes it out of service on its own. " +
+    "OK to issue a token with no expiry, Cancel to keep a term.";
+
+  function readExpiry(form) {
+    const never = form.elements.never_expires && form.elements.never_expires.checked;
+    if (never) {
+      if (!confirm(NEVER_WARNING)) {
+        const error = new Error("Cancelled: the token still has an expiry.");
+        error.expiry = true;
+        throw error;
+      }
+      return { never_expires: true };
+    }
+    const raw = form.elements.expires_in_days.value.trim();
+    // Blank is not "never": it is the default, exactly as the server reads an absent field.
+    if (raw === "") return {};
+    const days = Number(raw);
+    if (!Number.isInteger(days) || days < 1 || days > 3650) {
+      const error = new Error("The term must be a whole number of days, 1 to 3650.");
+      error.expiry = true;
+      throw error;
+    }
+    return { expires_in_days: days };
+  }
+
+  function displayExpiry(identity) {
+    if (!identity.expires_at) return "Never";
+    const when = new Date(identity.expires_at);
+    if (Number.isNaN(when.getTime())) return identity.expires_at;
+    const days = Math.ceil((when.getTime() - Date.now()) / 86400000);
+    return days <= 0 ? `Expired ${when.toISOString().slice(0, 10)}`
+      : `${when.toISOString().slice(0, 10)} (${days}d)`;
+  }
+
   function renderIdentities(identities) {
     const rows = identities.map((identity) => {
       const actions = document.createElement("td");
@@ -251,10 +291,11 @@
       agent.title = identity.agent_id || "enrolled before the stable agent id existed";
       return [identity.name, agent, identity.role, JSON.stringify(identity.client_ids),
         displayCeiling(identity.project_ids), displayCeiling(identity.ticket_ids),
-        identity.enabled ? "Enabled" : "Revoked", actions];
+        identity.enabled ? "Enabled" : "Revoked", displayExpiry(identity), actions];
     });
     document.querySelector("#identities").replaceChildren(makeGrid(
-      ["Name", "Agent ID", "Role", "Client IDs", "Project IDs", "Ticket IDs", "Status", "Actions"],
+      ["Name", "Agent ID", "Role", "Client IDs", "Project IDs", "Ticket IDs", "Status",
+        "Token expires", "Actions"],
       rows,
     ));
   }
@@ -269,8 +310,20 @@
   }
 
   async function rotateIdentityToken(name) {
-    if (!confirm(`Issue a new MCP token for ${name}? The current token stops working.`)) return;
-    const response = await request(`/api/identities/${encodeURIComponent(name)}/token`, "POST", {});
+    // The term comes from the enrolment form, which is the only place it can be typed.
+    // It is read first and then named in the confirmation, so the operator sees which
+    // term they are about to apply instead of discovering it afterwards in the table.
+    let body;
+    try {
+      body = readExpiry(document.querySelector("#create-identity"));
+    } catch (error) {
+      showStatus(error.message);
+      return;
+    }
+    const term = body.never_expires ? "never expires"
+      : `expires in ${body.expires_in_days || 90} days`;
+    if (!confirm(`Issue a new MCP token for ${name} that ${term}? The current token stops working.`)) return;
+    const response = await request(`/api/identities/${encodeURIComponent(name)}/token`, "POST", body);
     if (!response.ok) { showStatus(await responseError(response)); return; }
     const rotated = await response.json();
     renderOneTimeToken(rotated.token);

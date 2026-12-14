@@ -71,8 +71,14 @@ async function run() {
     elements[id] = new Element("form", id);
     elements[id].elements = Object.fromEntries(names.map((name) => [name, new Element("input")]));
   };
-  form("create-identity", ["name", "role", "client_ids", "project_ids", "ticket_ids"]);
+  form("create-identity", ["name", "role", "client_ids", "project_ids", "ticket_ids",
+    "expires_in_days", "never_expires"]);
   elements["create-identity"].elements.client_ids.value = "0";
+  // The real page ships 90 in the term field and the checkbox clear (I06). The fake DOM
+  // has to carry both, or the enrolment path throws on a field that is not there: that
+  // is exactly how this harness failed when the term was added.
+  elements["create-identity"].elements.expires_in_days.value = "90";
+  elements["create-identity"].elements.never_expires.checked = false;
   elements["create-identity"].elements.role.value = "reader";
   form("settings-form", ["read_only", "allowed_client_ids", "allowed_project_ids", "allowed_sources", "itflow_base_url", "itflow_host_header", "itflow_api_key"]);
   form("audit-search", ["search"]);

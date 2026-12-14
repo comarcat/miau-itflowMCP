@@ -178,6 +178,51 @@ peor que no tenerla, porque enseña a ignorarla.
 **Medido, dos corridas completas seguidas:** `pytest` **1236 aprobadas, 17 omitidas** las dos
 veces; `ruff` 0 y 0 sobre 102 ficheros; `mypy --strict` 0.
 
+## 4d. Paso 3, hecho: caducidad del token (I06)
+
+**Lo que pidió el owner, literal:** «90 dias por defecto pero el usuario puede seleccionar mas o
+menos tiempo y una opcion (checkbox) de seleccionar no caducar con una advertencia de seguridad
+para confirmar la accion o cancelarlo». Está implementado así y nada más.
+
+| | |
+|---|---|
+| Esquema | `007_token_expiry.sql`: `identities.expires_at TEXT` e índice. **Las identidades que ya existen quedan en NULL**, es decir sin caducidad: caducar en una migración a cinco agentes en producción es dejarlos fuera sin avisar |
+| Defecto | `DEFAULT_TOKEN_DAYS = 90` en `config.py`, aplicado **al alta**, no en el esquema |
+| Plazo elegido | `expires_in_days`, de 1 a `MAX_TOKEN_DAYS = 3650`. Más de diez años es un dedazo, no una intención |
+| Sin caducidad | Solo con `never_expires: true`. Ni un campo vacío, ni un cero, ni un `null` valen: eso es lo que manda un formulario roto |
+| Advertencia | El checkbox abre un `confirm()` que dice qué implica y se puede **cancelar**; si se cancela, no se crea nada |
+| Rotación | `rotate_identity_token` **reinicia el reloj**. Un secreto nuevo con el plazo viejo es media rotación |
+| Pantalla | Campo «Token expires in (days)» con 90 puesto, checkbox, y columna **Token expires** con la fecha y los días que quedan, o «Never» |
+| Enforcement | `identity_has_expired()` en `identity.py`, aplicado en `TokenAuthenticator.authenticate` y en el `current` de los dos proveedores |
+
+**El motivo de rechazo es propio: «Authentication has expired.», no «is invalid.».** Es una
+enumeración mínima a cambio de que un agente pueda distinguir «rota tu token» de «tu token está
+mal». ERR-063 y ERR-064 costaron un día cada uno justamente porque el mensaje culpaba a lo que no
+era.
+
+**Una fecha ilegible cuenta como caducada.** Fallar cerrado: un plazo que nadie puede interpretar
+no es permiso para seguir trabajando.
+
+**Un error que cometí y conviene que quede:** la edición que añadía `expires_at` a la auditoría
+cayó en `reinstate_identity` en vez de en `rotate_identity_token`, porque las dos funciones tenían
+el mismo trozo de JSON. Habría sido un `NameError` en la primera reinstalación. Lo vi al releer la
+numeración de líneas, no por una prueba.
+
+**La comprobación de longitud del token, ahora estructural.** En el paso 2 excluí el `agent_id`
+antes de buscar el número de dos cifras. Con la caducidad el detalle de auditoría lleva además una
+marca ISO, y una marca ISO contiene cualquier pareja de dígitos cada vez que coinciden los
+segundos: la misma prueba volvió a fallar, esta vez por el reloj. **Parchear la exclusión una
+tercera vez era tratar el síntoma.** Las tres comprobaciones pasan ahora a exigir que las claves
+del detalle sean exactamente las esperadas y a buscar la longitud solo en lo que queda al quitar el
+id y la fecha. Es más fuerte que antes, no más blanda: lo que de verdad descarta una fuga es que no
+haya ningún campo de más.
+
+**Medido, dos corridas completas seguidas:** `pytest` **1258 aprobadas, 17 omitidas** las dos veces, incluidas las 9 en navegador real; `ruff check` 0 y `ruff format` sin cambios sobre 103 ficheros; `mypy --strict` 0.
+
+**El arnés de DOM falso volvió a quedarse corto, y era previsible:** al añadir dos campos al
+formulario, el alta reventaba al leer un campo que el arnés no tenía. Lo arreglé añadiéndolos, pero
+queda dicho otra vez que ese arnés solo comprueba lo que alguien se acuerda de declararle.
+
 ## 5. Lo que necesito del owner para empezar
 
 | | Pregunta | Bloquea |

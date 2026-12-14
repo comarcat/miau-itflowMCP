@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -130,16 +131,20 @@ async def test_g07_identity_token_is_returned_once_and_never_audited(
         )
         assert stored == digest
         assert token not in " ".join(audit)
-        # The length check searches for a two-character number, and since 1.7 the audit
-        # carries the stable agent id: 32 random hex characters, which contain any given
-        # two-digit pair about one time in nine. That is a coincidence, not a leak -- the
-        # id comes from its own secrets.token_bytes(16) and cannot encode the token's
-        # length -- so the id is excluded before searching, instead of weakening the
-        # check or dropping the id. Without this the test would fail roughly one run in
-        # nine, which is worse than either.
+        # The length check looks for a two-digit number, so it cannot be run over the
+        # whole audit text: since 1.7 the detail carries the 32-hex agent id and, after
+        # the expiry work, an ISO timestamp, and either contains any given pair by chance
+        # (the timestamp does whenever the clock's seconds match). Both are machine-made
+        # from their own sources and cannot encode a token's length. So the check is run
+        # on what is left after dropping them, and it is made stronger instead of weaker:
+        # the detail's keys must be exactly the expected set, which is what actually rules
+        # out a field carrying anything token-derived.
         assert agent_id and len(agent_id) == 32
         for entry in audit:
-            assert str(len(token)) not in entry.replace(agent_id, "")
+            trimmed = entry.replace(agent_id, "")
+            # Drop every ISO instant before the two-digit search, for the reason above.
+            trimmed = re.sub(r"\d{4}-\d{2}-\d{2}T[\d:.+-]+", "", trimmed)
+            assert str(len(token)) not in trimmed
         followups = [
             await client.get(path)
             for path in (

@@ -139,6 +139,15 @@ class Identity:
     client_ids: frozenset[int]
     project_ids: frozenset[int] | None = None
     ticket_ids: frozenset[int] | None = None
+    expires_at: str | None = None
+    """ISO-8601 instant after which the bearer token stops working, or None for never.
+
+    ``None`` is deliberately the *schema* default so migration 007 could add the column,
+    and it means "never expires". The 90-day default the owner chose is applied where an
+    identity is enrolled, not here: a value missing from an old row means never, and
+    silently expiring agents that were enrolled before expiry existed would be a
+    migration that locks people out.
+    """
     agent_id: str | None = None
     """Opaque, immutable identifier assigned at enrolment (migration 006).
 

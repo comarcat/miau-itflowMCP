@@ -367,3 +367,88 @@ async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) 
         assert first_token not in await page.content()
         assert second_token not in await page.content()
         assert page.console_errors == []
+
+
+async def test_the_never_expires_checkbox_warns_and_can_be_cancelled(tmp_path: Path) -> None:
+    """I06 through the real page: the warning is a gate, and Cancel really cancels.
+
+    The owner asked for the checkbox to carry a security warning that can be confirmed or
+    cancelled. A warning nobody can refuse is decoration, so the cancel path is the half
+    worth proving: the identity must not be created at all.
+    """
+    async with _served_panel(tmp_path) as (origin, admin), _browser_page(origin) as page:
+        await _sign_in(page)
+        await page.wait_for_selector("#identities table", timeout=10_000)
+
+        # The default term is on the form before anybody types anything.
+        assert await page.input_value('#create-identity input[name="expires_in_days"]') == "90"
+
+        await page.fill('#create-identity input[name="name"]', "never-cancelled")
+        await page.fill('#create-identity input[name="client_ids"]', "0")
+        # Ticking "never" makes the checkbox win outright: the term field is not even
+        # read, so a stale 90 in it cannot turn into a contradiction the server refuses.
+        await page.check('#create-identity input[name="never_expires"]')
+
+        seen: list[str] = []
+        pending: list[asyncio.Task[None]] = []
+
+        def refuse(dialog: Any) -> None:
+            seen.append(dialog.message)
+            # The async API returns a coroutine; it has to be scheduled or the dialog
+            # stays open and the click never completes. The task is kept so it cannot be
+            # collected before it runs.
+            pending.append(asyncio.ensure_future(dialog.dismiss()))
+
+        page.once("dialog", refuse)
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_function(
+            "() => document.querySelector('#status') && !document.querySelector('#status').hidden",
+            timeout=10_000,
+        )
+        assert seen and "never expires" in seen[0]
+        assert "revoke" in seen[0].lower(), seen[0]
+        created = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT count(*) FROM identities WHERE name='never-cancelled'"
+            ).fetchone()[0]
+        )
+        assert created == 0, "cancelling the warning still enrolled the agent"
+
+        # Confirming the same warning does create it, with no deadline at all.
+        await page.fill('#create-identity input[name="name"]', "never-confirmed")
+        await page.fill('#create-identity input[name="client_ids"]', "0")
+        await page.check('#create-identity input[name="never_expires"]')
+        page.once("dialog", lambda dialog: pending.append(asyncio.ensure_future(dialog.accept())))
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
+        await page.click("#close-token")
+
+        stored = await admin.database.admin_read(
+            lambda db: db.execute(
+                "SELECT expires_at FROM identities WHERE name='never-confirmed'"
+            ).fetchone()[0]
+        )
+        assert stored is None
+        row = page.locator("#identities tbody tr", has_text="never-confirmed")
+        await row.wait_for(timeout=10_000)
+        assert "Never" in await row.inner_text()
+        assert page.console_errors == []
+
+
+async def test_a_chosen_term_shows_as_a_date_on_the_row(tmp_path: Path) -> None:
+    """The table has to say when a token dies, or the expiry is invisible until it bites."""
+    async with _served_panel(tmp_path) as (origin, _admin), _browser_page(origin) as page:
+        await _sign_in(page)
+        await page.wait_for_selector("#identities table", timeout=10_000)
+        await page.fill('#create-identity input[name="name"]', "short-lived")
+        await page.fill('#create-identity input[name="client_ids"]', "0")
+        await page.fill('#create-identity input[name="expires_in_days"]', "5")
+        await page.click("#create-identity button[type=submit]")
+        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
+        await page.click("#close-token")
+
+        row = page.locator("#identities tbody tr", has_text="short-lived")
+        await row.wait_for(timeout=10_000)
+        text = await row.inner_text()
+        assert "(5d)" in text or "(4d)" in text, text
+        assert page.console_errors == []

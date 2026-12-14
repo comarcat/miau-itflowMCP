@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ..config import (
+    DEFAULT_TOKEN_DAYS,
     ConfigError,
     Settings,
     SettingsSnapshot,
@@ -323,7 +324,8 @@ class AdminStorage:
         rows = await self.database.admin_read(
             lambda db: db.execute(
                 "SELECT name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id FROM identities WHERE enabled=1 ORDER BY name"
+                "ticket_ids_json,agent_id,expires_at FROM identities WHERE enabled=1 "
+                "ORDER BY name"
             ).fetchall()
         )
         return {
@@ -336,6 +338,7 @@ class AdminStorage:
                     **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
                     **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
                     **({} if not row[6] else {"agent_id": row[6]}),
+                    **({} if not row[7] else {"expires_at": row[7]}),
                 }
                 for row in rows
             ]
@@ -378,7 +381,8 @@ class AdminStorage:
             ).fetchall()
             identity_rows = db.execute(
                 "SELECT name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id FROM identities WHERE enabled=1 ORDER BY name"
+                "ticket_ids_json,agent_id,expires_at FROM identities WHERE enabled=1 "
+                "ORDER BY name"
             ).fetchall()
             secret_rows = db.execute(
                 "SELECT key,identity_name,algorithm,version,key_id,nonce,ciphertext "
@@ -406,6 +410,7 @@ class AdminStorage:
                     **({} if row[4] is None else {"project_ids": json.loads(row[4])}),
                     **({} if row[5] is None else {"ticket_ids": json.loads(row[5])}),
                     **({} if not row[6] else {"agent_id": row[6]}),
+                    **({} if not row[7] else {"expires_at": row[7]}),
                 }
                 for row in identity_rows
             ]
@@ -831,9 +836,11 @@ class AdminStorage:
         ticket_ids: list[int] | None,
         actor: str,
         source: str,
+        *,
+        expires_in_days: int | None = DEFAULT_TOKEN_DAYS,
     ) -> str:
         """Create an identity and atomically store only its token fingerprint."""
-        from ..config import hash_token
+        from ..config import expiry_from_days, hash_token
 
         token = secrets.token_urlsafe(32)
         digest = hash_token(token)
@@ -841,11 +848,12 @@ class AdminStorage:
         # so an identity can never exist without one.
         agent_id = secrets.token_bytes(16).hex()
         timestamp = datetime.now(UTC).isoformat()
+        expires_at = expiry_from_days(expires_in_days)
 
         def write(db: sqlite3.Connection) -> None:
             db.execute(
                 "INSERT INTO identities(name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id) VALUES(?,?,?,?,?,?,?)",
+                "ticket_ids_json,agent_id,expires_at) VALUES(?,?,?,?,?,?,?,?)",
                 (
                     name,
                     role,
@@ -854,6 +862,7 @@ class AdminStorage:
                     None if project_ids is None else json.dumps(project_ids),
                     None if ticket_ids is None else json.dumps(ticket_ids),
                     agent_id,
+                    expires_at,
                 ),
             )
             db.execute(
@@ -865,7 +874,12 @@ class AdminStorage:
                     "identity.created",
                     source,
                     json.dumps(
-                        {"name": name, "role": role, "agent_id": agent_id},
+                        {
+                            "name": name,
+                            "role": role,
+                            "agent_id": agent_id,
+                            "expires_at": expires_at,
+                        },
                         separators=(",", ":"),
                     ),
                 ),
@@ -936,7 +950,14 @@ class AdminStorage:
 
         return await self.database.admin_write(write)
 
-    async def rotate_identity_token(self, name: str, actor: str, source: str) -> str | None:
+    async def rotate_identity_token(
+        self,
+        name: str,
+        actor: str,
+        source: str,
+        *,
+        expires_in_days: int | None = DEFAULT_TOKEN_DAYS,
+    ) -> str | None:
         """Issue a new bearer token for an identity, keeping everything else (I04).
 
         What the panel could rotate until now was the per-identity **ITFlow API key**,
@@ -944,21 +965,27 @@ class AdminStorage:
         replaced at all: the only way out was to revoke and enrol again under another
         name, losing the agent's audit history to a routine credential rotation.
 
-        Only ``token_sha256`` changes. The name, the role, every scope and above all the
+        Only ``token_sha256`` and ``expires_at`` change. The name, the role, every scope and
+        above all the
         stable ``agent_id`` stay as they were, so the rotation is invisible to anything
         that identifies the agent, and the old token stops working at the next reload.
 
         Returns the new token, or None when there is no such identity. The token is never
         written to the audit, not even its length.
         """
-        from ..config import hash_token
+        from ..config import expiry_from_days, hash_token
 
         token = secrets.token_urlsafe(32)
         digest = hash_token(token)
         timestamp = datetime.now(UTC).isoformat()
+        # A new secret on the old deadline is half a rotation: the clock restarts with it.
+        expires_at = expiry_from_days(expires_in_days)
 
         def write(db: sqlite3.Connection) -> bool:
-            cursor = db.execute("UPDATE identities SET token_sha256=? WHERE name=?", (digest, name))
+            cursor = db.execute(
+                "UPDATE identities SET token_sha256=?,expires_at=? WHERE name=?",
+                (digest, expires_at, name),
+            )
             if cursor.rowcount != 1:
                 return False
             row = db.execute("SELECT agent_id FROM identities WHERE name=?", (name,)).fetchone()
@@ -971,7 +998,11 @@ class AdminStorage:
                     "identity.token_rotated",
                     source,
                     json.dumps(
-                        {"name": name, "agent_id": None if row is None else row[0]},
+                        {
+                            "name": name,
+                            "agent_id": None if row is None else row[0],
+                            "expires_at": expires_at,
+                        },
                         separators=(",", ":"),
                     ),
                 ),

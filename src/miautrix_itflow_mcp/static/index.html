@@ -30,7 +30,12 @@
           <label>Client IDs <input name="client_ids" value="0" required></label>
           <label>Project IDs <input name="project_ids"></label>
           <label>Ticket IDs <input name="ticket_ids"></label>
+          <label>Token expires in (days)
+            <input name="expires_in_days" type="number" min="1" max="3650" value="90" inputmode="numeric">
+          </label>
+          <label><input name="never_expires" type="checkbox"> This token never expires</label>
           <p>Enter comma-separated numeric IDs. Leave project or ticket IDs blank for no identity-specific list.</p>
+          <p>Tokens last 90 days unless you choose another term. A token that never expires has to be revoked or rotated by hand to ever stop working.</p>
           <button type="submit">Create identity</button>
         </form>
         <div id="token-notice" role="alertdialog" aria-labelledby="token-title" hidden>
