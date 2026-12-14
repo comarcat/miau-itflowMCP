@@ -94,6 +94,23 @@ credenciales se responde como herramienta inexistente.
 
 ---
 
+## 4b. Visibilidad de SLA
+
+**Que falta.** ITFlow no publica ningun endpoint de SLA en `api/v1`. Medido el 2026-12-14: la tabla
+`sla_assignments` existe y la usan `admin/sla.php` y `functions/sla.php`, pero ninguna ruta de la
+API la expone. Es el mismo caso que las fases: el dato existe y no se puede leer por API.
+
+**Lo unico que el MCP si controla.** La **prioridad** del ticket (`Low`, `Medium`, `High`,
+`Urgent`), con `update_work_package`. No es un detalle cosmetico:
+`api/v1/tickets/ticket_model.php:36` dice que las asignaciones de SLA se indexan por esas cuatro
+cadenas exactas, asi que cambiar la prioridad **es** lo que mueve el SLA de un ticket.
+
+**Pasos manuales.** Consultar y configurar el SLA en `Admin > SLA` en la interfaz de ITFlow. El
+tiempo de primera respuesta se puede ver en el ticket (`ticket_first_response_at`), y una respuesta
+**publica** lo fija si estaba vacio, de modo que responder al cliente mueve la metrica.
+
+---
+
 ## 5. Lo que se hace en el panel, no por API
 
 Estas no son brechas de ITFlow sino limites deliberados de este servidor (D-60):

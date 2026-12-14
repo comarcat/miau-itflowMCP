@@ -1,0 +1,120 @@
+# Plan 1.9 — Mesa de servicio y conocimiento
+
+Versión del roadmap de producto 2.0, sección 1.9. Ticket MST-20.
+Fecha del inventario: **2026-12-14**. Autor: arquitecto.
+
+**Nada de lo que esta versión habilita se habilita sin el owner.** La capacidad central de 1.9 es
+responder públicamente a un cliente, y eso es la primera escritura de este servidor que sale hacia
+un tercero y no se puede deshacer. El inventario y los criterios se escriben ahora; el interruptor
+no se toca.
+
+---
+
+## 1. Inventario medido
+
+Medido contra el código de ITFlow en `flow.miautrix.tech` y contra este repositorio el 2026-12-14.
+No deducido del roadmap: `api/v1` se listó entero y cada grupo se abrió.
+
+### 1a. Lo que ya está construido
+
+| Entregable de 1.9 | Dónde está hoy | Estado |
+|---|---|---|
+| Ciclo de vida del ticket | `get_ticket`, `create_work_package`, `update_work_package`, `resolve_work_package` | **Hecho** |
+| Notas internas | `add_internal_note` | **Hecho** |
+| Asignaciones | `update_work_package` con `assigned_to` | **Hecho** |
+| Información de cliente | `list_clients` | **Hecho**, al nivel de metadatos |
+| Documentos de conocimiento | `list_documents`, `create_document`, `update_document` | **Hecho** para documentos de cliente |
+| Registro de tiempo | `log_work` | **Hecho** |
+| Políticas de aprobación | `request_approval`, `get_approval_status`, `task_approvals/create.php` | **Hecho** para tareas |
+| Separar contenido del cliente de instrucciones al agente | Advertencia de dato no fiable en cada herramienta de lectura, 30 pruebas de `assert_no_customer_contact` | **Hecho**, y es la base sobre la que se apoya todo lo de abajo |
+| Prioridad del ticket | `Low`, `Medium`, `High`, `Urgent` en `update_work_package` | **Hecho** |
+
+### 1b. Lo que ITFlow sí publica y este servidor no usa
+
+Cada uno existe en `api/v1` y **no está** en `ReadEndpoint` ni en `WriteEndpoint`.
+
+| Entregable | Endpoints de ITFlow | Nota |
+|---|---|---|
+| Contactos | `contacts/` con read, create, update, archive, unarchive, delete | Es el destinatario de una respuesta pública: sin esto, el agente no sabe a quién escribe |
+| Activos | `assets/` completo, más `asset_interfaces/`, `asset_notes/` | Un ticket de soporte casi siempre habla de un activo |
+| Software | `software/` completo, más `software_keys/`, `seats.php`, `renew.php` | |
+| Base de conocimiento | `kb_articles/` con read, create, update, archive, unarchive, delete | **Distinto de `documents/`**: los documentos son del cliente, los artículos son conocimiento propio |
+| Clasificación | `categories/read.php`, de solo lectura por diseño de ITFlow, con `kind=Ticket` y `kind=kb` | Las categorías se crean en Admin > Lists; aquí solo se leen, y eso basta para clasificar |
+| Personas en copia | `ticket_ccs/` | Importa para una respuesta pública: define cuántos correos salen |
+| Etiquetas | `tags/` | |
+| Respuestas públicas (lectura) | `ticket_replies/read.php` | Ya está en `ReadEndpoint`; `get_ticket` **descarta** lo que no es interno (`tools/tickets.py:443`) |
+| Respuestas públicas (envío) | `ticket_replies/create.php` con `ticket_reply_type=Public` | Ya está en `WriteEndpoint`; el servidor fuerza `"Internal"` en nueve sitios |
+| Cerrar y reabrir un ticket | `tickets/close.php`, `tickets/reopen.php` | Fuera por D-62: cerrar es del owner. Igual que en proyectos |
+
+### 1c. Lo que ITFlow no publica
+
+| Entregable | Medición | Consecuencia |
+|---|---|---|
+| **Visibilidad de SLA** | No hay endpoint de SLA en `api/v1`. La tabla `sla_assignments` existe y la usan `admin/sla.php` y `functions/sla.php`, y `tickets/ticket_model.php:36` depende de que la prioridad sea una de las cuatro cadenas exactas porque **el SLA se indexa por ellas** | Es el mismo caso que las fases: el dato existe y la API no lo expone. Entra en `docs/MANUAL-STEPS.md`, no en una tabla paralela |
+| **Límites de ritmo por ticket o cliente** | No existe en ITFlow, ni podría: es una política de **este** servidor | Hay que construirla aquí, con su propio almacenamiento y su propia auditoría |
+| **Firma de divulgación del agente** | No existe. Hoy lo más cercano es el `MCP-REF` que el servidor añade al detalle | Hay que decidir el texto y dónde va. En una respuesta pública **no es decorativo**: es lo que le dice al cliente que habló con una máquina |
+
+### 1d. Lo que está decidido y sin construir
+
+`docs/PUBLIC-REPLIES-DESIGN.md`, del 2026-12-12, ya recoge las decisiones del owner: el agente
+envía **de forma autónoma**, sin liberación humana; puede leer las respuestas públicas con una
+bandera explícita; y va después de las credenciales. El documento mide también lo que pasa al
+enviar: `ticket_replies/create.php` llama a `ticketMailReply(...)`, el mismo camino que un agente
+humano desde la interfaz, y fija `ticket_first_response_at` si estaba vacío, **moviendo métricas de
+SLA**. El SMTP está configurado y operativo.
+
+Ese diseño se escribió para 1.4 y no se implementó. 1.9 es donde el roadmap lo coloca.
+
+---
+
+## 2. Lo que hay que preguntarle al owner antes de escribir código
+
+Estas no son preguntas de cortesía: cada una cambia qué se construye.
+
+1. **¿Responde el agente a tickets que no abrió él?** El roadmap lo marca explícitamente como
+   decisión previa a habilitar nada. Un agente que solo responde a lo que abrió es casi inútil en
+   una mesa de servicio; uno que responde a cualquier ticket de su cliente puede contestar a algo
+   que no entiende.
+2. **¿Sigue en pie el envío autónomo sin liberación humana?** Es lo que el owner decidió el
+   2026-12-12 para 1.4. Han pasado cinco versiones y ahora existe la caducidad de tokens, los
+   permisos por herramienta y la auditoría por agente, que es justo el aparato que hacía falta para
+   sostener esa decisión. Pregunto para confirmarla, no para reabrirla.
+3. **¿Qué dice la firma de divulgación, y va en cada respuesta?** Propuesta: una línea fija al
+   final, con el nombre de la empresa y la indicación de que la redactó un asistente supervisado.
+4. **¿Qué límite de ritmo?** Propuesta: como máximo una respuesta pública por ticket cada N
+   minutos y un tope diario por cliente, ambos configurables en el panel, con el rechazo auditado.
+5. **¿Artículos de base de conocimiento: solo lectura o también escritura?** Leerlos es
+   inofensivo. Escribirlos convierte al agente en autor de la documentación de la empresa.
+
+---
+
+## 3. Criterios de aceptación propuestos (K01–K12)
+
+| ID | Criterio | Cómo se prueba |
+|---|---|---|
+| K01 | Una respuesta pública **nunca** se envía sin que la identidad tenga el permiso explícito | El permiso por herramienta de 1.7 es el mecanismo; sin él, la herramienta no se publica |
+| K02 | El agente no puede responder fuera de su alcance de cliente | Mismo caso oculto-frente-a-inexistente que el resto |
+| K03 | Un bucle de respuestas es imposible | Límite de ritmo por ticket, y una respuesta propia no dispara otra |
+| K04 | La firma de divulgación va en **toda** respuesta pública y no se puede quitar desde el argumento | El servidor la añade, igual que el `MCP-REF` |
+| K05 | Rechazar por límite de ritmo queda auditado con el motivo | Fila de auditoría con `denied` y causa |
+| K06 | Leer una respuesta pública exige una bandera explícita | Decisión del owner del 2026-12-12 |
+| K07 | El texto del cliente sigue siendo dato no fiable, y se dice en cada lectura nueva | Misma advertencia; es la defensa contra inyección, que aquí pasa a tener consecuencia externa |
+| K08 | Contactos, activos, software y artículos se leen con el mismo filtro de cliente | Pruebas por nivel, como en el WBS |
+| K09 | Cerrar y reabrir un ticket **no** se exponen | El contrato de rutas prohibidas los nombra |
+| K10 | El panel gestiona las políticas: permiso de respuesta pública, límite y firma | Pruebas de panel y de DOM falso |
+| K11 | Ninguna lectura nueva devuelve contenido de negocio al panel | D-41 |
+| K12 | Una operación de envío con resultado desconocido **no se reintenta** | Es la regla de siempre, y aquí es la que evita un correo duplicado |
+
+---
+
+## 4. Orden propuesto
+
+1. Lecturas sin riesgo primero: contactos, activos, software, artículos de conocimiento y
+   categorías. Amplían lo que el agente entiende sin que pueda hacer daño.
+2. El aparato de política: permiso por identidad, límite de ritmo, firma, todo en el panel y
+   auditado. **Antes** de que exista la herramienta que lo usa.
+3. La respuesta pública, detrás de ese aparato y del permiso explícito.
+4. Visibilidad de SLA documentada como paso manual, con la prioridad como única palanca real.
+
+Los pasos 1, 2 y 4 no necesitan ninguna decisión nueva del owner. El paso 3 no empieza hasta que
+estén respondidas las cinco preguntas de la sección 2.
