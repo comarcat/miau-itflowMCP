@@ -158,6 +158,19 @@ async def _sign_in(page: Any, password: str = PASSWORD) -> None:
     await page.click('form[action="/login"] button')
 
 
+async def _token_digest(page: Any) -> str:
+    """Return only a browser-computed digest, never the one-time token itself."""
+    return await page.eval_on_selector(
+        "#new-token",
+        """async el => {
+          const bytes = await crypto.subtle.digest(
+            "SHA-256", new TextEncoder().encode(el.value.trim()));
+          return Array.from(new Uint8Array(bytes),
+            byte => byte.toString(16).padStart(2, "0")).join("");
+        }""",
+    )
+
+
 async def test_the_real_browser_signs_in_and_every_section_renders(tmp_path: Path) -> None:
     """G02, G03 and the 1.6.0 screens, measured in a browser instead of a fake DOM."""
     async with _served_panel(tmp_path) as (origin, _admin), _browser_page(origin) as page:
@@ -255,6 +268,20 @@ async def test_creating_an_identity_shows_its_token_once_in_the_browser(
 ) -> None:
     """G07 through the real page: the token appears once and leaves no copy behind."""
     async with _served_panel(tmp_path) as (origin, admin), _browser_page(origin) as page:
+        await page.add_init_script(
+            """window.fakeClipboardProbe = { mode: "success", wrote: false };
+            Object.defineProperty(navigator, "clipboard", {
+              configurable: true,
+              get() {
+                const probe = window.fakeClipboardProbe;
+                if (probe.mode === "absent") return undefined;
+                return { writeText: async () => {
+                  if (probe.mode === "denied") throw new Error("Clipboard denied.");
+                  probe.wrote = true;
+                } };
+              },
+            });"""
+        )
         await _sign_in(page)
         await page.wait_for_selector("#identities table", timeout=10_000)
 
@@ -263,10 +290,87 @@ async def test_creating_an_identity_shows_its_token_once_in_the_browser(
         await page.fill('#create-identity input[name="client_ids"]', "0")
         await page.click("#create-identity button[type=submit]")
 
-        await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        shown = await page.input_value("#new-token")
-        assert len(shown.strip()) >= 32, "no token was shown to the administrator"
+        await page.wait_for_function(
+            "() => document.querySelector('#status').textContent === 'Identity created.' "
+            "&& Array.from(document.querySelectorAll('#identities tbody tr'))"
+            ".some(row => row.innerText.includes('browser-made'))",
+            timeout=10_000,
+        )
+        token_facts = await page.eval_on_selector(
+            "#new-token",
+            """async el => {
+              const bytes = await crypto.subtle.digest(
+                "SHA-256", new TextEncoder().encode(el.value.trim()));
+              const sha256 = Array.from(new Uint8Array(bytes),
+                byte => byte.toString(16).padStart(2, "0")).join("");
+              return {length: el.value.trim().length,
+                markupLeak: document.documentElement.outerHTML.includes(el.value), sha256};
+            }""",
+        )
+        assert token_facts["length"] >= 32, "no token was shown to the administrator"
+        assert token_facts["markupLeak"] is False
+        geometry = await page.eval_on_selector(
+            "#token-notice",
+            "el => { const r = el.getBoundingClientRect(); return {"
+            "top: r.top, bottom: r.bottom, viewport: innerHeight, open: el.open}; }",
+        )
+        assert geometry["open"] is True
+        assert 0 <= geometry["top"] <= geometry["bottom"] <= geometry["viewport"]
+        focused_on_token = await page.eval_on_selector(
+            "#new-token", "el => document.activeElement === el"
+        )
+        assert focused_on_token is True
 
+        assert await page.evaluate("window.fakeClipboardProbe.wrote") is False
+        await page.evaluate("window.fakeClipboardProbe.mode = 'success'")
+        await page.click("#copy-token")
+        await page.wait_for_function(
+            "() => document.querySelector('#token-status').textContent === 'Token copied.'",
+            timeout=10_000,
+        )
+        assert await page.evaluate("window.fakeClipboardProbe.wrote") is True
+        assert await page.inner_text("#status") == "Identity created."
+
+        await page.evaluate("window.fakeClipboardProbe.mode = 'denied'")
+        await page.click("#copy-token")
+        fallback = "Clipboard unavailable or blocked. The token is selected; copy it manually."
+        await page.wait_for_function(
+            "() => document.querySelector('#token-status').textContent "
+            ".includes('Clipboard unavailable')",
+            timeout=10_000,
+        )
+        assert await page.inner_text("#token-status") == fallback
+        fallback_facts = await page.eval_on_selector(
+            "#new-token",
+            """el => { const r = document.querySelector('#token-notice').getBoundingClientRect();
+              const status = document.querySelector('#token-status');
+              const sr = status.getBoundingClientRect();
+              return {focused: document.activeElement === el,
+                selected: el.selectionStart === 0 && el.selectionEnd === el.value.length,
+                inViewport: r.top >= 0 && r.bottom <= innerHeight,
+                statusInDialog: status.closest('#token-notice')?.open === true,
+                statusVisible: getComputedStyle(status).visibility !== 'hidden'
+                  && getComputedStyle(status).display !== 'none',
+                statusInViewport: sr.top >= 0 && sr.bottom <= innerHeight}; }""",
+        )
+        assert fallback_facts == {
+            "focused": True,
+            "selected": True,
+            "inViewport": True,
+            "statusInDialog": True,
+            "statusVisible": True,
+            "statusInViewport": True,
+        }
+        assert await page.inner_text("#status") == "Identity created."
+
+        await page.evaluate("window.fakeClipboardProbe.mode = 'absent'")
+        await page.click("#copy-token")
+        await page.wait_for_function(
+            "() => document.querySelector('#token-status').textContent "
+            ".includes('Clipboard unavailable')",
+            timeout=10_000,
+        )
+        assert await page.inner_text("#token-status") == fallback
         await page.click("#select-token")
         selection = await page.eval_on_selector(
             "#new-token",
@@ -275,11 +379,12 @@ async def test_creating_an_identity_shows_its_token_once_in_the_browser(
             "return {focused: document.activeElement === el, selected}; }",
         )
         assert selection == {"focused": True, "selected": True}
+        assert await page.inner_text("#token-status") == "Token selected; copy it manually."
 
         await page.click("#close-token")
         await page.wait_for_selector("#token-notice", state="hidden", timeout=10_000)
         assert await page.input_value("#new-token") == ""
-        assert shown not in await page.content()
+        assert await page.inner_text("#token-status") == ""
 
         # And the database kept only its digest.
         rows = await admin.database.admin_read(
@@ -290,7 +395,7 @@ async def test_creating_an_identity_shows_its_token_once_in_the_browser(
                 )
             ]
         )
-        assert rows == [hashlib.sha256(shown.strip().encode()).hexdigest()]
+        assert rows == [token_facts["sha256"]]
         assert page.console_errors == []
 
 
@@ -303,10 +408,12 @@ async def test_sign_out_in_the_browser_ends_the_session_for_good(tmp_path: Path)
         await page.fill('#create-identity input[name="client_ids"]', "0")
         await page.click("#create-identity button[type=submit]")
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        issued = await page.input_value("#new-token")
-        await page.click("#logout")
+        assert await page.eval_on_selector("#new-token", "el => el.value.length >= 32")
+        # Invoke the logout handler directly: a native modal correctly makes the
+        # background inert, while this assertion targets the handler's cleanup path.
+        await page.eval_on_selector("#logout", "el => el.click()")
         await page.wait_for_url(f"{origin}/login", timeout=10_000)
-        assert issued not in await page.content()
+        assert await page.locator("#token-notice").count() == 0
 
         # Going back to the dashboard must bounce, not render stale data.
         await page.goto("/")
@@ -325,7 +432,8 @@ async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) 
         await page.fill('#create-identity input[name="client_ids"]', "0")
         await page.click("#create-identity button[type=submit]")
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        first_token = (await page.input_value("#new-token")).strip()
+        first_digest = await _token_digest(page)
+        await page.click("#close-token")
 
         row = page.locator("#identities tbody tr", has_text="browser-cycle")
         await row.wait_for(timeout=10_000)
@@ -338,8 +446,8 @@ async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) 
         page.once("dialog", lambda dialog: dialog.accept())
         await row.get_by_role("button", name="Rotate MCP token").click()
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        second_token = (await page.input_value("#new-token")).strip()
-        assert second_token != first_token
+        second_digest = await _token_digest(page)
+        assert second_digest != first_digest
         await page.click("#select-token")
         selected = await page.eval_on_selector(
             "#new-token", "el => el.selectionStart === 0 && el.selectionEnd === el.value.length"
@@ -347,6 +455,30 @@ async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) 
         assert selected is True
         await page.click("#close-token")
         assert await page.input_value("#new-token") == ""
+
+        # Reopening immediately must survive a queued close event from the old dialog.
+        page.once("dialog", lambda dialog: dialog.accept())
+        await row.get_by_role("button", name="Rotate MCP token").click()
+        await page.wait_for_function(
+            "() => document.querySelector('#token-notice').open "
+            "&& document.activeElement === document.querySelector('#new-token')",
+            timeout=10_000,
+        )
+        await page.keyboard.press("Escape")
+        await page.wait_for_function(
+            "() => !document.querySelector('#token-notice').open "
+            "&& document.querySelector('#new-token').value === ''",
+            timeout=10_000,
+        )
+        # Reopening immediately must survive a queued close event from the old dialog.
+        page.once("dialog", lambda dialog: dialog.accept())
+        await row.get_by_role("button", name="Rotate MCP token").click()
+        await page.wait_for_function(
+            "() => document.querySelector('#token-notice').open "
+            "&& document.activeElement === document.querySelector('#new-token')",
+            timeout=10_000,
+        )
+        await page.click("#close-token")
 
         # Revoke, then bring it back, and check the row says so both times.
         page.once("dialog", lambda dialog: dialog.accept())
@@ -384,8 +516,92 @@ async def test_rotating_and_reinstating_work_from_the_real_page(tmp_path: Path) 
         )
         assert stored[0] == 1
         assert stored[1] == shown_id
-        assert first_token not in await page.content()
-        assert second_token not in await page.content()
+        assert await page.input_value("#new-token") == ""
+        assert await page.inner_text("#token-status") == ""
+        assert page.console_errors == []
+
+
+async def test_rotating_a_lower_row_keeps_the_one_time_token_in_the_viewport(
+    tmp_path: Path,
+) -> None:
+    """The real browser must keep a rotated fake token actionable below the fold."""
+    async with _served_panel(tmp_path) as (origin, admin), _browser_page(origin) as page:
+        # Seed only this disposable database. Names sort before the target so its row
+        # is below the fold, like an owner rotating an identity in a populated panel.
+        for index in range(24):
+            await admin.create_identity(
+                f"aaa-filler-{index:02d}",
+                "reader",
+                [0],
+                None,
+                None,
+                ADMIN,
+                "127.0.0.1",
+            )
+        await admin.create_identity(
+            "codex-orchestrator",
+            "orchestrator",
+            [0],
+            None,
+            None,
+            ADMIN,
+            "127.0.0.1",
+        )
+        await _sign_in(page)
+        await page.set_viewport_size({"width": 1280, "height": 640})
+        row = page.locator("#identities tbody tr", has_text="codex-orchestrator")
+        await row.wait_for(timeout=10_000)
+        await row.scroll_into_view_if_needed()
+        page.once("dialog", lambda dialog: dialog.accept())
+        await row.get_by_role("button", name="Rotate MCP token").click()
+
+        # Rotation renders the notice and status without refreshing the identity list.
+        # The one-time secret is never copied into Python, logs, or assertion messages.
+        await page.wait_for_function(
+            "() => document.querySelector('#token-notice').open "
+            "&& document.querySelector('#new-token').value.length >= 32 "
+            "&& document.querySelector('#status').textContent.includes("
+            "'New token issued for codex-orchestrator')",
+            timeout=10_000,
+        )
+        geometry = await page.eval_on_selector(
+            "#token-notice",
+            "el => { const r = el.getBoundingClientRect(); return {"
+            "top: r.top, bottom: r.bottom, height: r.height, "
+            "viewport: window.innerHeight, display: getComputedStyle(el).display, "
+            "visibility: getComputedStyle(el).visibility}; }",
+        )
+        assert (
+            geometry["display"] != "none"
+            and geometry["visibility"] != "hidden"
+            and geometry["top"] >= 0
+            and geometry["bottom"] <= geometry["viewport"]
+        ), "the rotated token notice is not fully visible in the viewport"
+        focused = await page.eval_on_selector("#new-token", "el => document.activeElement === el")
+        assert focused is True, "the rotated token field did not receive focus"
+        await page.click("#select-token")
+        selected = await page.eval_on_selector(
+            "#new-token",
+            "el => document.activeElement === el && el.selectionStart === 0 "
+            "&& el.selectionEnd === el.value.length",
+        )
+        assert selected is True, "the rotated token was not selected for immediate manual copy"
+        await page.keyboard.press("Escape")
+        await page.wait_for_function(
+            "() => !document.querySelector('#token-notice').open "
+            "&& document.querySelector('#new-token').value === ''",
+            timeout=10_000,
+        )
+        page.once("dialog", lambda dialog: dialog.accept())
+        await row.get_by_role("button", name="Rotate MCP token").click()
+        await page.wait_for_function(
+            "() => document.querySelector('#token-notice').open "
+            "&& document.activeElement === document.querySelector('#new-token')",
+            timeout=10_000,
+        )
+        assert await page.inner_text("#token-status") == ""
+        await page.click("#close-token")
+        assert await page.input_value("#new-token") == ""
         assert page.console_errors == []
 
 
@@ -516,7 +732,7 @@ async def test_editing_a_scope_from_the_real_page_keeps_the_token(tmp_path: Path
         await page.fill('#create-identity input[name="client_ids"]', "0")
         await page.click("#create-identity button[type=submit]")
         await page.wait_for_selector("#token-notice", state="visible", timeout=10_000)
-        token = (await page.input_value("#new-token")).strip()
+        token_digest = await _token_digest(page)
         await page.click("#close-token")
 
         row = page.locator("#identities tbody tr", has_text="editable")
@@ -544,9 +760,7 @@ async def test_editing_a_scope_from_the_real_page_keeps_the_token(tmp_path: Path
                 "SELECT token_sha256,project_ids_json FROM identities WHERE name='editable'"
             ).fetchone()
         )
-        assert stored[0] == hashlib.sha256(token.encode()).hexdigest(), (
-            "the edit reissued the token"
-        )
+        assert stored[0] == token_digest, "the edit reissued the token"
         assert stored[1] == "[7]"
         # And the form went back to enrolling, rather than silently staying in edit mode.
         assert await page.inner_text("#create-identity button[type=submit]") == "Create identity"

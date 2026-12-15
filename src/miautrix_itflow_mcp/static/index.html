@@ -43,14 +43,15 @@
           <button type="submit">Create identity</button>
           <button id="cancel-edit" type="button" hidden>Cancel edit</button>
         </form>
-        <div id="token-notice" role="alertdialog" aria-labelledby="token-title" hidden>
+        <dialog id="token-notice" aria-labelledby="token-title">
           <h3 id="token-title">Copy this token now</h3>
           <p>This token is shown once and cannot be viewed again after you close this notice.</p>
           <input id="new-token" type="text" readonly aria-label="New MCP token">
           <button id="copy-token" type="button">Copy token</button>
           <button id="select-token" type="button">Select token</button>
+          <p id="token-status" role="status" aria-live="polite"></p>
           <button id="close-token" type="button">Close</button>
-        </div>
+        </dialog>
         <div id="identities"></div>
         <!-- Filled by the "API capabilities" button on a row (W10): which ITFlow
              reads answer for that identity, and which gaps are the API's own. -->

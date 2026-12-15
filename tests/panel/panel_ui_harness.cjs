@@ -23,14 +23,21 @@ class Element {
   replaceChildren(...children) { this.children = [...children]; this.text = ""; }
   reset() { for (const element of Object.values(this.elements)) element.value = ""; }
   remove() { this.removed = true; }
-  close() { this.closed = true; for (const listener of this.listeners.close || []) listener({}); }
-  showModal() { this.open = true; }
+  close() {
+    if (!this.open) return;
+    this.closed = true;
+    this.open = false;
+    setTimeout(() => {
+      for (const listener of this.listeners.close || []) listener({});
+    }, 0);
+  }
+  showModal() { this.open = true; this.hidden = false; }
   focus() { this.focused = true; }
   select() { this.selected = true; }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return this.text + this.children.map((child) => child.textContent).join(""); }
   async emit(type) {
-    const event = { preventDefault() {}, currentTarget: this };
+    const event = { preventDefault() { this.defaultPrevented = true; }, currentTarget: this };
     const listeners = [...(this.listeners[type] || [])];
     for (const listener of listeners) await listener(event);
     if (type === "click" && this.onclick) await this.onclick(event);
@@ -61,7 +68,7 @@ async function run() {
   const html = fs.readFileSync(`${root}/src/miautrix_itflow_mcp/static/index.html`, "utf8");
   const script = fs.readFileSync(`${root}/src/miautrix_itflow_mcp/static/panel.js`, "utf8");
   const ids = [
-    "status", "logout", "create-identity", "cancel-edit", "token-notice", "new-token", "copy-token", "select-token", "close-token",
+    "status", "logout", "create-identity", "cancel-edit", "token-notice", "new-token", "copy-token", "select-token", "token-status", "close-token",
     "identities", "capabilities", "settings-form", "read-only", "allowed-client-ids", "allowed-project-ids",
     "allowed-sources", "itflow-base-url", "itflow-host-header", "itflow-api-key", "ceilings",
     "settings-status", "users", "audit-search", "audit-query", "clear-audit-search", "admin-audit",
@@ -95,7 +102,7 @@ async function run() {
   // view asks for an empty window, which is how this harness caught the omission.
   elements["metrics-window"].value = "24";
   const body = new Element("body");
-  elements["token-notice"].append(elements["new-token"], elements["copy-token"], elements["select-token"], elements["close-token"]);
+  elements["token-notice"].append(elements["new-token"], elements["copy-token"], elements["select-token"], elements["token-status"], elements["close-token"]);
   body.append(elements["token-notice"]);
   let identities = [];
   let settings = {
@@ -132,7 +139,7 @@ async function run() {
   let finishClipboard = null;
   let confirmResult = true;
   let unauthorizedUrl = null;
-  let clipboard = "";
+  let fakeClipboardWriteSucceeded = false;
   let rejectWideClient = false;
   let failSettingsReload = false;
   const auditRows = {
@@ -281,9 +288,9 @@ async function run() {
       get clipboard() {
         if (!clipboardAvailable) return undefined;
         return {
-          async writeText(value) {
+          async writeText() {
             if (clipboardDenied) throw new Error("Clipboard denied.");
-            clipboard = value;
+            fakeClipboardWriteSucceeded = true;
             if (pendingClipboard) {
               await new Promise((resolve) => { finishClipboard = resolve; });
             }
@@ -304,6 +311,8 @@ async function run() {
   initialPermission.checked = true; // An unsaved form choice must survive an identity refresh.
   await create.emit("submit");
   assert.equal(elements["new-token"].value, mintedToken);
+  assert.equal(elements["token-notice"].open, true, "new identity token did not open a modal");
+  assert.equal(elements["new-token"].focused, true, "new token field did not receive focus");
   const newlyCreatedPermission = elements["public-replies-identities"].find(
     (node) => node.dataset.identity === "reader-new",
   );
@@ -316,7 +325,9 @@ async function run() {
   );
   assert.match(html, /token is shown once and cannot be viewed again after you close/i);
   await elements["copy-token"].emit("click");
-  assert.equal(clipboard, mintedToken);
+  assert.equal(fakeClipboardWriteSucceeded, true, "copy did not reach the fake clipboard API");
+  assert.equal(elements["token-status"].textContent, "Token copied.");
+  assert.equal(elements.status.textContent.includes("Token copied."), false);
   assert.equal(body.textContent.includes(mintedToken), false);
   assert.equal(calls.filter((call) => call.url === "/api/identities" && call.init.method === "POST").length, 1);
 
@@ -324,7 +335,7 @@ async function run() {
   failIdentityCreation = true;
   await create.emit("submit");
   assert.equal(elements["new-token"].value, "", "failed creation retained a prior token");
-  assert.equal(elements["token-notice"].hidden, true);
+  assert.equal(elements["token-notice"].open, false);
   failIdentityCreation = false;
 
   const rotateMcpToken = elements.identities.find((node) => node.textContent === "Rotate MCP token");
@@ -336,23 +347,31 @@ async function run() {
   confirmResult = true;
   await rotateMcpToken.emit("click");
   assert.equal(elements["new-token"].value, rotatedToken);
+  assert.equal(elements["token-notice"].open, true, "rotated token did not open a modal");
   assert.equal(calls.filter((call) => call.url.endsWith("/token") && call.init.method === "POST").length, 1);
   clipboardDenied = true;
   await elements["copy-token"].emit("click");
   assert.equal(elements["new-token"].selected, true, "denied clipboard did not select the token for manual copy");
-  assert.match(elements.status.textContent, /copy it manually/i);
+  assert.match(elements["token-status"].textContent, /copy it manually/i);
+  assert.doesNotMatch(elements.status.textContent, /copy it manually/i);
   clipboardDenied = false;
   clipboardAvailable = false;
   elements["new-token"].selected = false;
   await elements["copy-token"].emit("click");
   assert.equal(elements["new-token"].selected, true, "missing clipboard did not select the token");
+  assert.match(elements["token-status"].textContent, /copy it manually/i);
+  elements["new-token"].selected = false;
+  await elements["select-token"].emit("click");
+  assert.equal(elements["new-token"].selected, true, "manual select button did not select the token");
+  assert.equal(elements["token-status"].textContent, "Token selected; copy it manually.");
   clipboardAvailable = true;
   unauthorizedUrl = "/api/coordination";
   await elements["refresh-coordination"].emit("click");
   assert.equal(elements["new-token"].value, "", "an expired session left a token visible");
-  assert.equal(elements["token-notice"].hidden, true);
+  assert.equal(elements["token-notice"].open, false);
   await elements["close-token"].emit("click");
   assert.equal(elements["new-token"].value, "", "closing the notice retained the rotated token");
+  assert.equal(elements["token-status"].textContent, "", "closing retained token feedback");
 
   await rotateMcpToken.emit("click");
   assert.equal(elements["new-token"].value, rotatedToken);
@@ -365,11 +384,11 @@ async function run() {
   const lateCopy = elements["copy-token"].emit("click");
   await new Promise((resolve) => setTimeout(resolve, 0));
   await elements["close-token"].emit("click");
-  const statusAfterClose = elements.status.textContent;
+  const tokenStatusAfterClose = elements["token-status"].textContent;
   pendingClipboard = false;
   finishClipboard();
   await lateCopy;
-  assert.equal(elements.status.textContent, statusAfterClose,
+  assert.equal(elements["token-status"].textContent, tokenStatusAfterClose,
     "a late clipboard completion updated a replaced token notice");
 
   const revokeButton = elements.identities.find((node) => node.textContent === "Revoke");
@@ -485,7 +504,7 @@ async function run() {
   assert.notEqual(elements["new-token"].value, "");
   await elements.logout.emit("click");
   assert.equal(elements["new-token"].value, "", "logout retained a one-time token");
-  assert.equal(elements["token-notice"].hidden, true);
+  assert.equal(elements["token-notice"].open, false);
 
   // A late successful create response must not restore a token after logout.
   create.elements.name.value = "reader-late-create";
@@ -497,7 +516,7 @@ async function run() {
   finishIdentityCreation();
   await lateIssuance;
   assert.equal(elements["new-token"].value, "", "late creation response restored a token after logout");
-  assert.equal(elements["token-notice"].hidden, true);
+  assert.equal(elements["token-notice"].open, false);
 
   const settingsForm = elements["settings-form"];
   settingsForm.elements.read_only.checked = true;
@@ -539,7 +558,7 @@ async function run() {
   assert.ok(elements["admin-audit"].find((node) => node.tagName === "TABLE"));
   assert.ok(elements["operations-audit"].find((node) => node.tagName === "TABLE"));
   assert.match(html, /server; administrative and MCP operation records remain separate/i);
-  assert.match(script, /let oneTimeToken = ""/);
+  assert.doesNotMatch(script, /oneTimeToken/);
   assert.doesNotMatch(script, /localStorage|sessionStorage/);
 }
 

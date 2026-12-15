@@ -1,3 +1,3 @@
 """Miautrix ITFlow MCP: scoped, audited access to ITFlow for AI agents."""
 
-__version__ = "1.9.0"
+__version__ = "1.9.1"

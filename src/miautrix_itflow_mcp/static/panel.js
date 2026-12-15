@@ -20,7 +20,6 @@
     return;
   }
 
-  let oneTimeToken = "";
   let tokenVersion = 0;
   const sessionResponse = await fetch("/api/session");
   const session = sessionResponse.ok ? await sessionResponse.json() : null;
@@ -750,29 +749,31 @@
     const copy = document.querySelector("#copy-token");
     const select = document.querySelector("#select-token");
     const close = document.querySelector("#close-token");
-    oneTimeToken = token;
+    const feedback = document.querySelector("#token-status");
     const version = tokenVersion;
-    value.value = oneTimeToken;
-    dialog.hidden = false;
+    value.value = token;
+    feedback.textContent = "";
+    dialog.showModal();
+    value.focus();
     copy.onclick = async () => {
-      if (version !== tokenVersion || !oneTimeToken) return;
+      if (version !== tokenVersion || !value.value) return;
       try {
         if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
           throw new Error("Clipboard unavailable.");
         }
-        await navigator.clipboard.writeText(oneTimeToken);
+        await navigator.clipboard.writeText(value.value);
         if (version !== tokenVersion) return;
-        showStatus("Token copied.");
+        feedback.textContent = "Token copied.";
       } catch {
         if (version !== tokenVersion) return;
         selectTokenValue(value);
-        showStatus("Clipboard unavailable or blocked. The token is selected; copy it manually.");
+        feedback.textContent = "Clipboard unavailable or blocked. The token is selected; copy it manually.";
       }
     };
     select.onclick = () => {
-      if (version !== tokenVersion || !oneTimeToken) return;
+      if (version !== tokenVersion || !value.value) return;
       selectTokenValue(value);
-      showStatus("Token selected; copy it manually.");
+      feedback.textContent = "Token selected; copy it manually.";
     };
     close.onclick = clearOneTimeToken;
   }
@@ -784,18 +785,31 @@
 
   function clearOneTimeToken() {
     tokenVersion += 1;
-    oneTimeToken = "";
     const dialog = document.querySelector("#token-notice");
     const value = document.querySelector("#new-token");
     const copy = document.querySelector("#copy-token");
     const select = document.querySelector("#select-token");
     const close = document.querySelector("#close-token");
+    const feedback = document.querySelector("#token-status");
     if (value) value.value = "";
-    if (dialog) dialog.hidden = true;
+    if (feedback) feedback.textContent = "";
+    if (dialog && dialog.open) dialog.close();
     if (copy) copy.onclick = null;
     if (select) select.onclick = null;
     if (close) close.onclick = null;
   }
+
+  const tokenDialog = document.querySelector("#token-notice");
+  tokenDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    clearOneTimeToken();
+  });
+  tokenDialog.addEventListener("close", () => {
+    // close is queued by the browser. A previous modal lifetime may close after a
+    // replacement token has already opened; never let that old event erase the new one.
+    if (tokenDialog.open) return;
+    if (document.querySelector("#new-token").value) clearOneTimeToken();
+  });
 
   async function requestSecret(labelText) {
     return new Promise((resolve) => {
