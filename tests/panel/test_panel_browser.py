@@ -39,6 +39,7 @@ from starlette.applications import Starlette
 from miautrix_itflow_mcp.config import load_settings
 from miautrix_itflow_mcp.panel import Panel, password_hash
 from miautrix_itflow_mcp.runtime import RuntimeSnapshot
+from miautrix_itflow_mcp.server import _RequestGenerationMiddleware
 from miautrix_itflow_mcp.storage import Database
 from miautrix_itflow_mcp.storage.admin import AdminStorage
 
@@ -101,10 +102,11 @@ async def _served_panel(tmp_path: Path) -> AsyncIterator[tuple[str, AdminStorage
 
         port = _free_port()
         origin = f"http://127.0.0.1:{port}"
-        app = Starlette(routes=Panel(admin).routes())
+        panel_app = Starlette(routes=Panel(admin).routes())
         # 127.0.0.1 is a trustworthy origin in Chromium, so the Secure session
         # cookie is still stored even though the scheme here is plain http.
-        app.state.allowed_origins = (origin,)
+        panel_app.state.allowed_origins = (origin,)
+        app = _RequestGenerationMiddleware(panel_app, runtime)
         server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
         )

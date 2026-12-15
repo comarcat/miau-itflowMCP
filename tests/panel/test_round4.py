@@ -22,6 +22,7 @@ from miautrix_itflow_mcp.__main__ import _build_context
 from miautrix_itflow_mcp.config import ConfigError, load_settings
 from miautrix_itflow_mcp.panel import Panel, password_hash
 from miautrix_itflow_mcp.runtime import RuntimeSnapshot
+from miautrix_itflow_mcp.server import _RequestGenerationMiddleware
 from miautrix_itflow_mcp.storage import Database
 from miautrix_itflow_mcp.storage.admin import (
     AdminStorage,
@@ -70,8 +71,11 @@ async def _running_panel(
     admin.boot_environment = env
     await admin.reload()
     panel = Panel(admin)
-    app = Starlette(routes=panel.routes())
-    app.state.allowed_origins = (ORIGIN,)
+    panel_app = Starlette(routes=panel.routes())
+    panel_app.state.allowed_origins = (ORIGIN,)
+    # Match the production request lease around panel routes. A reload occurs while
+    # the panel request still holds its original generation.
+    app = _RequestGenerationMiddleware(panel_app, runtime)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         yield admin, runtime, client
     await runtime.close()
@@ -158,6 +162,49 @@ async def test_g07_identity_token_is_returned_once_and_never_audited(
         assert all(token not in response.text for response in followups)
         assert token not in json.dumps(audit)
         assert token not in caplog.text and str(len(token)) not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_identity_create_reload_mismatch_returns_no_token(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _running_panel(tmp_path) as (admin, runtime, client):
+        await _add_admin(admin)
+        csrf = await _login(client)
+        minted: list[str] = []
+        create_identity = admin.create_identity
+
+        async def capture_token(*args: Any, **kwargs: Any) -> str:
+            token = await create_identity(*args, **kwargs)
+            minted.append(token)
+            return token
+
+        admin.create_identity = capture_token  # type: ignore[method-assign]
+
+        async def no_reload() -> int:
+            return runtime.active_generation_number()
+
+        admin.reload = no_reload  # type: ignore[method-assign]
+        response = await client.post(
+            "/api/identities",
+            json={
+                "csrf_token": csrf,
+                "name": "unloaded-reader",
+                "role": "reader",
+                "client_ids": [0],
+            },
+            headers=_headers(csrf),
+        )
+        assert response.status_code == 503
+        assert "token" not in response.json()
+        assert len(minted) == 1
+        token = minted[0]
+        assert token not in response.text
+        audit = await admin.database.admin_read(
+            lambda db: [row[0] for row in db.execute("SELECT detail_json FROM admin_audit")]
+        )
+        assert token not in json.dumps(audit)
+        assert token not in caplog.text
 
 
 @pytest.mark.anyio

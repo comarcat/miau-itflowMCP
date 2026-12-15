@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import hmac
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -138,6 +139,35 @@ class RuntimeSnapshot:
             for identity in generation.settings.identities
         }
         return expected_ids == generation.identity_key_ids
+
+    def published_generation_matches(
+        self, expected_settings: Settings, expected_keys: Mapping[str, str]
+    ) -> bool:
+        """Prove the published generation matches persisted settings, ignoring request leases."""
+        from dataclasses import fields
+
+        with self._lock:
+            generation = self._current
+            settings_match = all(
+                (
+                    hmac.compare_digest(
+                        generation.settings.itflow_api_key.reveal(),
+                        expected_settings.itflow_api_key.reveal(),
+                    )
+                    if item.name == "itflow_api_key"
+                    else getattr(generation.settings, item.name)
+                    == getattr(expected_settings, item.name)
+                )
+                for item in fields(expected_settings)
+            )
+            process_key = generation.settings.itflow_api_key.reveal()
+            expected_ids = {
+                identity.name: hashlib.sha256(
+                    expected_keys.get(identity.name, process_key).encode("utf-8")
+                ).digest()
+                for identity in generation.settings.identities
+            }
+            return settings_match and expected_ids == generation.identity_key_ids
 
     def active_identity_name(self) -> str | None:
         return _active_identity.get()

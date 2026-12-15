@@ -129,6 +129,24 @@ async def test_authenticated_request_pins_generation_and_revocation_hits_next() 
 
 
 @pytest.mark.anyio
+async def test_published_generation_proof_ignores_pinned_request_generation() -> None:
+    settings = _settings()
+    runtime = RuntimeSnapshot(settings)
+    updated = replace(settings, read_only=not settings.read_only)
+    try:
+        async with runtime.pin():
+            await runtime.replace(updated, {})
+            # Request-bound reads stay on the old lease; reload proof sees publication.
+            assert runtime.current() is settings
+            assert runtime.published_generation_matches(updated, {})
+            assert not runtime.published_generation_matches(settings, {})
+            assert not runtime.published_generation_matches(updated, {"reader": "FAKE-wrong-key"})
+        assert runtime.current() == updated
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.anyio
 async def test_denials_are_audited_under_pinned_old_and_current_generations(tmp_path: Path) -> None:
     settings = _settings()
     database = Database(tmp_path / "runtime-audit.sqlite3")

@@ -1664,6 +1664,9 @@ class Panel:
 
     @classmethod
     def _runtime_matches(cls, snapshot: Any, expected: Any, expected_keys: dict[str, str]) -> bool:
+        published_match = getattr(snapshot, "published_generation_matches", None)
+        if callable(published_match):
+            return bool(published_match(expected, expected_keys))
         compare_keys = getattr(snapshot, "identity_api_keys_match", None)
         return (
             cls._settings_match(snapshot.current(), expected)

@@ -23,6 +23,7 @@ from starlette.applications import Starlette
 from miautrix_itflow_mcp.config import load_settings
 from miautrix_itflow_mcp.panel import Panel, password_hash
 from miautrix_itflow_mcp.runtime import RuntimeSnapshot
+from miautrix_itflow_mcp.server import StaticTokenVerifier, _RequestGenerationMiddleware
 from miautrix_itflow_mcp.storage import Database
 from miautrix_itflow_mcp.storage.admin import AdminStorage
 
@@ -68,8 +69,9 @@ async def _panel(tmp_path: Path) -> AsyncIterator[tuple[AdminStorage, httpx.Asyn
         admin.boot_settings = settings
         admin.boot_environment = environment
         await admin.reload()
-        app = Starlette(routes=Panel(admin).routes())
-        app.state.allowed_origins = (ORIGIN,)
+        panel_app = Starlette(routes=Panel(admin).routes())
+        panel_app.state.allowed_origins = (ORIGIN,)
+        app = _RequestGenerationMiddleware(panel_app, runtime)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url=ORIGIN
         ) as client:
@@ -119,6 +121,9 @@ async def test_rotating_a_token_keeps_the_identity_and_retires_the_old_token(
     async with _panel(tmp_path) as (admin, client):
         headers = await _login(client)
         first = await _create(client, headers, "rotator")
+        verifier = StaticTokenVerifier(admin.snapshot)
+        async with admin.snapshot.pin():
+            assert await verifier.verify_token(first) is not None
         before = await _identity(client, headers, "rotator")
 
         response = await client.post(
@@ -129,6 +134,10 @@ async def test_rotating_a_token_keeps_the_identity_and_retires_the_old_token(
         assert response.status_code == 200, response.text
         second = str(response.json()["token"])
         assert second != first
+
+        async with admin.snapshot.pin():
+            assert await verifier.verify_token(second) is not None
+            assert await verifier.verify_token(first) is None
 
         after = await _identity(client, headers, "rotator")
         # Everything that identifies the agent survives the rotation. That is the point.
@@ -147,6 +156,44 @@ async def test_rotating_a_token_keeps_the_identity_and_retires_the_old_token(
 
         assert stored == hash_token(second)
         assert stored != hash_token(first), "the old token still authenticates"
+
+
+async def test_rotation_reload_mismatch_withholds_new_token(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _panel(tmp_path) as (admin, client):
+        headers = await _login(client)
+        await _create(client, headers, "pending-rotation")
+        minted: list[str] = []
+        rotate_token = admin.rotate_identity_token
+
+        async def capture_token(*args: Any, **kwargs: Any) -> str | None:
+            token = await rotate_token(*args, **kwargs)
+            if token is not None:
+                minted.append(token)
+            return token
+
+        admin.rotate_identity_token = capture_token  # type: ignore[method-assign]
+
+        async def no_reload() -> int:
+            return admin.snapshot.active_generation_number()
+
+        admin.reload = no_reload  # type: ignore[method-assign]
+        response = await client.post(
+            "/api/identities/pending-rotation/token",
+            json={"csrf_token": headers["X-CSRF-Token"]},
+            headers=headers,
+        )
+        assert response.status_code == 503
+        assert len(minted) == 1
+        token = minted[0]
+        assert "token" not in response.json()
+        assert token not in response.text
+        audit = await admin.database.admin_read(
+            lambda db: [row[0] for row in db.execute("SELECT detail_json FROM admin_audit")]
+        )
+        assert token not in json.dumps(audit)
+        assert token not in caplog.text
 
 
 async def test_rotating_one_token_leaves_every_other_identity_alone(tmp_path: Path) -> None:
