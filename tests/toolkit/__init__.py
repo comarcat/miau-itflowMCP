@@ -46,6 +46,7 @@ from miautrix_itflow_mcp.policy import DefaultPolicy
 from miautrix_itflow_mcp.runner import OperationRunner
 from miautrix_itflow_mcp.server import create_server
 from miautrix_itflow_mcp.storage import Database
+from miautrix_itflow_mcp.storage.admin import AdminStorage
 
 ROLES = tuple(Role)
 
@@ -229,6 +230,9 @@ class ToolKit:
         discover: bool = True,
         decrypt_password: str | None = None,
         credentials_enabled: bool = True,
+        allowed_tools: tuple[str, ...] | None = None,
+        denied_tools: tuple[str, ...] = (),
+        admin_storage: bool = False,
     ) -> None:
         self.tmp_path = tmp_path
         self.role = Role(role)
@@ -251,6 +255,10 @@ class ToolKit:
         self.use_loopback = loopback
         self.status_map = status_map or {}
         self.approver = approver
+        self.allowed_tools = allowed_tools
+        self.denied_tools = denied_tools
+        self.admin_storage_enabled = admin_storage
+        self.admin_storage: AdminStorage | None = None
         self.db_path = tmp_path / "toolkit.sqlite3"
         self._client: Client | None = None
         self._api: HttpxITFlowApi | None = None
@@ -295,6 +303,10 @@ class ToolKit:
                 f'token_sha256 = "{hashlib.sha256(token.encode()).hexdigest()}"',
                 f"client_ids = {json.dumps(clients)}",
             ]
+            if name == selected_name and self.allowed_tools is not None:
+                fields.append(f"allowed_tools = {json.dumps(self.allowed_tools)}")
+            if name == selected_name and self.denied_tools:
+                fields.append(f"denied_tools = {json.dumps(self.denied_tools)}")
             if projects is not None:
                 fields.append(f"project_ids = {json.dumps(projects)}")
             if tickets is not None:
@@ -340,6 +352,11 @@ class ToolKit:
         )
         self._database = Database(self.db_path)
         await self._database.start()
+        self.admin_storage = (
+            AdminStorage(self._database, hashlib.sha256(b"fake-only-public-reply-test").digest())
+            if self.admin_storage_enabled
+            else None
+        )
         identity_provider = StdioIdentityProvider(self.settings)
         policy = DefaultPolicy(self.settings, self._database)
         self.operation_runner = OperationRunner(
@@ -369,6 +386,7 @@ class ToolKit:
             policy,
             runner,
             identity_provider,
+            admin_storage=self.admin_storage,
             database=self._database,
         )
         if self.discover:
@@ -390,6 +408,7 @@ class ToolKit:
         if self._database is not None:
             await self._database.close()
             self._database = None
+        self.admin_storage = None
         if self._loopback_context is not None:
             await self._loopback_context.__aexit__(None, None, None)
             self._loopback_context = None
@@ -409,6 +428,9 @@ class ToolKit:
             "allowed_project_ids",
             "status_map",
             "approver",
+            "allowed_tools",
+            "denied_tools",
+            "admin_storage_enabled",
         )
         unknown = set(changes) - set(names)
         if unknown:

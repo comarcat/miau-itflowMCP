@@ -1334,19 +1334,28 @@ def _validate_json(value: Any) -> None:
     raise TypeError("Value is not JSON.")
 
 
-def _scope_dict(scope: Scope) -> dict[str, int | None]:
+def _scope_dict(scope: Scope) -> dict[str, int | bool | None]:
     return {
         "client_id": scope.client_id,
         "project_id": scope.project_id,
         "ticket_id": scope.ticket_id,
+        "global_scope": scope.global_scope,
     }
 
 
 def _scope_from_record(row: dict[str, Any]) -> Scope:
+    raw_global = row.get("global_scope", 0)
+    if isinstance(raw_global, bool):
+        global_scope = raw_global
+    elif isinstance(raw_global, int) and raw_global in {0, 1}:
+        global_scope = bool(raw_global)
+    else:
+        raise AppError(ErrorCode.INTERNAL, "Stored operation scope is invalid.")
     return Scope(
         client_id=int(row["client_id"]),
         project_id=row["project_id"],
         ticket_id=row["ticket_id"],
+        global_scope=global_scope,
     )
 
 

@@ -42,6 +42,7 @@ _CREATIONS = frozenset(
         WriteEndpoint.TASK_APPROVALS_CREATE,
         WriteEndpoint.DOCUMENTS_CREATE,
         WriteEndpoint.CREDENTIALS_CREATE,
+        WriteEndpoint.KB_ARTICLES_CREATE,
     }
 )
 _DEFINITIVE_STATUS = {400, 401, 403, 404, 405}

@@ -44,6 +44,11 @@ EXPECTED_DESTRUCTIVE: dict[str, bool] = {
     "list_software": False,
     "list_kb_articles": False,
     "list_categories": False,
+    "create_kb_article": False,
+    "update_kb_article": True,
+    "archive_kb_article": True,
+    "unarchive_kb_article": True,
+    "send_public_reply": False,
     "create_credential": False,
     "update_credential": True,
     # 1.11 coordination. Nothing in ITFlow changes, and a claim replaces nothing that was

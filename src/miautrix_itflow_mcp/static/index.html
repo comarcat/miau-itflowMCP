@@ -38,6 +38,7 @@
           <label>Never these tools <input name="denied_tools" autocomplete="off" placeholder="e.g. resolve_work_package, complete_task"></label>
           <p>Enter comma-separated numeric IDs. Leave project or ticket IDs blank for no identity-specific list.</p>
           <p>Tool lists can only narrow what the role already allows. Naming a tool the role does not grant adds nothing.</p>
+          <p>Each knowledge-base write tool has global scope. Granting one explicitly lets that identity act across global articles; client IDs do not narrow this permission.</p>
           <p>Tokens last 90 days unless you choose another term. A token that never expires has to be revoked or rotated by hand to ever stop working.</p>
           <button type="submit">Create identity</button>
           <button id="cancel-edit" type="button" hidden>Cancel edit</button>
@@ -76,7 +77,7 @@
 
       <section id="public-replies-section">
         <h2>Public reply gate settings</h2>
-        <p>These settings configure a future public reply gate only. They do not send, reserve, or confirm delivery of a reply.</p>
+        <p>These controls enable public replies for explicitly authorized identities. Settings changes do not send, reserve, or confirm delivery of a reply.</p>
         <form id="public-replies-form">
           <label><input id="public-replies-enabled" type="checkbox"> Enable the global public reply gate</label>
           <label>Company name for the required signature <input id="public-replies-company-name" autocomplete="organization"></label>

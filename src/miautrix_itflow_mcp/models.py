@@ -29,7 +29,7 @@ ROLE_RANK: Mapping[Role, int] = MappingProxyType(
 
 
 class ToolName(StrEnum):
-    """The 41 MCP tools. Values are the public tool names."""
+    """The 46 MCP tools. Values are the public tool names."""
 
     ITFLOW_HEALTH = "itflow_health"
     LIST_CLIENTS = "list_clients"
@@ -53,19 +53,23 @@ class ToolName(StrEnum):
     UPDATE_TASK = "update_task"
     COMPLETE_TASK = "complete_task"
     ADD_INTERNAL_NOTE = "add_internal_note"
+    SEND_PUBLIC_REPLY = "send_public_reply"
     LOG_WORK = "log_work"
     REPORT_BLOCKER = "report_blocker"
     REQUEST_APPROVAL = "request_approval"
     LIST_DOCUMENTS = "list_documents"
     CREATE_DOCUMENT = "create_document"
     UPDATE_DOCUMENT = "update_document"
-    # 1.9, service-desk context. All three are reads, so every role gets them from
-    # READ_TOOLS without an entry in MUTATION_MIN_ROLE; nothing in 1.9 writes a contact,
-    # an asset or a software record.
+    # 1.9 adds service-desk reads and narrowly granted global KB mutations. No 1.9 write
+    # changes a contact, an asset or a software record.
     LIST_CONTACTS = "list_contacts"
     LIST_ASSETS = "list_assets"
     LIST_SOFTWARE = "list_software"
     LIST_KB_ARTICLES = "list_kb_articles"
+    CREATE_KB_ARTICLE = "create_kb_article"
+    UPDATE_KB_ARTICLE = "update_kb_article"
+    ARCHIVE_KB_ARTICLE = "archive_kb_article"
+    UNARCHIVE_KB_ARTICLE = "unarchive_kb_article"
     LIST_CATEGORIES = "list_categories"
     # 1.11, coordination between agents. These change state in **this server**, never in
     # ITFlow: see LOCAL_WRITES.
@@ -85,6 +89,7 @@ class ToolName(StrEnum):
 MUTATION_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
     {
         ToolName.ADD_INTERNAL_NOTE: Role.EXECUTOR,
+        ToolName.SEND_PUBLIC_REPLY: Role.ORCHESTRATOR,
         ToolName.LOG_WORK: Role.EXECUTOR,
         ToolName.REPORT_BLOCKER: Role.EXECUTOR,
         ToolName.REQUEST_APPROVAL: Role.EXECUTOR,
@@ -101,6 +106,10 @@ MUTATION_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
         ToolName.UPDATE_TASK: Role.ORCHESTRATOR,
         ToolName.CREATE_DOCUMENT: Role.ORCHESTRATOR,
         ToolName.UPDATE_DOCUMENT: Role.ORCHESTRATOR,
+        ToolName.CREATE_KB_ARTICLE: Role.ORCHESTRATOR,
+        ToolName.UPDATE_KB_ARTICLE: Role.ORCHESTRATOR,
+        ToolName.ARCHIVE_KB_ARTICLE: Role.ORCHESTRATOR,
+        ToolName.UNARCHIVE_KB_ARTICLE: Role.ORCHESTRATOR,
         ToolName.CREATE_CREDENTIAL: Role.ORCHESTRATOR,
         ToolName.UPDATE_CREDENTIAL: Role.ORCHESTRATOR,
     }
@@ -264,6 +273,15 @@ class Scope:
     client_id: int
     project_id: int | None = None
     ticket_id: int | None = None
+    global_scope: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.global_scope, bool):
+            raise ValueError("global_scope must be a boolean.")
+        if self.global_scope and (
+            self.client_id != 0 or self.project_id is not None or self.ticket_id is not None
+        ):
+            raise ValueError("global scope is reserved for global resources.")
 
 
 class Verification(StrEnum):

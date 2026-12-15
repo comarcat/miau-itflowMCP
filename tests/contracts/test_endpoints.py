@@ -8,17 +8,22 @@ from miautrix_itflow_mcp.endpoints import ReadEndpoint, WriteEndpoint
 
 FORBIDDEN = re.compile(r"approve|delete|close|archive|reopen|invoice|ticket_replies/update")
 
-# The two exceptions the owner approved on 2026-12-14 (D-67): agents may move a project's
-# reversible stages. Named one by one rather than loosening the pattern, so adding
-# projects/complete.php, projects/reopen.php or anything with "delete" in it still fails
-# this test -- closing stays with the owner and deleting is never exposed.
-ALLOWED_DESPITE_PATTERN = frozenset({"projects/archive.php", "projects/unarchive.php"})
+# The project stage exceptions and the owner's narrowly approved KB archive pair are
+# enumerated one by one. This does not permit other archival paths or any delete route.
+ALLOWED_DESPITE_PATTERN = frozenset(
+    {
+        "projects/archive.php",
+        "projects/unarchive.php",
+        "kb_articles/archive.php",
+        "kb_articles/unarchive.php",
+    }
+)
 
 
 def test_no_forbidden_path_in_any_enum() -> None:
     paths = [e.value for e in ReadEndpoint] + [e.value for e in WriteEndpoint]
     assert [p for p in paths if FORBIDDEN.search(p) and p not in ALLOWED_DESPITE_PATTERN] == []
-    # And the exception list is exactly two paths: it is not a door to leave ajar.
+    # Only explicitly approved reversible archive pairs are excepted.
     assert set(paths) >= ALLOWED_DESPITE_PATTERN
     assert "projects/complete.php" not in paths
     assert "projects/reopen.php" not in paths
@@ -26,6 +31,10 @@ def test_no_forbidden_path_in_any_enum() -> None:
     assert ReadEndpoint.CREDENTIALS.value == "credentials/read.php"
     assert WriteEndpoint.CREDENTIALS_CREATE.value == "credentials/create.php"
     assert WriteEndpoint.CREDENTIALS_UPDATE.value == "credentials/update.php"
+    assert WriteEndpoint.KB_ARTICLES_CREATE.value == "kb_articles/create.php"
+    assert WriteEndpoint.KB_ARTICLES_UPDATE.value == "kb_articles/update.php"
+    assert WriteEndpoint.KB_ARTICLES_ARCHIVE.value == "kb_articles/archive.php"
+    assert WriteEndpoint.KB_ARTICLES_UNARCHIVE.value == "kb_articles/unarchive.php"
 
 
 def test_reads_are_read_php_and_writes_are_not() -> None:

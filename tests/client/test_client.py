@@ -743,6 +743,46 @@ async def test_creation_result_normalizes_ints_and_success_boolean() -> None:
 
 
 @pytest.mark.anyio
+async def test_kb_article_create_parses_official_insert_id_response() -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.method == "POST"
+        assert request.url.path.endswith("/kb_articles/create.php")
+        return httpx.Response(
+            200, json={"success": "True", "count": "1", "data": [{"insert_id": "42"}]}
+        )
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        result = await api.write(
+            WriteEndpoint.KB_ARTICLES_CREATE,
+            {"kb_article_title": "Fake KB", "kb_article_markdown": "Fake text"},
+        )
+    assert (result.insert_id, result.count, calls) == (42, 1, 1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("data", [None, [], [{"insert_id": None}], [{"insert_id": 0}]])
+async def test_kb_article_create_without_valid_insert_id_stays_unknown(data: Any) -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        payload: dict[str, Any] = {"success": "True", "count": "1"}
+        if data is not None:
+            payload["data"] = data
+        return httpx.Response(200, json=payload)
+
+    async with HttpxITFlowApi(settings(), transport=transport_for(handler), sleep=no_sleep) as api:
+        with pytest.raises(UpstreamUncertain):
+            await api.write(WriteEndpoint.KB_ARTICLES_CREATE, {"kb_article_title": "Fake KB"})
+    assert calls == 1
+
+
+@pytest.mark.anyio
 async def test_missing_count_is_uncertain_for_update() -> None:
     async def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"success": True})

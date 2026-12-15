@@ -36,7 +36,7 @@ EXECUTOR_TOOLS = {
 }
 
 
-def test_there_are_exactly_41_tools() -> None:
+def test_there_are_exactly_46_tools() -> None:
     """The count is asserted on purpose: adding a tool is never incidental.
 
     Thirty-two after 1.8 added ``get_project_wbs``, ``archive_project`` and
@@ -47,8 +47,8 @@ def test_there_are_exactly_41_tools() -> None:
     two tools with the same public name would shadow each other in a client's listing
     with no error anywhere.
     """
-    assert len(ToolName) == 41
-    assert len({t.value for t in ToolName}) == 41
+    assert len(ToolName) == 46
+    assert len({t.value for t in ToolName}) == 46
 
 
 def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
@@ -57,7 +57,19 @@ def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
     assert set(ToolName) == MUTATIONS | LOCAL_WRITES | READ_TOOLS
     assert not any(t in MUTATION_MIN_ROLE for t in READ_TOOLS)
     assert ToolName.PREPARE_PROJECT_CLOSURE in READ_TOOLS
-    assert len(MUTATIONS) == 19
+    assert len(MUTATIONS) == 24
+
+
+def test_1_9_adds_public_replies_and_global_kb_writes() -> None:
+    expected = {
+        ToolName.SEND_PUBLIC_REPLY,
+        ToolName.CREATE_KB_ARTICLE,
+        ToolName.UPDATE_KB_ARTICLE,
+        ToolName.ARCHIVE_KB_ARTICLE,
+        ToolName.UNARCHIVE_KB_ARTICLE,
+    }
+    assert expected <= MUTATIONS
+    assert all(MUTATION_MIN_ROLE[tool] is Role.ORCHESTRATOR for tool in expected)
 
 
 def test_a_local_write_is_not_a_mutation_and_is_not_a_read() -> None:

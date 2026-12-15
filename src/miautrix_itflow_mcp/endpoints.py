@@ -3,8 +3,9 @@
 Values are paths relative to ``{ITFLOW_BASE_URL}/api/v1/``. Credentials may be read
 and created or updated in phase 1.2; the client supplies the decrypt password in the
 request body, and credential output entities discard secrets. There is deliberately
-no member for ``task_approvals/approve.php``, deletion, archiving, closing, billing,
-or ``ticket_replies/update.php``.
+no member for ``task_approvals/approve.php``, deletion, closing, billing, or
+``ticket_replies/update.php``. Project archive and KB archive/unarchive are the only
+archival routes.
 """
 
 from __future__ import annotations
@@ -58,3 +59,7 @@ class WriteEndpoint(StrEnum):
     DOCUMENTS_UPDATE = "documents/update.php"
     CREDENTIALS_CREATE = "credentials/create.php"
     CREDENTIALS_UPDATE = "credentials/update.php"
+    KB_ARTICLES_CREATE = "kb_articles/create.php"
+    KB_ARTICLES_UPDATE = "kb_articles/update.php"
+    KB_ARTICLES_ARCHIVE = "kb_articles/archive.php"
+    KB_ARTICLES_UNARCHIVE = "kb_articles/unarchive.php"

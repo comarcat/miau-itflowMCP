@@ -398,7 +398,7 @@ class Database:
         op_id: str,
         tool: str,
         payload_hash: str,
-        scope: dict[str, int | None],
+        scope: dict[str, int | bool | None],
         audit: dict[str, Any],
     ) -> tuple[str, dict[str, Any] | None, int | None]:
         return await asyncio.to_thread(
@@ -411,7 +411,7 @@ class Database:
         op_id: str,
         tool: str,
         payload_hash: str,
-        scope: dict[str, int | None],
+        scope: dict[str, int | bool | None],
         audit: dict[str, Any],
     ) -> tuple[str, dict[str, Any] | None, int | None]:
         with self._guard:
@@ -427,7 +427,8 @@ class Database:
                     db.execute(
                         "INSERT INTO operations("
                         "identity,operation_id,tool,payload_hash,status,created_at,updated_at,"
-                        "client_id,project_id,ticket_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        "client_id,project_id,ticket_id,global_scope) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             identity,
                             op_id,
@@ -439,6 +440,7 @@ class Database:
                             scope["client_id"],
                             scope["project_id"],
                             scope["ticket_id"],
+                            int(scope.get("global_scope", False) is True),
                         ),
                     )
                     audit_id = self._insert_audit(db, audit)

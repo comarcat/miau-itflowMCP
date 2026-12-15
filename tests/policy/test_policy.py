@@ -265,3 +265,45 @@ def test_public_reply_scope_uses_existing_err058_policy_and_client_allowlist() -
                 allowed_client_ids=allowed_clients,
             )
         assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+def test_global_kb_scope_requires_exact_explicit_identity_grant() -> None:
+    subject = policy(clients=frozenset({0, 10}))
+    scope = Scope(0, global_scope=True)
+    for tool in (
+        ToolName.CREATE_KB_ARTICLE,
+        ToolName.UPDATE_KB_ARTICLE,
+        ToolName.ARCHIVE_KB_ARTICLE,
+        ToolName.UNARCHIVE_KB_ARTICLE,
+    ):
+        granted = Identity(
+            "kb-agent", Role.ORCHESTRATOR, frozenset(), allowed_tools=frozenset({tool})
+        )
+        subject.authorize_scope(granted, tool, scope)
+        for identity in (
+            Identity("default", Role.ORCHESTRATOR, frozenset({0})),
+            Identity("empty", Role.ORCHESTRATOR, frozenset(), allowed_tools=frozenset()),
+            Identity(
+                "denied",
+                Role.ORCHESTRATOR,
+                frozenset(),
+                allowed_tools=frozenset({tool}),
+                denied_tools=frozenset({tool}),
+            ),
+            Identity("reader", Role.READER, frozenset(), allowed_tools=frozenset({tool})),
+        ):
+            with pytest.raises(AppError) as caught:
+                subject.authorize_scope(identity, tool, scope)
+            assert caught.value.code is ErrorCode.NOT_FOUND
+
+    granted = Identity(
+        "kb-agent",
+        Role.ORCHESTRATOR,
+        frozenset(),
+        allowed_tools=frozenset({ToolName.CREATE_KB_ARTICLE}),
+    )
+    with pytest.raises(AppError):
+        subject.authorize_scope(granted, ToolName.CREATE_DOCUMENT, scope)
+    assert not subject.allows(granted, scope)
+    with pytest.raises(AppError):
+        subject.authorize_scope(granted, ToolName.CREATE_KB_ARTICLE, Scope(0))

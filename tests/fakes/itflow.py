@@ -111,6 +111,7 @@ class FakeITFlow:
         first_response_status_mode: int = 2,
         clock: Any = None,
         loopback_mode: bool = False,
+        api_key_client_ids: set[int] | None = None,
     ) -> None:
         self.rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.requests: list[dict[str, Any]] = []
@@ -122,6 +123,7 @@ class FakeITFlow:
         self.client_notifications_enabled = client_notifications_enabled
         self.first_response_status_mode = first_response_status_mode
         self.loopback_mode = loopback_mode
+        self.api_key_client_ids = api_key_client_ids
         self._default_clock = clock is None
         self._clock_value = datetime(2026, 12, 10, tzinfo=UTC)
         self.clock = clock or (lambda: self._clock_value)
@@ -129,6 +131,9 @@ class FakeITFlow:
         self.ids: dict[str, int] = defaultdict(int)
         self.calls: dict[str, int] = defaultdict(int)
         self.faults: list[dict[str, Any]] = []
+        self.ignored_kb_update_fields: set[str] = set()
+        self.malformed_kb_tags = False
+        self._kb_tag_ids: dict[str, int] = {}
         self.project_templates: dict[int, list[dict[str, Any]]] = {
             101: [
                 {
@@ -283,6 +288,37 @@ class FakeITFlow:
 
     def seed_kb_article(self, **values: Any) -> dict[str, Any]:
         return self.seed("kb_articles", **values)
+
+    def _kb_api_tags(self, tags: Any) -> list[Any]:
+        if not isinstance(tags, list):
+            return tags
+        result: list[Any] = []
+        for tag in tags:
+            if isinstance(tag, dict):
+                result.append(deepcopy(tag))
+                continue
+            if not isinstance(tag, str):
+                result.append(deepcopy(tag))
+                continue
+            if tag.isascii() and tag.isdecimal():
+                tag_id = int(tag)
+                tag_name = tag
+            else:
+                tag_id = self._kb_tag_ids.setdefault(tag, len(self._kb_tag_ids) + 1)
+                tag_name = tag
+            result.append(
+                {
+                    "tag_id": tag_id,
+                    "tag_name": tag_name,
+                    "tag_description": None,
+                    "tag_kind": "kb_article",
+                    "tag_type": 13,
+                    "tag_color": "#64748b",
+                    "tag_icon": "",
+                    "tag_archived_at": None,
+                }
+            )
+        return result
 
     def seed_category(self, **values: Any) -> dict[str, Any]:
         return self.seed("categories", **values)
@@ -696,10 +732,11 @@ class FakeITFlow:
                     rows = [r for r in rows if r.get("ticket_reply_type") == reply_type]
             if not _intval(p.get("include_archived", 0)):
                 rows = [r for r in rows if not r.get("ticket_reply_archived_at")]
+            rows.sort(key=lambda row: _intval(row.get("ticket_reply_id")))
         if table == "kb_articles":
             # functions/kb.php:98 kbClientSql: given a client, ITFlow returns only its
             # published, client-visible or public articles, and never an agents-only one.
-            if not _intval(p.get("archived", 0)):
+            if "kb_article_id" not in p and not _intval(p.get("archived", 0)):
                 rows = [r for r in rows if not r.get("kb_article_archived_at")]
             if "client_id" in p:
                 cid = _intval(p["client_id"])
@@ -737,6 +774,33 @@ class FakeITFlow:
                         )
                     ).casefold()
                 ]
+            rows.sort(
+                key=lambda row: (
+                    str(row.get("kb_article_updated_at") or row.get("kb_article_created_at") or ""),
+                    _intval(row.get("kb_article_id")),
+                ),
+                reverse=True,
+            )
+            rows = [
+                {
+                    **row,
+                    "kb_article_summary": row.get("kb_article_summary") or None,
+                    "kb_article_all_clients": bool(_intval(row.get("kb_article_all_clients", 0))),
+                    "kb_article_client_ids": [
+                        client_id
+                        for client_id in row.get("kb_article_client_ids", [])
+                        if self.api_key_client_ids is None
+                        or _intval(client_id) in self.api_key_client_ids
+                    ],
+                    "kb_article_client_tag_ids": list(row.get("kb_article_client_tag_ids", [])),
+                    # api/v1/kb_articles/read.php calls tagApiAttach(), whose `tags`
+                    # array contains tagApiRow() objects rather than input strings.
+                    "tags": [None]
+                    if self.malformed_kb_tags
+                    else self._kb_api_tags(row.get("tags", [])),
+                }
+                for row in rows
+            ]
         if table == "categories":
             if not _intval(p.get("archived", 0)):
                 rows = [r for r in rows if not r.get("category_archived_at")]
@@ -1014,6 +1078,10 @@ class FakeITFlow:
             WriteEndpoint.TICKET_REPLIES_CREATE: self._replies_create,
             WriteEndpoint.DOCUMENTS_CREATE: self._documents_create,
             WriteEndpoint.DOCUMENTS_UPDATE: self._documents_update,
+            WriteEndpoint.KB_ARTICLES_CREATE: self._kb_articles_create,
+            WriteEndpoint.KB_ARTICLES_UPDATE: self._kb_articles_update,
+            WriteEndpoint.KB_ARTICLES_ARCHIVE: self._kb_articles_archive,
+            WriteEndpoint.KB_ARTICLES_UNARCHIVE: self._kb_articles_unarchive,
         }
         return handlers[e](b)
 
@@ -1838,6 +1906,168 @@ class FakeITFlow:
             fields["document_content_raw"] = str(fields["document_markdown"] or "")
         row.update(fields)
         row["document_updated_at"] = self._now()
+        return self._updated(), 200
+
+    def _kb_articles_create(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        # Pinned 26.12.9 api/v1/kb_articles/create.php and kb_article_model.php.
+        title = str(b.get("kb_article_title", ""))
+        if not title.strip() or len(title) > 200:
+            return self._fail("kb_article_title is required and is up to 200 characters.", 400)
+        if b.get("kb_article_markdown") is not None and b.get("kb_article_content") is not None:
+            return self._fail("Send either Markdown or HTML content.", 400)
+        summary = str(b.get("kb_article_summary", ""))
+        if len(summary) > 255:
+            return self._fail("kb_article_summary is up to 255 characters.", 400)
+        review = _intval(b.get("kb_article_review_months", 12))
+        if review not in {0, 3, 6, 12, 24}:
+            return self._fail("kb_article_review_months is 0, 3, 6, 12 or 24.", 400)
+        visibility = str(b.get("kb_article_visibility", "agents")).lower()
+        if visibility not in {"agents", "clients", "public"}:
+            return self._fail("kb_article_visibility is agents, clients or public.", 400)
+        category_id = _intval(b.get("kb_article_category_id", 0))
+        if category_id and not any(
+            _intval(c.get("category_id")) == category_id
+            and str(c.get("category_type", "")).casefold() == "kb"
+            for c in self.rows["categories"]
+        ):
+            return self._fail("kb_article_category_id is not a Knowledge Base category.", 400)
+        all_clients = _intval(b.get("kb_article_all_clients", 0)) == 1
+        client_ids = [_intval(item) for item in b.get("kb_article_client_ids", [])]
+        tag_ids = [_intval(item) for item in b.get("kb_article_client_tag_ids", [])]
+        if visibility == "clients" and not (all_clients or client_ids or tag_ids):
+            return self._fail("Shared client articles need an audience.", 400)
+        if self.api_key_client_ids is not None and any(
+            item not in self.api_key_client_ids for item in client_ids
+        ):
+            return self._fail("The API key user cannot reach one of those clients.", 400)
+        published = _intval(b.get("kb_article_published", 0)) == 1
+        markdown = b.get("kb_article_markdown")
+        content = str(b.get("kb_article_content", ""))
+        row = self._insert(
+            "kb_articles",
+            {
+                "kb_article_title": title,
+                "kb_article_summary": summary,
+                "kb_article_markdown": markdown,
+                "kb_article_content": content
+                if markdown is None
+                else _markdown_html(str(markdown)),
+                "kb_article_category_id": category_id,
+                "kb_article_review_months": review,
+                "kb_article_published_at": self._now() if published else None,
+                "kb_article_visibility": visibility,
+                "kb_article_all_clients": int(all_clients),
+                "kb_article_client_ids": client_ids,
+                "kb_article_client_tag_ids": tag_ids,
+                "kb_article_archived_at": None,
+                "kb_article_created_by": 1,
+                "kb_article_updated_by": 1,
+            },
+        )
+        row["tags"] = list(b.get("tags", []))
+        return self._created(row["kb_article_id"]), 200
+
+    def _kb_articles_update(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        row = self._find("kb_articles", "kb_article_id", _intval(b.get("kb_article_id", 0)))
+        if row is None:
+            return self._fail(UPDATE_FAILURE)
+        if row.get("kb_article_archived_at"):
+            return self._fail("That article is archived - unarchive it to change it.", 400)
+        fields = {
+            key: value
+            for key, value in b.items()
+            if key
+            in {
+                "kb_article_title",
+                "kb_article_markdown",
+                "kb_article_content",
+                "kb_article_summary",
+                "kb_article_category_id",
+                "kb_article_review_months",
+                "kb_article_published",
+                "kb_article_visibility",
+                "kb_article_all_clients",
+                "kb_article_client_tag_ids",
+                "kb_article_client_ids",
+                "tags",
+            }
+        }
+        if not fields:
+            return self._fail(UPDATE_FAILURE)
+        if "kb_article_title" in fields:
+            title = str(fields["kb_article_title"])
+            if not title.strip() or len(title) > 200:
+                return self._fail("kb_article_title is required and is up to 200 characters.", 400)
+            row["kb_article_title"] = title
+        if "kb_article_summary" in fields:
+            summary = str(fields["kb_article_summary"])
+            if len(summary) > 255:
+                return self._fail("kb_article_summary is up to 255 characters.", 400)
+            row["kb_article_summary"] = summary
+        if "kb_article_category_id" in fields:
+            row["kb_article_category_id"] = _intval(fields["kb_article_category_id"])
+        if "kb_article_review_months" in fields:
+            review = _intval(fields["kb_article_review_months"])
+            if review not in {0, 3, 6, 12, 24}:
+                return self._fail("kb_article_review_months is 0, 3, 6, 12 or 24.", 400)
+            row["kb_article_review_months"] = review
+        if "kb_article_published" in fields:
+            row["kb_article_published_at"] = self._now() if fields["kb_article_published"] else None
+        if "kb_article_visibility" in fields:
+            visibility = str(fields["kb_article_visibility"]).lower()
+            if visibility not in {"agents", "clients", "public"}:
+                return self._fail("kb_article_visibility is agents, clients or public.", 400)
+            row["kb_article_visibility"] = visibility
+        if "kb_article_all_clients" in fields:
+            row["kb_article_all_clients"] = int(bool(fields["kb_article_all_clients"]))
+        for key, stored_key in (
+            ("kb_article_client_tag_ids", "kb_article_client_tag_ids"),
+            ("kb_article_client_ids", "kb_article_client_ids"),
+        ):
+            if key in fields:
+                if key in self.ignored_kb_update_fields:
+                    continue
+                asked = [_intval(item) for item in fields[key]]
+                if key == "kb_article_client_ids":
+                    # The real API preserves audience assignments hidden from this API key.
+                    hidden = [
+                        item
+                        for item in row.get(stored_key, [])
+                        if self.api_key_client_ids is not None
+                        and _intval(item) not in self.api_key_client_ids
+                    ]
+                    asked = list(dict.fromkeys([*asked, *hidden]))
+                row[stored_key] = asked
+        if "kb_article_markdown" in fields:
+            row["kb_article_markdown"] = str(fields["kb_article_markdown"])
+            row["kb_article_content"] = _markdown_html(row["kb_article_markdown"])
+        elif "kb_article_content" in fields:
+            row["kb_article_markdown"] = None
+            row["kb_article_content"] = str(fields["kb_article_content"])
+        if "tags" in fields and "tags" not in self.ignored_kb_update_fields:
+            row["tags"] = list(fields["tags"])
+        row["kb_article_updated_at"] = self._now()
+        row["kb_article_updated_by"] = 1
+        return self._updated(), 200
+
+    def _kb_articles_archive(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        row = self._find("kb_articles", "kb_article_id", _intval(b.get("kb_article_id", 0)))
+        if row is None:
+            return self._fail(UPDATE_FAILURE)
+        if row.get("kb_article_archived_at"):
+            return self._fail("That article is archived already.", 400)
+        row["kb_article_archived_at"] = self._now()
+        row["kb_article_updated_at"] = self._now()
+        return self._updated(), 200
+
+    def _kb_articles_unarchive(self, b: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        row = self._find("kb_articles", "kb_article_id", _intval(b.get("kb_article_id", 0)))
+        if row is None:
+            return self._fail(UPDATE_FAILURE)
+        if not row.get("kb_article_archived_at"):
+            return self._fail("That article isn't archived.", 400)
+        row["kb_article_archived_at"] = None
+        row["kb_article_updated_at"] = self._now()
         return self._updated(), 200
 
     def _ticket_for_child(

@@ -170,6 +170,11 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
                 "list_assets",
                 "list_software",
                 "list_kb_articles",
+                "create_kb_article",
+                "update_kb_article",
+                "archive_kb_article",
+                "unarchive_kb_article",
+                "send_public_reply",
                 "list_categories",
                 "claim_work_package",
                 "release_work_package",
@@ -1019,6 +1024,29 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             "list_software": {},
             "list_kb_articles": {},
             "list_categories": {},
+            "create_kb_article": {
+                "kb_article_title": "Denied article",
+                "kb_article_markdown": "Fake test content",
+                "operation_id": "acceptance-denied-kb-create-001",
+            },
+            "update_kb_article": {
+                "kb_article_id": 1,
+                "kb_article_title": "Denied article update",
+                "operation_id": "acceptance-denied-kb-update-001",
+            },
+            "archive_kb_article": {
+                "kb_article_id": 1,
+                "operation_id": "acceptance-denied-kb-archive-001",
+            },
+            "unarchive_kb_article": {
+                "kb_article_id": 1,
+                "operation_id": "acceptance-denied-kb-unarchive-001",
+            },
+            "send_public_reply": {
+                "ticket_id": 1,
+                "text": "Denied fake public reply",
+                "operation_id": "acceptance-denied-public-reply-001",
+            },
             "create_credential": {
                 "name": "Denied credential",
                 "client_id": 0,
@@ -1060,11 +1088,12 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
         # A reader is refused everything that changes state, whether the change lands in
         # ITFlow (MUTATIONS) or only in this server's own store (LOCAL_WRITES).
         mutation_names = {tool.value for tool in (*MUTATIONS, *LOCAL_WRITES)}
+        request_count = len(app.kit.fake.requests)
         for name in sorted(mutation_names):
             result = await app.call("reader", name, args_by_tool[name])
             assert result.error and result.error.code is ErrorCode.FORBIDDEN, name
+        assert len(app.kit.fake.requests) == request_count
 
-        request_count = len(app.kit.fake.requests)
         for name in sorted(names):
             malicious = {
                 **args_by_tool[name],
@@ -1349,6 +1378,26 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             "list_kb_articles": (
                 "An article belongs to no single client; the listing is scoped to the client "
                 "it is read for."
+            ),
+            "create_kb_article": (
+                "Creation is global by the pinned ITFlow contract and requires an explicit "
+                "per-tool global grant."
+            ),
+            "update_kb_article": (
+                "Updates are global by the pinned ITFlow contract and require an explicit "
+                "per-tool global grant after an upstream article read."
+            ),
+            "archive_kb_article": (
+                "Archiving is limited to global KB articles and requires an explicit "
+                "per-tool global grant after an upstream article read."
+            ),
+            "unarchive_kb_article": (
+                "Unarchiving is limited to global KB articles and requires an explicit "
+                "per-tool global grant after an upstream article read."
+            ),
+            "send_public_reply": (
+                "The acceptance fixture leaves public replies unconfigured, so they fail before "
+                "upstream reads or writes."
             ),
             "list_categories": (
                 "Admin > Lists picker values are reference data with no client entity at all."

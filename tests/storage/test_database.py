@@ -51,6 +51,7 @@ async def test_migrations_lock_permissions_and_reopen_unknown(tmp_path) -> None:
         }
     )
     assert operations_columns["client_id"] == 1
+    assert operations_columns["global_scope"] == 1
     with pytest.raises(sqlite3.IntegrityError):
         await asyncio.to_thread(
             db._connection.execute,
@@ -666,10 +667,11 @@ async def test_upgrade_from_schema_nine_installs_public_reply_defaults(
             },
         )
     )
-    assert result[0] == 10
+    assert result[0] == 11
     assert result[1] == {}
     assert "public_reply_identity_permissions" in result[2]
     assert "public_reply_rate_events" in result[2]
+    assert "public_reply_claims" in result[2]
     defaults = await AdminStorage(
         upgraded, b"fake-migration-test-secret-key"
     ).load_public_reply_configuration()
@@ -678,3 +680,120 @@ async def test_upgrade_from_schema_nine_installs_public_reply_defaults(
     assert defaults["public_reply_ticket_cooldown_minutes"] == 10
     assert defaults["public_reply_client_daily_limit"] == 20
     await upgraded.close()
+
+
+async def _schema_ten_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Database, Path]:
+    source_dir = database_module.MIGRATIONS_DIR
+    prior_migrations = tmp_path / "schema-ten-migrations"
+    prior_migrations.mkdir()
+    for migration in source_dir.glob("[0-9][0-9][0-9]_*.sql"):
+        if int(migration.name[:3]) <= 10:
+            shutil.copyfile(migration, prior_migrations / migration.name)
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", prior_migrations)
+    path = tmp_path / "schema-ten.sqlite"
+    old = Database(path)
+    await old.start()
+    assert await old.admin_read(lambda db: db.execute("PRAGMA user_version").fetchone()[0]) == 10
+    await old.admin_write(
+        lambda db: (
+            db.execute(
+                "INSERT INTO operations(identity,operation_id,tool,payload_hash,status,"
+                "created_at,updated_at,client_id) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "legacy",
+                    "legacy-operation-001",
+                    "create_project",
+                    "a" * 64,
+                    "succeeded",
+                    "2026-12-01T00:00:00+00:00",
+                    "2026-12-01T00:00:00+00:00",
+                    0,
+                ),
+            ),
+            db.execute(
+                "INSERT INTO public_reply_rate_events(id,identity_name,client_id,ticket_id,"
+                "occurred_at_utc,decision,reason_code) VALUES(?,?,?,?,?,?,?)",
+                (
+                    41,
+                    "legacy",
+                    7,
+                    9,
+                    "2026-12-01T00:00:00+00:00",
+                    "rejected",
+                    "global_disabled",
+                ),
+            ),
+        )
+    )
+    await old.close()
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", source_dir)
+    return Database(path), path
+
+
+@pytest.mark.anyio
+async def test_upgrade_from_schema_ten_preserves_rows_and_defaults_legacy_scope_false(
+    tmp_path, monkeypatch
+) -> None:
+    upgraded, _ = await _schema_ten_database(tmp_path, monkeypatch)
+    await upgraded.start()
+    result = await upgraded.admin_read(
+        lambda db: (
+            int(db.execute("PRAGMA user_version").fetchone()[0]),
+            db.execute(
+                "SELECT client_id,project_id,ticket_id,global_scope FROM operations "
+                "WHERE identity='legacy' AND operation_id='legacy-operation-001'"
+            ).fetchone(),
+            db.execute(
+                "SELECT id,identity_name,client_id,ticket_id,decision,reason_code,operation_id "
+                "FROM public_reply_rate_events WHERE id=41"
+            ).fetchone(),
+        )
+    )
+    assert result[0] == 11
+    assert tuple(result[1]) == (0, None, None, 0)
+    assert tuple(result[2]) == (41, "legacy", 7, 9, "rejected", "global_disabled", None)
+    await upgraded.close()
+
+
+@pytest.mark.anyio
+async def test_schema_eleven_migration_failure_rolls_back_all_ddl_and_data_changes(
+    tmp_path, monkeypatch
+) -> None:
+    upgraded, path = await _schema_ten_database(tmp_path, monkeypatch)
+    source_dir = database_module.MIGRATIONS_DIR
+    migration_dir = tmp_path / "failing-migrations"
+    migration_dir.mkdir()
+    for migration in source_dir.glob("[0-9][0-9][0-9]_*.sql"):
+        shutil.copyfile(migration, migration_dir / migration.name)
+    migration = migration_dir / "011_public_reply_claims.sql"
+    migration.write_text(
+        migration.read_text(encoding="utf-8")
+        + "\nSELECT nonexistent_column FROM nonexistent_table;\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(database_module, "MIGRATIONS_DIR", migration_dir)
+    with pytest.raises(sqlite3.OperationalError):
+        await upgraded.start()
+
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(operations)")}
+        assert "global_scope" not in columns
+        event_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(public_reply_rate_events)")
+        }
+        assert "operation_id" not in event_columns
+        assert connection.execute(
+            "SELECT id,reason_code FROM public_reply_rate_events WHERE id=41"
+        ).fetchone() == (41, "global_disabled")
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='public_reply_claims'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        connection.close()

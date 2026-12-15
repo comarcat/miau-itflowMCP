@@ -94,7 +94,7 @@ async def test_the_bundle_reads_a_real_database_without_changing_it(
     bundle = _bundle(capsys)
     schema = bundle["database"]
     assert isinstance(schema, dict)
-    assert schema["user_version"] == 10
+    assert schema["user_version"] == 11
     assert "work_claims" in schema["tables"]  # type: ignore[operator]
     assert schema["audit_rows"] == 0
     # Opened read-only on purpose: producing a bundle must never be the thing that

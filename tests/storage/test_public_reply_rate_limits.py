@@ -210,6 +210,178 @@ async def test_parallel_rate_checks_serialize_and_only_one_ticket_decision_is_ac
     await database.close()
 
 
+def _claim(admin, identity, operation, digest, trigger, moment):
+    return admin.claim_public_reply(
+        identity,
+        operation,
+        digest,
+        1,
+        99,
+        trigger,
+        moment,
+        ticket_cooldown_minutes=10,
+        client_daily_limit=20,
+        company_signature="Fake Company",
+    )
+
+
+@pytest.mark.anyio
+async def test_public_reply_claim_is_idempotent_and_rejects_payload_mismatch(tmp_path) -> None:
+    database, admin = await _storage(tmp_path / "claim-idempotency.sqlite")
+    moment = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    digest = "a" * 64
+    first = await _claim(admin, "agent-a", "reply-op-0001", digest, 700, moment)
+    replay = await _claim(
+        admin, "agent-a", "reply-op-0001", digest, 700, moment + timedelta(seconds=1)
+    )
+    mismatch = await _claim(
+        admin, "agent-a", "reply-op-0001", "b" * 64, 700, moment + timedelta(seconds=2)
+    )
+    assert first.disposition == "claimed"
+    assert replay.disposition == "existing"
+    assert mismatch.disposition == "mismatch"
+    counts = await database.admin_read(
+        lambda db: (
+            db.execute("SELECT count(*) FROM public_reply_claims").fetchone()[0],
+            db.execute(
+                "SELECT count(*) FROM public_reply_rate_events WHERE decision='accepted'"
+            ).fetchone()[0],
+        )
+    )
+    assert counts == (1, 1)
+    assert await admin.complete_public_reply_claim("agent-a", "reply-op-0001", 701)
+    completed = await database.admin_read(
+        lambda db: db.execute(
+            "SELECT status,reply_id FROM public_reply_claims "
+            "WHERE identity_name=? AND operation_id=?",
+            ("agent-a", "reply-op-0001"),
+        ).fetchone()
+    )
+    assert tuple(completed) == ("succeeded", 701)
+    await database.close()
+
+
+@pytest.mark.anyio
+async def test_public_reply_claim_blocks_reusing_source_across_identities(tmp_path) -> None:
+    database, admin = await _storage(tmp_path / "claim-source.sqlite")
+    moment = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    accepted = await _claim(admin, "agent-a", "reply-op-0001", "a" * 64, 700, moment)
+    assert await admin.complete_public_reply_claim("agent-a", "reply-op-0001", 701)
+    duplicate = await _claim(
+        admin, "agent-b", "reply-op-0002", "b" * 64, 700, moment + timedelta(minutes=11)
+    )
+    assert accepted.disposition == "claimed"
+    assert duplicate.disposition == "rejected"
+    assert duplicate.reason_code == "source_already_claimed"
+    rows = await database.admin_read(
+        lambda db: db.execute(
+            "SELECT decision,reason_code FROM public_reply_rate_events ORDER BY id"
+        ).fetchall()
+    )
+    assert [(row[0], row[1]) for row in rows] == [
+        ("accepted", None),
+        ("rejected", "source_already_claimed"),
+    ]
+    await database.close()
+
+
+@pytest.mark.anyio
+async def test_internal_ticket_client_zero_is_supported_by_rate_events_and_claims(tmp_path) -> None:
+    database, admin = await _storage(tmp_path / "client-zero.sqlite")
+    moment = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    assert (
+        await admin.evaluate_public_reply_rate(
+            "agent-a",
+            0,
+            99,
+            moment,
+            ticket_cooldown_minutes=10,
+            client_daily_limit=20,
+        )
+        is None
+    )
+    claim = await admin.claim_public_reply(
+        "agent-a",
+        "internal-ticket-reply-001",
+        "c" * 64,
+        0,
+        100,
+        0,
+        moment + timedelta(minutes=1),
+        ticket_cooldown_minutes=10,
+        client_daily_limit=20,
+        company_signature="Fake Company",
+    )
+    assert claim.disposition == "claimed"
+    assert claim.company_signature == "Fake Company"
+    assert (
+        await database.admin_read(
+            lambda db: db.execute(
+                "SELECT count(*) FROM public_reply_rate_events WHERE client_id=0"
+            ).fetchone()[0]
+        )
+        == 2
+    )
+    await database.close()
+
+
+@pytest.mark.anyio
+async def test_parallel_claims_serialize_across_independent_connections(tmp_path) -> None:
+    database, admin = await _storage(tmp_path / "claim-parallel.sqlite")
+    second_database = Database(database.path)
+    second_connection = sqlite3.connect(
+        database.path, timeout=5, isolation_level=None, check_same_thread=False
+    )
+    second_connection.row_factory = sqlite3.Row
+    second_connection.execute("PRAGMA foreign_keys=ON")
+    second_connection.execute("PRAGMA busy_timeout=5000")
+    second_database._connection = second_connection
+    second_database._guard = threading.RLock()
+    second_admin = AdminStorage(second_database, KEY)
+    moment = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    claims = await asyncio.gather(
+        _claim(admin, "agent-a", "reply-op-0001", "a" * 64, 700, moment),
+        _claim(second_admin, "agent-b", "reply-op-0002", "b" * 64, 700, moment),
+    )
+    assert sorted(claim.disposition for claim in claims) == ["claimed", "rejected"]
+    totals = await database.admin_read(
+        lambda db: (
+            db.execute("SELECT count(*) FROM public_reply_claims").fetchone()[0],
+            db.execute(
+                "SELECT decision,count(*) FROM public_reply_rate_events "
+                "GROUP BY decision ORDER BY decision"
+            ).fetchall(),
+        )
+    )
+    assert totals[0] == 1
+    assert [(row[0], row[1]) for row in totals[1]] == [("accepted", 1), ("rejected", 1)]
+    await second_database.close()
+    await database.close()
+
+
+@pytest.mark.anyio
+async def test_pending_claim_survives_restart_and_blocks_new_operation(tmp_path) -> None:
+    path = tmp_path / "claim-restart.sqlite"
+    database, admin = await _storage(path)
+    moment = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    first = await _claim(admin, "agent-a", "reply-op-0001", "a" * 64, 700, moment)
+    assert first.disposition == "claimed"
+    await database.close()
+
+    reopened, reopened_admin = await _storage_reopen(path)
+    blocked = await _claim(
+        reopened_admin,
+        "agent-b",
+        "reply-op-0002",
+        "b" * 64,
+        701,
+        moment + timedelta(minutes=11),
+    )
+    assert blocked.disposition == "rejected"
+    assert blocked.reason_code == "operation_in_progress"
+    await reopened.close()
+
+
 @pytest.mark.anyio
 async def test_large_cooldown_minimum_dates_and_clock_rewind_fail_closed(tmp_path) -> None:
     database, admin = await _storage(tmp_path / "extreme-windows.sqlite")
@@ -328,7 +500,7 @@ async def test_configuration_validation_is_strict_and_transactional(tmp_path) ->
         _proposal(enabled=True),
         _proposal(ticket_cooldown_minutes=True),
         _proposal(client_daily_limit=0),
-        _proposal(client_ids=[0]),
+        _proposal(client_ids=[-1]),
         _proposal(identity_permissions={"unknown-agent": True}),
         {**_proposal(), "unexpected": "value"},
         _proposal(company_name="Line one\nLine two"),

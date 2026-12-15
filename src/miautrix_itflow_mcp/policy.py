@@ -12,6 +12,15 @@ from .runtime import RuntimeSnapshot
 class DefaultPolicy:
     """Apply ARCHITECTURE.md section 6 using ITFlow-read scope."""
 
+    _GLOBAL_KB_TOOLS = frozenset(
+        {
+            ToolName.CREATE_KB_ARTICLE,
+            ToolName.UPDATE_KB_ARTICLE,
+            ToolName.ARCHIVE_KB_ARTICLE,
+            ToolName.UNARCHIVE_KB_ARTICLE,
+        }
+    )
+
     def __init__(
         self,
         settings: Settings | SettingsSnapshot | RuntimeSnapshot,
@@ -39,6 +48,10 @@ class DefaultPolicy:
 
     def allows(self, identity: Identity, scope: Scope) -> bool:
         settings = self._current_settings()
+        # Global KB visibility is tool-specific and requires an explicit identity grant.
+        # Listing filtering has no ToolName, so it must never widen a global scope.
+        if scope.global_scope:
+            return False
         if (
             scope.client_id not in settings.allowed_client_ids
             or scope.client_id not in identity.client_ids
@@ -79,7 +92,16 @@ class DefaultPolicy:
         return True
 
     def authorize_scope(self, identity: Identity, tool: ToolName, scope: Scope) -> None:
-        del tool
+        if scope.global_scope:
+            if (
+                tool not in self._GLOBAL_KB_TOOLS
+                or identity.allowed_tools is None
+                or tool not in identity.allowed_tools
+                or tool in identity.denied_tools
+                or not identity_allows(identity, tool)
+            ):
+                raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
+            return
         if not self.allows(identity, scope):
             raise AppError(ErrorCode.NOT_FOUND, "The requested entity was not found.")
 

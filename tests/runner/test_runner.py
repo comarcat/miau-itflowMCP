@@ -30,10 +30,34 @@ from miautrix_itflow_mcp.runner import (
     WARNING_EXPIRED,
     OperationRunner,
     _payload_hash,
+    _scope_dict,
+    _scope_from_record,
 )
 from miautrix_itflow_mcp.storage import Database
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_global_scope_round_trips_and_legacy_or_malformed_records_fail_closed() -> None:
+    source = Scope(0, global_scope=True)
+    stored = _scope_dict(source)
+    assert stored["global_scope"] is True
+    assert _scope_from_record(
+        {"client_id": 0, "project_id": None, "ticket_id": None, **stored}
+    ).global_scope
+    assert not _scope_from_record(
+        {"client_id": 0, "project_id": None, "ticket_id": None}
+    ).global_scope
+    with pytest.raises(ValueError, match="global_scope must be a boolean"):
+        Scope(0, global_scope=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="global scope is reserved"):
+        Scope(17, global_scope=True)
+    for malformed in (2, -1, "true", None):
+        with pytest.raises(AppError) as caught:
+            _scope_from_record(
+                {"client_id": 0, "project_id": None, "ticket_id": None, "global_scope": malformed}
+            )
+        assert caught.value.code is ErrorCode.INTERNAL
 
 
 _CRASH_CHILD = r"""

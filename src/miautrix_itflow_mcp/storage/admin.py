@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import tomllib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -53,9 +54,22 @@ _PUBLIC_REPLY_REASONS = frozenset(
         "missing_company_name",
         "ticket_cooldown",
         "client_daily_limit",
+        "source_already_claimed",
+        "operation_in_progress",
     }
 )
 _SQLITE_INTEGER_MAX = (1 << 63) - 1
+
+
+@dataclass(frozen=True, slots=True)
+class PublicReplyClaim:
+    """Persistent idempotent claim for one public-reply operation and source reply."""
+
+    disposition: str
+    reason_code: str | None = None
+    reply_id: int | None = None
+    trigger_reply_id: int | None = None
+    company_signature: str | None = None
 
 
 def _utc_text(value: datetime) -> str:
@@ -497,7 +511,7 @@ class AdminStorage:
             or any(
                 not isinstance(item, int)
                 or isinstance(item, bool)
-                or item <= 0
+                or item < 0
                 or item > _SQLITE_INTEGER_MAX
                 for item in client_ids
             )
@@ -574,7 +588,7 @@ class AdminStorage:
         if (
             isinstance(client_id, bool)
             or not isinstance(client_id, int)
-            or client_id <= 0
+            or client_id < 0
             or client_id > _SQLITE_INTEGER_MAX
             or isinstance(ticket_id, bool)
             or not isinstance(ticket_id, int)
@@ -627,7 +641,7 @@ class AdminStorage:
             or not identity_name
             or isinstance(client_id, bool)
             or not isinstance(client_id, int)
-            or client_id <= 0
+            or client_id < 0
             or client_id > _SQLITE_INTEGER_MAX
             or isinstance(ticket_id, bool)
             or not isinstance(ticket_id, int)
@@ -656,8 +670,9 @@ class AdminStorage:
                 ).fetchone()
             # A future accepted timestamp indicates a clock rewind; fail closed until
             # wall time catches up instead of allowing a second event for that ticket.
+            reason: str | None = None
             if future_ticket_event is not None or ticket_recent is not None:
-                reason: str | None = "ticket_cooldown"
+                reason = "ticket_cooldown"
             else:
                 daily_count = int(
                     db.execute(
@@ -683,6 +698,298 @@ class AdminStorage:
             return reason
 
         return await self.database.admin_write(write)
+
+    async def claim_public_reply(
+        self,
+        identity_name: str,
+        operation_id: str,
+        payload_hash: str,
+        client_id: int,
+        ticket_id: int,
+        trigger_reply_id: int,
+        occurred_at: datetime,
+        *,
+        ticket_cooldown_minutes: int,
+        client_daily_limit: int,
+        company_signature: str,
+    ) -> PublicReplyClaim:
+        """Atomically reserve an operation, its source reply and its rate-limit slot.
+
+        The caller supplies a digest of its validated arguments; message text itself is
+        never persisted here. A zero trigger ID means the complete upstream reply list
+        was verified empty. Claims survive restart so a POST with an uncertain outcome
+        cannot release the source reply to a different operation or identity.
+        """
+        for value in (ticket_cooldown_minutes, client_daily_limit):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value <= 0
+                or value > _SQLITE_INTEGER_MAX
+            ):
+                raise ValueError("Invalid public reply rate limit.")
+        if (
+            not isinstance(identity_name, str)
+            or not identity_name
+            or not isinstance(operation_id, str)
+            or not operation_id
+            or not isinstance(payload_hash, str)
+            or len(payload_hash) != 64
+            or any(ch not in "0123456789abcdef" for ch in payload_hash)
+            or isinstance(client_id, bool)
+            or not isinstance(client_id, int)
+            or client_id < 0
+            or client_id > _SQLITE_INTEGER_MAX
+            or not isinstance(company_signature, str)
+            or not company_signature.strip()
+            or any(
+                ord(character) < 32 or 127 <= ord(character) < 160
+                for character in company_signature
+            )
+            or isinstance(ticket_id, bool)
+            or not isinstance(ticket_id, int)
+            or ticket_id <= 0
+            or ticket_id > _SQLITE_INTEGER_MAX
+            or isinstance(trigger_reply_id, bool)
+            or not isinstance(trigger_reply_id, int)
+            or trigger_reply_id < 0
+            or trigger_reply_id > _SQLITE_INTEGER_MAX
+        ):
+            raise ValueError("Invalid public reply claim.")
+
+        stamp = _utc_text(occurred_at)
+        now = occurred_at.astimezone(UTC)
+        cooldown_boundary, cooldown_saturated = _subtract_utc_minutes(now, ticket_cooldown_minutes)
+        cooldown_start = _utc_text(cooldown_boundary)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        day_end = now.replace(hour=23, minute=59, second=59, microsecond=999999).isoformat()
+
+        def write(db: sqlite3.Connection) -> PublicReplyClaim:
+            reason: str | None = None
+            prior = db.execute(
+                "SELECT payload_hash,client_id,ticket_id,trigger_reply_id,status,reply_id,"
+                "company_signature "
+                "FROM public_reply_claims WHERE identity_name=? AND operation_id=?",
+                (identity_name, operation_id),
+            ).fetchone()
+            if prior is not None:
+                if (
+                    prior[0] != payload_hash
+                    or int(prior[1]) != client_id
+                    or int(prior[2]) != ticket_id
+                ):
+                    return PublicReplyClaim("mismatch")
+                return PublicReplyClaim(
+                    "existing",
+                    reply_id=prior[5],
+                    trigger_reply_id=int(prior[3]),
+                    company_signature=str(prior[6]),
+                )
+
+            unresolved = db.execute(
+                "SELECT 1 FROM public_reply_claims WHERE ticket_id=? AND status='pending' LIMIT 1",
+                (ticket_id,),
+            ).fetchone()
+            upstream_operation = db.execute(
+                "SELECT 1 FROM operations WHERE ticket_id=? AND tool='send_public_reply' "
+                "AND status IN ('pending','unknown') AND NOT (identity=? AND operation_id=?) "
+                "LIMIT 1",
+                (ticket_id, identity_name, operation_id),
+            ).fetchone()
+            if unresolved is not None or upstream_operation is not None:
+                reason = "operation_in_progress"
+                self._insert_public_reply_rate_event(
+                    db, identity_name, operation_id, client_id, ticket_id, stamp, reason
+                )
+                return PublicReplyClaim("rejected", reason)
+
+            used_source = db.execute(
+                "SELECT 1 FROM public_reply_claims WHERE ticket_id=? AND trigger_reply_id=? "
+                "LIMIT 1",
+                (ticket_id, trigger_reply_id),
+            ).fetchone()
+            if used_source is not None:
+                reason = "source_already_claimed"
+                self._insert_public_reply_rate_event(
+                    db, identity_name, operation_id, client_id, ticket_id, stamp, reason
+                )
+                return PublicReplyClaim("rejected", reason)
+
+            future_ticket_event = db.execute(
+                "SELECT 1 FROM public_reply_rate_events WHERE decision='accepted' "
+                "AND ticket_id=? AND occurred_at_utc>? LIMIT 1",
+                (ticket_id, stamp),
+            ).fetchone()
+            if cooldown_saturated:
+                ticket_recent = db.execute(
+                    "SELECT 1 FROM public_reply_rate_events WHERE decision='accepted' "
+                    "AND ticket_id=? AND occurred_at_utc>=? AND occurred_at_utc<=? LIMIT 1",
+                    (ticket_id, cooldown_start, stamp),
+                ).fetchone()
+            else:
+                ticket_recent = db.execute(
+                    "SELECT 1 FROM public_reply_rate_events WHERE decision='accepted' "
+                    "AND ticket_id=? AND occurred_at_utc>? AND occurred_at_utc<=? LIMIT 1",
+                    (ticket_id, cooldown_start, stamp),
+                ).fetchone()
+            if future_ticket_event is not None or ticket_recent is not None:
+                reason = "ticket_cooldown"
+            else:
+                daily_count = int(
+                    db.execute(
+                        "SELECT count(*) FROM public_reply_rate_events "
+                        "WHERE decision='accepted' AND client_id=? "
+                        "AND occurred_at_utc>=? AND occurred_at_utc<=?",
+                        (client_id, day_start, day_end),
+                    ).fetchone()[0]
+                )
+                reason = "client_daily_limit" if daily_count >= client_daily_limit else None
+
+            if reason is not None:
+                self._insert_public_reply_rate_event(
+                    db, identity_name, operation_id, client_id, ticket_id, stamp, reason
+                )
+                return PublicReplyClaim("rejected", reason)
+
+            db.execute(
+                "INSERT INTO public_reply_claims(identity_name,operation_id,payload_hash,"
+                "client_id,ticket_id,trigger_reply_id,company_signature,status,created_at_utc) "
+                "VALUES(?,?,?,?,?,?,?,'pending',?)",
+                (
+                    identity_name,
+                    operation_id,
+                    payload_hash,
+                    client_id,
+                    ticket_id,
+                    trigger_reply_id,
+                    company_signature,
+                    stamp,
+                ),
+            )
+            self._insert_public_reply_rate_event(
+                db, identity_name, operation_id, client_id, ticket_id, stamp, None
+            )
+            return PublicReplyClaim(
+                "claimed",
+                trigger_reply_id=trigger_reply_id,
+                company_signature=company_signature,
+            )
+
+        return await self.database.admin_write(write)
+
+    async def find_public_reply_claim(
+        self, identity_name: str, operation_id: str, payload_hash: str, ticket_id: int
+    ) -> PublicReplyClaim | None:
+        """Find this operation's original source before evaluating a changed latest reply."""
+        row = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT payload_hash,ticket_id,reply_id,trigger_reply_id,company_signature "
+                "FROM public_reply_claims "
+                "WHERE identity_name=? AND operation_id=?",
+                (identity_name, operation_id),
+            ).fetchone()
+        )
+        if row is None:
+            return None
+        if row[0] != payload_hash or int(row[1]) != ticket_id:
+            return PublicReplyClaim("mismatch")
+        return PublicReplyClaim(
+            "existing",
+            reply_id=row[2],
+            trigger_reply_id=int(row[3]),
+            company_signature=str(row[4]),
+        )
+
+    @staticmethod
+    def _insert_public_reply_rate_event(
+        db: sqlite3.Connection,
+        identity_name: str,
+        operation_id: str,
+        client_id: int,
+        ticket_id: int,
+        stamp: str,
+        reason_code: str | None,
+    ) -> None:
+        db.execute(
+            "INSERT INTO public_reply_rate_events(identity_name,operation_id,client_id,"
+            "ticket_id,occurred_at_utc,decision,reason_code) VALUES(?,?,?,?,?,?,?)",
+            (
+                identity_name,
+                operation_id,
+                client_id,
+                ticket_id,
+                stamp,
+                "rejected" if reason_code else "accepted",
+                reason_code,
+            ),
+        )
+
+    async def complete_public_reply_claim(
+        self, identity_name: str, operation_id: str, reply_id: int
+    ) -> bool:
+        """Mark a claim complete only after the public reply was verified by rereading."""
+        if (
+            isinstance(reply_id, bool)
+            or not isinstance(reply_id, int)
+            or reply_id <= 0
+            or reply_id > _SQLITE_INTEGER_MAX
+        ):
+            raise ValueError("Invalid public reply ID.")
+
+        def write(db: sqlite3.Connection) -> bool:
+            cursor = db.execute(
+                "UPDATE public_reply_claims SET status='succeeded',reply_id=? "
+                "WHERE identity_name=? AND operation_id=? AND status='pending'",
+                (reply_id, identity_name, operation_id),
+            )
+            return cursor.rowcount == 1
+
+        return await self.database.admin_write(write)
+
+    async def release_public_reply_claim(self, identity_name: str, operation_id: str) -> bool:
+        """Release a claim only after the caller proves no write step was reserved."""
+
+        def write(db: sqlite3.Connection) -> bool:
+            row = db.execute(
+                "SELECT ticket_id FROM public_reply_claims WHERE identity_name=? "
+                "AND operation_id=? AND status='pending'",
+                (identity_name, operation_id),
+            ).fetchone()
+            if row is None:
+                return False
+            operation = db.execute(
+                "SELECT 1 FROM operations WHERE identity=? AND operation_id=? "
+                "AND status IN ('pending','unknown','succeeded') LIMIT 1",
+                (identity_name, operation_id),
+            ).fetchone()
+            if operation is not None:
+                return False
+            db.execute(
+                "DELETE FROM public_reply_rate_events WHERE identity_name=? AND operation_id=? "
+                "AND decision='accepted'",
+                (identity_name, operation_id),
+            )
+            db.execute(
+                "DELETE FROM public_reply_claims WHERE identity_name=? AND operation_id=? "
+                "AND status='pending'",
+                (identity_name, operation_id),
+            )
+            return True
+
+        return await self.database.admin_write(write)
+
+    async def public_reply_is_own_reply(self, ticket_id: int, reply_id: int) -> bool:
+        """Check durable reply IDs from previously verified MCP sends."""
+        return await self.database.admin_read(
+            lambda db: (
+                db.execute(
+                    "SELECT 1 FROM public_reply_claims WHERE ticket_id=? AND reply_id=? "
+                    "AND status='succeeded' LIMIT 1",
+                    (ticket_id, reply_id),
+                ).fetchone()
+                is not None
+            )
+        )
 
     async def runtime_generation(
         self,

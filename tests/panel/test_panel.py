@@ -161,7 +161,7 @@ async def test_public_reply_settings_require_login_csrf_and_save_atomically(tmp_
             {"name": "agent-a", "identity_enabled": True, "enabled": True}
         ]
 
-        invalid = {**proposal, "company_name": "Changed", "client_ids": [0]}
+        invalid = {**proposal, "company_name": "Changed", "client_ids": [-1]}
         rejected = await client.patch("/api/public-replies", json=invalid, headers=headers)
         assert rejected.status_code == 400
         unknown_identity = {**proposal, "identity_permissions": {"unknown": True}}
