@@ -30,8 +30,9 @@ diagnóstico. La reconciliación tras un reinicio se probó con ITFlow simulado.
 Se mantiene LXC nativo y Docker queda fuera del alcance. Evidencia: MST-23,
 nota 151.
 
-Los dos tickets de validación mantienen su estado abierto en ITFlow. El conector
-rechazó resolverlos por su precondición y ambos tienen un contacto asociado.
+El propietario se encarga del cierre de MST-22 y MST-23 en la interfaz de ITFlow.
+En el último intento automatizado ambos seguían abiertos y el conector rechazó
+resolverlos por su precondición. Las notas 152 y 151 conservan la evidencia.
 
 ## 2.0 — Publicación comunitaria y diseño final
 
