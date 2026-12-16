@@ -5,6 +5,27 @@ juzgarlo sin leer 71 decisiones y 68 defectos. Dice lo que hay, lo que no hay a 
 está roto y lo que nadie ha comprobado todavía. Donde una afirmación está medida, lo dice; donde no,
 también.
 
+## Actualización operativa del 2026-12-16
+
+Producción ejecuta **1.10.0** (release `cf8333295282bcc0`, esquema SQLite 12).
+Incluye los hitos funcionales de 1.11 y 1.12. Las cifras y afirmaciones del informe
+del 14 de diciembre que siguen son evidencia histórica.
+
+| Área | Capacidades vigentes |
+|---|---|
+| Mesa de servicio | Consultar clientes, inventario autorizado, proyectos, tickets y tareas; gestionar paquetes de trabajo, notas internas, bloqueos y solicitudes de aprobación según los permisos. |
+| Respuestas y conocimiento | Leer respuestas públicas; preparar envíos con firma, límites y protección contra bucles cuando se autoricen. El envío público está desactivado por defecto. Leer KB y gestionar artículos con permisos globales explícitos por herramienta. |
+| Coordinación | Reclamar, transferir, liberar y listar trabajo local entre agentes; ver reclamaciones y operaciones pendientes desde el panel. |
+| Identidades | Alta, rotación y revocación de tokens MCP; entrega de la clave al crear o rotar mediante un diálogo de una sola visualización. |
+| Credenciales | Solicitudes auditadas de metadatos y control por cliente y credencial. La aprobación requiere comprobar el cliente propietario; el uso de secretos sigue desactivado. |
+| Operación | Registro estructurado, métricas, exportación de auditoría y diagnóstico sin secretos. Respaldo SQLite y recuperación desde snapshot ensayados en un clon LXC. |
+
+1.11 se verificó con dos sesiones MCP y un upstream simulado. La reconciliación
+tras el reinicio también se probó con ITFlow simulado. El clon quedó saludable con
+la base íntegra en esquema 12 tras restaurar y ajustar la red. Se mantiene LXC
+nativo sin Docker. El trabajo de **2.0 queda pendiente**. Véase
+[el roadmap actualizado](PLAN-RESTANTE.md).
+
 ---
 
 ## 1. Qué es
