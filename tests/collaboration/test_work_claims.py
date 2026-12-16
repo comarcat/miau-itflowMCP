@@ -55,7 +55,7 @@ def test_claims_are_local_writes_and_never_reach_itflow() -> None:
         ToolName.CLAIM_WORK_PACKAGE,
         ToolName.RELEASE_WORK_PACKAGE,
         ToolName.HANDOVER_WORK_PACKAGE,
-    } == LOCAL_WRITES
+    } == LOCAL_WRITES - {ToolName.REQUEST_CREDENTIAL_METADATA_ACCESS}
     assert MUTATIONS.isdisjoint(LOCAL_WRITES)
     # Listing claims changes nothing, so it is an ordinary read.
     assert ToolName.LIST_WORK_CLAIMS in READ_TOOLS
