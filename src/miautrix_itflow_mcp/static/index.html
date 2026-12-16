@@ -112,6 +112,14 @@
         <div id="open-operations"></div>
       </section>
 
+      <section id="credential-metadata-section">
+        <h2>Credential metadata requests</h2>
+        <p>Requests contain an ID only. Grants stay blocked until trusted ITFlow metadata can verify the owning client; no secret is retrieved.</p>
+        <button id="refresh-credential-metadata" type="button">Refresh requests</button>
+        <div id="credential-metadata-requests"></div>
+        <p id="credential-metadata-status" role="status" aria-live="polite"></p>
+      </section>
+
       <section id="audit-section">
         <h2>Audit</h2>
         <form id="audit-search">

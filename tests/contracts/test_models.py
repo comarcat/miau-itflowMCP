@@ -33,10 +33,11 @@ EXECUTOR_TOOLS = {
     ToolName.CLAIM_WORK_PACKAGE,
     ToolName.RELEASE_WORK_PACKAGE,
     ToolName.HANDOVER_WORK_PACKAGE,
+    ToolName.REQUEST_CREDENTIAL_METADATA_ACCESS,
 }
 
 
-def test_there_are_exactly_46_tools() -> None:
+def test_there_are_exactly_47_tools() -> None:
     """The count is asserted on purpose: adding a tool is never incidental.
 
     Thirty-two after 1.8 added ``get_project_wbs``, ``archive_project`` and
@@ -44,11 +45,11 @@ def test_there_are_exactly_46_tools() -> None:
     ``list_assets`` and ``list_software``, and thirty-seven once it added
     ``list_kb_articles`` and ``list_categories``; forty-one once 1.11 added the four
     work-claim tools. The second line matters more than the first:
-    two tools with the same public name would shadow each other in a client's listing
-    with no error anywhere.
+    Forty-seven includes the ID-only 1.10 credential metadata request. Two tools with the
+    same public name would shadow each other in a client's listing with no error anywhere.
     """
-    assert len(ToolName) == 46
-    assert len({t.value for t in ToolName}) == 46
+    assert len(ToolName) == 47
+    assert len({t.value for t in ToolName}) == 47
 
 
 def test_every_mutation_has_a_role_entry_and_readers_have_none() -> None:
@@ -73,7 +74,7 @@ def test_1_9_adds_public_replies_and_global_kb_writes() -> None:
 
 
 def test_a_local_write_is_not_a_mutation_and_is_not_a_read() -> None:
-    """1.11 split the two kinds of change, and the split has to stay split.
+    """1.11 split the two kinds of change, and 1.10 added one local metadata request.
 
     A mutation reaches ITFlow and needs an operation_id so a POST that may have landed is
     reconciled instead of repeated. A local write is one serialized transaction here and
@@ -83,7 +84,7 @@ def test_a_local_write_is_not_a_mutation_and_is_not_a_read() -> None:
     assert MUTATIONS.isdisjoint(LOCAL_WRITES)
     assert LOCAL_WRITES.isdisjoint(READ_TOOLS)
     assert set(LOCAL_WRITE_MIN_ROLE) == LOCAL_WRITES
-    assert len(LOCAL_WRITES) == 3
+    assert len(LOCAL_WRITES) == 4
     # Listing claims changes nothing, so it stays a read.
     assert ToolName.LIST_WORK_CLAIMS in READ_TOOLS
 

@@ -394,7 +394,8 @@ class AdminStorage:
         rows = await self.database.admin_read(
             lambda db: db.execute(
                 "SELECT name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id,expires_at,allowed_tools_json,denied_tools_json "
+                "ticket_ids_json,agent_id,expires_at,allowed_tools_json,denied_tools_json,"
+                "allowed_credential_scopes_json "
                 "FROM identities WHERE enabled=1 ORDER BY name"
             ).fetchall()
         )
@@ -411,6 +412,7 @@ class AdminStorage:
                     **({} if not row[7] else {"expires_at": row[7]}),
                     **({} if not row[8] else {"allowed_tools": json.loads(row[8])}),
                     **({} if not row[9] else {"denied_tools": json.loads(row[9])}),
+                    **({} if not row[10] else {"allowed_credential_scopes": json.loads(row[10])}),
                 }
                 for row in rows
             ]
@@ -473,6 +475,98 @@ class AdminStorage:
             ).fetchone()
         )
         return row is not None and bool(row[0]) and bool(row[1])
+
+    async def credential_metadata_requests(self) -> list[dict[str, object]]:
+        rows = await self.database.admin_read(
+            lambda db: db.execute(
+                "SELECT id,identity_name,credential_id,status,created_at FROM "
+                "credential_metadata_requests ORDER BY created_at DESC,id DESC LIMIT 500"
+            ).fetchall()
+        )
+        return [
+            {
+                "request_id": int(row[0]),
+                "identity": str(row[1]),
+                "credential_id": int(row[2]),
+                "status": str(row[3]),
+                "created_at": str(row[4]),
+            }
+            for row in rows
+        ]
+
+    async def decide_credential_metadata_request(
+        self,
+        request_id: int,
+        *,
+        approve: bool,
+        actor: str,
+        source: str,
+    ) -> bool:
+        """Deny locally; refuse grants until credential ownership is trusted and rechecked."""
+        if approve:
+            return False
+        now = _utc_text(datetime.now(UTC))
+
+        def write(db: sqlite3.Connection) -> bool:
+            row = db.execute(
+                "SELECT identity_name,credential_id,status "
+                "FROM credential_metadata_requests WHERE id=?",
+                (request_id,),
+            ).fetchone()
+            if row is None or row[2] != "pending":
+                return False
+            db.execute(
+                "UPDATE credential_metadata_requests SET status='denied',decided_at=? WHERE id=?",
+                (now, request_id),
+            )
+            db.execute(
+                "INSERT INTO admin_audit("
+                "timestamp,actor,action,source,detail_json) VALUES(?,?,?,?,?)",
+                (
+                    now,
+                    actor,
+                    "credential_metadata.denied",
+                    source,
+                    json.dumps(
+                        {"request_id": request_id, "credential_id": int(row[1])},
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            return True
+
+        return await self.database.admin_write(write)
+
+    async def refuse_credential_metadata_grant(
+        self, request_id: int, *, actor: str, source: str
+    ) -> bool:
+        """Audit a grant refusal without changing the pending request or creating a grant."""
+        now = _utc_text(datetime.now(UTC))
+
+        def write(db: sqlite3.Connection) -> bool:
+            row = db.execute(
+                "SELECT credential_id,status FROM credential_metadata_requests WHERE id=?",
+                (request_id,),
+            ).fetchone()
+            if row is None or row[1] != "pending":
+                return False
+            db.execute(
+                "INSERT INTO admin_audit("
+                "timestamp,actor,action,source,detail_json) VALUES(?,?,?,?,?)",
+                (
+                    now,
+                    actor,
+                    "credential_metadata.grant_refused",
+                    source,
+                    json.dumps(
+                        {"request_id": request_id, "credential_id": int(row[0])},
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            return True
+
+        return await self.database.admin_write(write)
 
     async def save_public_reply_configuration(
         self,
@@ -1479,6 +1573,7 @@ class AdminStorage:
         expires_in_days: int | None = DEFAULT_TOKEN_DAYS,
         allowed_tools: list[str] | None = None,
         denied_tools: list[str] | None = None,
+        allowed_credential_scopes: list[tuple[int, int]] | None = None,
     ) -> str:
         """Create an identity and atomically store only its token fingerprint."""
         from ..config import expiry_from_days, hash_token
@@ -1494,8 +1589,9 @@ class AdminStorage:
         def write(db: sqlite3.Connection) -> None:
             db.execute(
                 "INSERT INTO identities(name,role,token_sha256,client_ids_json,project_ids_json,"
-                "ticket_ids_json,agent_id,expires_at,allowed_tools_json,denied_tools_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "ticket_ids_json,agent_id,expires_at,allowed_tools_json,denied_tools_json,"
+                "allowed_credential_scopes_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     name,
                     role,
@@ -1507,6 +1603,9 @@ class AdminStorage:
                     expires_at,
                     None if allowed_tools is None else json.dumps(allowed_tools),
                     None if not denied_tools else json.dumps(denied_tools),
+                    None
+                    if not allowed_credential_scopes
+                    else json.dumps(allowed_credential_scopes),
                 ),
             )
             db.execute(
@@ -1528,6 +1627,7 @@ class AdminStorage:
                             # this row.
                             "allowed_tools": allowed_tools,
                             "denied_tools": denied_tools or None,
+                            "allowed_credential_scopes": allowed_credential_scopes or None,
                         },
                         separators=(",", ":"),
                     ),
@@ -1572,6 +1672,7 @@ class AdminStorage:
         ticket_ids: list[int] | None,
         allowed_tools: list[str] | None,
         denied_tools: list[str] | None,
+        allowed_credential_scopes: list[tuple[int, int]] | None,
         actor: str,
         source: str,
     ) -> bool:
@@ -1593,14 +1694,16 @@ class AdminStorage:
         def write(db: sqlite3.Connection) -> bool:
             before = db.execute(
                 "SELECT role,client_ids_json,project_ids_json,ticket_ids_json,"
-                "allowed_tools_json,denied_tools_json,agent_id FROM identities WHERE name=?",
+                "allowed_tools_json,denied_tools_json,agent_id,allowed_credential_scopes_json "
+                "FROM identities WHERE name=?",
                 (name,),
             ).fetchone()
             if before is None:
                 return False
             cursor = db.execute(
                 "UPDATE identities SET role=?,client_ids_json=?,project_ids_json=?,"
-                "ticket_ids_json=?,allowed_tools_json=?,denied_tools_json=? WHERE name=?",
+                "ticket_ids_json=?,allowed_tools_json=?,denied_tools_json=?,"
+                "allowed_credential_scopes_json=? WHERE name=?",
                 (
                     role,
                     json.dumps(client_ids),
@@ -1608,6 +1711,13 @@ class AdminStorage:
                     None if ticket_ids is None else json.dumps(ticket_ids),
                     None if allowed_tools is None else json.dumps(allowed_tools),
                     None if not denied_tools else json.dumps(denied_tools),
+                    (
+                        before[7]
+                        if allowed_credential_scopes is None
+                        else None
+                        if not allowed_credential_scopes
+                        else json.dumps(allowed_credential_scopes)
+                    ),
                     name,
                 ),
             )
@@ -1632,6 +1742,9 @@ class AdminStorage:
                                 "ticket_ids": json.loads(before[3]) if before[3] else None,
                                 "allowed_tools": json.loads(before[4]) if before[4] else None,
                                 "denied_tools": json.loads(before[5]) if before[5] else None,
+                                "allowed_credential_scopes": json.loads(before[7])
+                                if before[7]
+                                else None,
                             },
                             "after": {
                                 "role": role,
@@ -1640,6 +1753,11 @@ class AdminStorage:
                                 "ticket_ids": ticket_ids,
                                 "allowed_tools": allowed_tools,
                                 "denied_tools": denied_tools or None,
+                                "allowed_credential_scopes": (
+                                    json.loads(before[7]) if before[7] else None
+                                )
+                                if allowed_credential_scopes is None
+                                else allowed_credential_scopes or None,
                             },
                         },
                         separators=(",", ":"),

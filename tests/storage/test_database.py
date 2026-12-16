@@ -667,7 +667,7 @@ async def test_upgrade_from_schema_nine_installs_public_reply_defaults(
             },
         )
     )
-    assert result[0] == 11
+    assert result[0] == 12
     assert result[1] == {}
     assert "public_reply_identity_permissions" in result[2]
     assert "public_reply_rate_events" in result[2]
@@ -751,7 +751,7 @@ async def test_upgrade_from_schema_ten_preserves_rows_and_defaults_legacy_scope_
             ).fetchone(),
         )
     )
-    assert result[0] == 11
+    assert result[0] == 12
     assert tuple(result[1]) == (0, None, None, 0)
     assert tuple(result[2]) == (41, "legacy", 7, 9, "rejected", "global_disabled", None)
     await upgraded.close()

@@ -100,6 +100,7 @@ _IDENTITY_KEYS = frozenset(
         "expires_at",
         "allowed_tools",
         "denied_tools",
+        "allowed_credential_scopes",
     }
 )
 
@@ -468,6 +469,24 @@ def validate_identity_mapping(
             else:
                 sets[key] = frozenset(raw)
 
+        raw_credential_scopes = entry.get("allowed_credential_scopes", [])
+        credential_scopes: frozenset[tuple[int, int]] = frozenset()
+        if not isinstance(raw_credential_scopes, list) or any(
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(not isinstance(value, int) or isinstance(value, bool) for value in pair)
+            or pair[0] < 0
+            or pair[1] <= 0
+            for pair in raw_credential_scopes
+        ):
+            problems.add(
+                f"{label}: 'allowed_credential_scopes' must contain "
+                "(client ID, credential ID) pairs."
+            )
+            ok = False
+        else:
+            credential_scopes = frozenset((pair[0], pair[1]) for pair in raw_credential_scopes)
+
         if role is Role.EXECUTOR and not (sets.get("ticket_ids") or sets.get("project_ids")):
             problems.add(f"{label}: an executor needs non-empty 'ticket_ids' or 'project_ids'.")
             ok = False
@@ -486,6 +505,7 @@ def validate_identity_mapping(
                     expires_at=None if expires_at is None else str(expires_at),
                     allowed_tools=tool_sets["allowed_tools"],
                     denied_tools=tool_sets["denied_tools"] or frozenset(),
+                    allowed_credential_scopes=credential_scopes,
                 )
             )
             credentials.append(TokenCredential(name, token_hash.lower()))

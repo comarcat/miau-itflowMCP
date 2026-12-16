@@ -249,6 +249,19 @@ instalación. No es parte del MCP y no debería vivir en este repositorio.
 
 ### Decisión 7 — el alcance de credenciales es por cliente, y no hay nada más fino
 
+### Entrega 1.10 — metadatos denegados por defecto
+
+La identidad puede nombrar pares `(client_id, credential_id)` explícitos en `allowed_credential_scopes`;
+la lista vacía no permite metadatos. Cada par se intersecta con el cliente, proyecto y ticket
+permitidos, y ambos valores efectivos proceden de una fila devuelta por ITFlow.
+`request_credential_metadata_access`
+registra una petición local con el ID únicamente. El panel permite denegarla y muestra la petición;
+la concesión queda bloqueada mientras `ITFLOW_DECRYPT_PASSWORD` no esté configurada, porque no hay
+una fuente confiable que demuestre a qué cliente pertenece el ID. No se acepta el cliente declarado
+por el solicitante o el administrador como prueba. No se hace una llamada nueva a ITFlow, no se
+devuelve ni se usa ningún secreto y no se construye un broker. Por tanto las credenciales continúan
+sin registrar herramientas mientras la contraseña siga apagada.
+
 Encontrada al integrar la fase 1.2, no al diseñarla, así que la escribo donde se ve.
 
 En ITFlow una credencial tiene `credential_client_id` y ningún proyecto. El MCP aplica el alcance

@@ -107,6 +107,16 @@ async def _read(app: AppContext, args: _ListArgs) -> ToolResult:
             params["credential_id"] = args.credential_id
         rows = await app.api.read_all(ReadEndpoint.CREDENTIALS, params, max_items=1000)
         credentials = [_safe(row) for row in rows]
+        # The client scope comes from the ITFlow row. Credential ID is an additional,
+        # default-deny allowlist; it can never widen the identity's client scope.
+        credentials = [
+            item
+            for item in credentials
+            if app.policy.allows(
+                _identity,
+                Scope(client_id=item.credential_client_id, credential_id=item.credential_id),
+            )
+        ]
         if args.search is not None:
             needle = args.search.casefold()
             credentials = [
@@ -119,7 +129,13 @@ async def _read(app: AppContext, args: _ListArgs) -> ToolResult:
         credentials = credentials[args.offset : args.offset + args.limit]
         return ReadOutcome.listing(
             "credential",
-            [ScopedItem(item.scope(), item.to_data()) for item in credentials],
+            [
+                ScopedItem(
+                    Scope(client_id=item.credential_client_id, credential_id=item.credential_id),
+                    item.to_data(),
+                )
+                for item in credentials
+            ],
         )
 
     return await app.runner.read(ToolName.LIST_CREDENTIALS, call)

@@ -368,6 +368,51 @@ class Database:
                 db.execute("ROLLBACK")
                 raise
 
+    async def request_credential_metadata(
+        self, identity: str, agent_id: str, credential_id: int
+    ) -> dict[str, Any]:
+        now = _now()
+
+        def write(db: sqlite3.Connection) -> dict[str, Any]:
+            row = db.execute(
+                "SELECT id,status,created_at FROM credential_metadata_requests "
+                "WHERE agent_id=? AND credential_id=?",
+                (agent_id, credential_id),
+            ).fetchone()
+            if row is None:
+                cursor = db.execute(
+                    "INSERT INTO credential_metadata_requests("
+                    "identity_name,agent_id,credential_id,status,created_at) "
+                    "VALUES(?,?,?,'pending',?)",
+                    (identity, agent_id, credential_id, now),
+                )
+                if cursor.lastrowid is None:
+                    raise sqlite3.IntegrityError("Request row was not created.")
+                rid, status, created = cursor.lastrowid, "pending", now
+            else:
+                rid, status, created = int(row[0]), str(row[1]), str(row[2])
+            db.execute(
+                "INSERT INTO admin_audit("
+                "timestamp,actor,action,source,detail_json) VALUES(?,?,?,?,?)",
+                (
+                    now,
+                    identity,
+                    "credential_metadata.requested",
+                    "mcp",
+                    json.dumps(
+                        {"request_id": rid, "credential_id": credential_id}, separators=(",", ":")
+                    ),
+                ),
+            )
+            return {
+                "request_id": rid,
+                "credential_id": credential_id,
+                "status": status,
+                "created_at": created,
+            }
+
+        return await self.admin_write(write)
+
     async def lookup(self, identity: str, op_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._lookup, identity, op_id)
 

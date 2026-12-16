@@ -51,9 +51,9 @@ EXPECTED_DESTRUCTIVE: dict[str, bool] = {
     "send_public_reply": False,
     "create_credential": False,
     "update_credential": True,
-    # 1.11 coordination. Nothing in ITFlow changes, and a claim replaces nothing that was
-    # there before, so none of them is destructive; they are not reads either (see
-    # LOCAL_WRITES), which is why read_only_hint is false for the three that write.
+    "request_credential_metadata_access": False,
+    # 1.11 coordination and the 1.10 local metadata request. They write only local state,
+    # are not destructive, and are not reads (see LOCAL_WRITES).
     "claim_work_package": False,
     "release_work_package": False,
     "handover_work_package": False,

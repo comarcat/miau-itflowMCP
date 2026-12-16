@@ -869,7 +869,8 @@ class Panel:
                     dict(row)
                     for row in db.execute(
                         "SELECT name,role,client_ids_json,project_ids_json,ticket_ids_json,"
-                        "enabled,agent_id,expires_at,allowed_tools_json,denied_tools_json "
+                        "enabled,agent_id,expires_at,allowed_tools_json,denied_tools_json,"
+                        "allowed_credential_scopes_json "
                         "FROM identities ORDER BY name"
                     ).fetchall()
                 ]
@@ -903,6 +904,11 @@ class Panel:
                             else None,
                             "denied_tools": json.loads(row["denied_tools_json"])
                             if row["denied_tools_json"]
+                            else None,
+                            "allowed_credential_scopes": json.loads(
+                                row["allowed_credential_scopes_json"]
+                            )
+                            if row["allowed_credential_scopes_json"]
                             else None,
                             # The set the policy would actually allow, so the
                             # operator reads an answer instead of doing set arithmetic
@@ -1116,6 +1122,7 @@ class Panel:
                 ticket_ids=tickets,
                 allowed_tools=allowed_tools,
                 denied_tools=denied_tools,
+                allowed_credential_scopes=None,
                 actor=session.username,
                 source=source,
             )
@@ -1768,6 +1775,47 @@ class Panel:
                 return JSONResponse({"error": str(exc)}, status_code=400)
             return JSONResponse({"ok": True})
 
+    async def credential_metadata_requests(self, request: Request) -> Response:
+        session, error = await self._authorized(request, mutating=request.method != "GET")
+        if error:
+            return error
+        if session is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if request.method == "GET":
+            return JSONResponse({"requests": await self.admin.credential_metadata_requests()})
+        try:
+            body = await request.json()
+            decision = body.get("decision")
+            if decision not in {"grant", "deny"}:
+                raise ValueError
+            request_id = int(request.path_params["request_id"])
+            if request_id < 1:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            return JSONResponse({"error": "invalid request"}, status_code=400)
+        source = request.client.host if request.client else "unknown"
+        if decision == "grant":
+            # No metadata call is permitted while the decrypt gate is off. Refuse without
+            # trusting the requested ID or writing any grant; the request stays pending.
+            recorded = await self.admin.refuse_credential_metadata_grant(
+                request_id, actor=session.username, source=source
+            )
+            if not recorded:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(
+                {
+                    "error": "trusted credential ownership metadata is unavailable; "
+                    "request remains pending"
+                },
+                status_code=409,
+            )
+        changed = await self.admin.decide_credential_metadata_request(
+            request_id, approve=False, actor=session.username, source=source
+        )
+        return JSONResponse(
+            {"ok": True} if changed else {"error": "not found"}, status_code=200 if changed else 404
+        )
+
     def routes(self) -> list[Route]:
         return [
             Route("/", self.root, methods=["GET"]),
@@ -1794,6 +1842,16 @@ class Panel:
             Route("/api/identities/{name:str}", self.identity_update, methods=["PATCH"]),
             Route("/api/settings", self.settings, methods=["GET", "PATCH"]),
             Route("/api/public-replies", self.public_replies, methods=["GET", "PATCH"]),
+            Route(
+                "/api/credential-metadata-requests",
+                self.credential_metadata_requests,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/credential-metadata-requests/{request_id:int}",
+                self.credential_metadata_requests,
+                methods=["POST"],
+            ),
             Route("/api/session", self.session_info, methods=["GET"]),
             Route("/api/users/{username:str}", self.user_action, methods=["DELETE"]),
             Route(

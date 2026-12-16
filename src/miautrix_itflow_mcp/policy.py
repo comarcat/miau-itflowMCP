@@ -48,6 +48,10 @@ class DefaultPolicy:
 
     def allows(self, identity: Identity, scope: Scope) -> bool:
         settings = self._current_settings()
+        if scope.credential_id is not None and (
+            (scope.client_id, scope.credential_id) not in identity.allowed_credential_scopes
+        ):
+            return False
         # Global KB visibility is tool-specific and requires an explicit identity grant.
         # Listing filtering has no ToolName, so it must never widen a global scope.
         if scope.global_scope:

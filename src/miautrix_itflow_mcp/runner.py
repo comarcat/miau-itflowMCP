@@ -16,6 +16,7 @@ from typing import Any
 
 from .errors import AppError, ErrorCode, UpstreamRejected, UpstreamUncertain
 from .models import (
+    LOCAL_WRITES,
     MAX_WARNING_LENGTH,
     MAX_WARNINGS,
     UNSCOPED_READS,
@@ -109,7 +110,22 @@ class OperationRunner:
             self._admit_identity(identity)
             admitted = True
             outcome = await call(identity)
-            if outcome.kind is ReadKind.SINGLE:
+            if tool is ToolName.REQUEST_CREDENTIAL_METADATA_ACCESS and tool in LOCAL_WRITES:
+                if (
+                    outcome.kind is not ReadKind.UNSCOPED
+                    or outcome.entity_type != "credential_metadata_request"
+                ):
+                    raise AppError(
+                        ErrorCode.INTERNAL,
+                        "An unscoped result is invalid for this tool.",
+                    )
+                result = ToolResult(
+                    ok=True,
+                    entity_type=outcome.entity_type,
+                    data=outcome.data,
+                    warnings=_clean(outcome.warnings),
+                )
+            elif outcome.kind is ReadKind.SINGLE:
                 if outcome.scope is None or outcome.entity_id is None:
                     raise AppError(ErrorCode.INTERNAL, "The read result has no scope.")
                 scope = outcome.scope

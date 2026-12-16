@@ -79,6 +79,31 @@ def test_valid_configuration_and_defaults(env: dict[str, str]) -> None:
     assert executor.project_ids == frozenset({12}) and executor.ticket_ids is None
 
 
+def test_credential_metadata_scope_pairs_are_loaded_and_default_empty(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    content = IDENTITIES.replace(
+        'name = "reader-1"',
+        'name = "reader-1"\nallowed_credential_scopes = [[12, 34], [0, 35]]',
+    )
+    env["MCP_IDENTITIES_FILE"] = str(write(tmp_path / "credential-scopes.toml", content))
+    identities = load_settings(env).identities
+    assert identities[0].allowed_credential_scopes == frozenset({(12, 34), (0, 35)})
+    assert identities[1].allowed_credential_scopes == frozenset()
+
+
+@pytest.mark.parametrize("value", ["[[17, 0]]", "[[true, 31]]", '[[17, "31"]]'])
+def test_invalid_credential_metadata_scope_pairs_are_rejected(
+    env: dict[str, str], tmp_path: Path, value: str
+) -> None:
+    content = IDENTITIES.replace(
+        'name = "reader-1"',
+        f'name = "reader-1"\nallowed_credential_scopes = {value}',
+    )
+    env["MCP_IDENTITIES_FILE"] = str(write(tmp_path / "invalid-credential-scopes.toml", content))
+    assert "allowed_credential_scopes" in problems_of(env)
+
+
 def test_optional_decrypt_password_from_environment_and_file(
     env: dict[str, str], tmp_path: Path
 ) -> None:

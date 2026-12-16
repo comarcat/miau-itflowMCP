@@ -166,6 +166,7 @@ async def test_A01_http_bearer_discovery_and_scoped_read(tmp_path: Path) -> None
                 "list_credentials",
                 "create_credential",
                 "update_credential",
+                "request_credential_metadata_access",
                 "list_contacts",
                 "list_assets",
                 "list_software",
@@ -1063,6 +1064,7 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             "release_work_package": {"ticket_id": 1},
             "handover_work_package": {"ticket_id": 1, "to_identity": "reader"},
             "list_work_claims": {},
+            "request_credential_metadata_access": {"credential_id": 1},
         }
         async with app.client("reader") as reader:
             tools = await reader.list_tools()
@@ -1412,6 +1414,9 @@ async def test_A12_all_published_tools_reject_unauthenticated_and_unauthorized_u
             ),
             "update_credential": (
                 "Credential update is covered by a dedicated hidden-versus-missing check."
+            ),
+            "request_credential_metadata_access": (
+                "A local ID-only request receipt is independent of client/project/ticket scope."
             ),
         }
         hidden_case_tools = {tool for tool, *_ in hidden_to_missing}

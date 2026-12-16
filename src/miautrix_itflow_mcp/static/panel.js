@@ -49,6 +49,7 @@
   let auditSearch = "";
   await loadAudit();
   await loadCoordination();
+  await loadCredentialMetadataRequests();
   await loadMetrics();
   await loadDiagnostics();
 
@@ -633,6 +634,46 @@
 
   // 1.11: who holds what, and what has not finished. Both tables come from this
   // server's own store, so the panel answers them without touching ITFlow.
+  const credentialMetadataRefresh = document.querySelector("#refresh-credential-metadata");
+  if (credentialMetadataRefresh) credentialMetadataRefresh.addEventListener("click", loadCredentialMetadataRequests);
+
+  async function loadCredentialMetadataRequests() {
+    const response = await request("/api/credential-metadata-requests");
+    const container = document.querySelector("#credential-metadata-requests");
+    const status = document.querySelector("#credential-metadata-status");
+    if (!container || !status) return;
+    container.replaceChildren();
+    if (!response.ok) { status.textContent = "Requests could not be loaded."; return; }
+    const { requests: rows } = await response.json();
+    const table = document.createElement("table");
+    const head = document.createElement("tr");
+    for (const label of ["Identity", "Credential ID", "Status", "Requested", "Decision"]) {
+      const cell = document.createElement("th"); cell.textContent = label; head.append(cell);
+    }
+    table.append(head);
+    for (const row of rows) {
+      const tr = document.createElement("tr");
+      for (const value of [row.identity, row.credential_id, row.status, row.created_at]) {
+        const cell = document.createElement("td"); cell.textContent = String(value); tr.append(cell);
+      }
+      const decision = document.createElement("td");
+      if (row.status === "pending") {
+        for (const [label, value] of [["Grant", "grant"], ["Deny", "deny"]]) {
+          const button = document.createElement("button"); button.type = "button"; button.textContent = label;
+          button.addEventListener("click", async () => {
+            const result = await request(`/api/credential-metadata-requests/${row.request_id}`, "POST", { decision: value });
+            if (value === "grant" && result.status === 409) status.textContent = "Grant refused: trusted credential ownership metadata is unavailable; request remains pending.";
+            else if (!result.ok) status.textContent = "Request decision could not be saved.";
+            else { status.textContent = "Request denied."; await loadCredentialMetadataRequests(); }
+          });
+          decision.append(button);
+        }
+      }
+      tr.append(decision); table.append(tr);
+    }
+    container.append(table); status.textContent = rows.length ? "" : "No metadata requests.";
+  }
+
   async function loadCoordination() {
     const response = await request("/api/coordination");
     if (!response.ok) { showStatus(await responseError(response)); return; }

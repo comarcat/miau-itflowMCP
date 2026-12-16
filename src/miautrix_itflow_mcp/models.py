@@ -29,7 +29,7 @@ ROLE_RANK: Mapping[Role, int] = MappingProxyType(
 
 
 class ToolName(StrEnum):
-    """The 46 MCP tools. Values are the public tool names."""
+    """The 47 MCP tools. Values are the public tool names."""
 
     ITFLOW_HEALTH = "itflow_health"
     LIST_CLIENTS = "list_clients"
@@ -80,6 +80,7 @@ class ToolName(StrEnum):
     LIST_CREDENTIALS = "list_credentials"
     CREATE_CREDENTIAL = "create_credential"
     UPDATE_CREDENTIAL = "update_credential"
+    REQUEST_CREDENTIAL_METADATA_ACCESS = "request_credential_metadata_access"
     PREPARE_PROJECT_CLOSURE = "prepare_project_closure"
 
 
@@ -131,6 +132,7 @@ LOCAL_WRITE_MIN_ROLE: Mapping[ToolName, Role] = MappingProxyType(
         ToolName.CLAIM_WORK_PACKAGE: Role.EXECUTOR,
         ToolName.RELEASE_WORK_PACKAGE: Role.EXECUTOR,
         ToolName.HANDOVER_WORK_PACKAGE: Role.EXECUTOR,
+        ToolName.REQUEST_CREDENTIAL_METADATA_ACCESS: Role.EXECUTOR,
     }
 )
 
@@ -258,6 +260,8 @@ class Identity:
     an identity that came from a TOML file and was never enrolled through the database,
     and the audit keeps that ``None`` rather than inventing a value.
     """
+    allowed_credential_scopes: frozenset[tuple[int, int]] = frozenset()
+    """Trusted (client_id, credential_id) metadata grants; an empty set denies all."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,12 +278,20 @@ class Scope:
     project_id: int | None = None
     ticket_id: int | None = None
     global_scope: bool = False
+    credential_id: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.global_scope, bool):
             raise ValueError("global_scope must be a boolean.")
+        if self.credential_id is not None and (
+            isinstance(self.credential_id, bool) or self.credential_id <= 0
+        ):
+            raise ValueError("credential_id must be a positive integer.")
         if self.global_scope and (
-            self.client_id != 0 or self.project_id is not None or self.ticket_id is not None
+            self.client_id != 0
+            or self.project_id is not None
+            or self.ticket_id is not None
+            or self.credential_id is not None
         ):
             raise ValueError("global scope is reserved for global resources.")
 
